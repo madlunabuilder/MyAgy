@@ -624,6 +624,115 @@ enum SelfTestRunner {
             return 1
         }
 
+        // 6d. Test Performance & Edge-Case Hardening
+        guard formatCommaNumber(0) == "0",
+              formatCommaNumber(999) == "999",
+              formatCommaNumber(1000) == "1,000",
+              formatCommaNumber(1_234_567) == "1,234,567",
+              formatCommaNumber(-12_345) == "-12,345" else {
+            fputs("FAIL: formatCommaNumber mismatch\n", stderr)
+            return 1
+        }
+        guard WorkspaceFileService.isProtectedPath(NSHomeDirectory().lowercased() + "/desktop"),
+              WorkspaceFileService.isProtectedPath("/SYSTEM") else {
+            fputs("FAIL: case-insensitive isProtectedPath guard failed\n", stderr)
+            return 1
+        }
+
+        // Parallel terminateAll() speed & clean reap across 3 live PTYs
+        let multiManager = TerminalSessionManager()
+        let fakeSessions: [SessionItem] = (1...3).map { idx in
+            SessionItem(
+                id: "multi-term-\(idx)",
+                agyConversationId: nil,
+                title: "Multi \(idx)",
+                workspacePath: nil,
+                originalWorkspacePath: nil,
+                isWorkspaceOverridden: false,
+                isPinned: false,
+                stepCount: 0,
+                lastModifiedAt: Date(),
+                relativeTimeText: "刚刚"
+            )
+        }
+        for s in fakeSessions {
+            _ = multiManager.startOrGetTerminal(for: s)
+        }
+        var multiPids: [pid_t] = []
+        let multiSpawnDeadline = Date().addingTimeInterval(3.0)
+        while Date() < multiSpawnDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+            let found: [pid_t] = fakeSessions.compactMap { s in
+                let pf = multiManager.pidFilePath(for: s.id)
+                guard let raw = try? String(contentsOfFile: pf, encoding: .utf8),
+                      let parsed = pid_t(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+                      parsed > 1 else {
+                    return nil
+                }
+                return parsed
+            }
+            if found.count == fakeSessions.count {
+                multiPids = found
+                break
+            }
+        }
+        guard multiPids.count == fakeSessions.count else {
+            fputs("FAIL: multi PTY spawn timed out\n", stderr)
+            multiManager.terminateAll()
+            return 1
+        }
+        let terminateStart = Date()
+        multiManager.terminateAll()
+        let terminateElapsed = Date().timeIntervalSince(terminateStart)
+        guard terminateElapsed < 0.5 else {
+            fputs("FAIL: parallel terminateAll took too long: \(terminateElapsed)s\n", stderr)
+            return 1
+        }
+        for pid in multiPids {
+            guard kill(pid, 0) != 0 else {
+                fputs("FAIL: terminateAll left live child pid \(pid)\n", stderr)
+                return 1
+            }
+        }
+
+        // 6e. Test Terminal Bottom-Alignment Layout & Synchronized-Output Detection
+        let snappedTop1 = TerminalLayoutCalculator.computeTopPadding(containerHeight: 655, cellHeight: 16, backingScale: 2)
+        guard abs(snappedTop1 - 15.0) < 0.01 else {
+            fputs("FAIL: computeTopPadding(655, 16) expected 15.0, got \(snappedTop1)\n", stderr)
+            return 1
+        }
+        let snappedTop2 = TerminalLayoutCalculator.computeTopPadding(containerHeight: 658, cellHeight: 16, backingScale: 2)
+        guard abs(snappedTop2 - 2.0) < 0.01 else {
+            fputs("FAIL: computeTopPadding(658, 16) expected 2.0, got \(snappedTop2)\n", stderr)
+            return 1
+        }
+        let testTermFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        let testCellH = TerminalLayoutCalculator.cellHeight(for: testTermFont, backingScale: 2)
+        let expectedFrame = TerminalLayoutCalculator.expectedTerminalFrame(
+            containerBounds: NSRect(x: 0, y: 0, width: 920, height: 655),
+            font: testTermFont,
+            backingScale: 2
+        )
+        let snappedRows = Int(expectedFrame.height / testCellH)
+        guard expectedFrame.width == 920 - TerminalLayoutCalculator.horizontalPadding * 2,
+              snappedRows >= 1,
+              abs(expectedFrame.height - CGFloat(snappedRows) * testCellH) <= 0.5 else {
+            fputs("FAIL: expectedTerminalFrame did not snap height to exact row multiple: \(expectedFrame), cellH=\(testCellH)\n", stderr)
+            return 1
+        }
+
+        let plainBytes = Array("hello".utf8)
+        let syncOpen = Array("\u{1B}[?2026hframe1".utf8)
+        let syncClosed = Array("\u{1B}[?2026hframe1\u{1B}[?2026l".utf8)
+        let syncReopened = Array("\u{1B}[?2026hframe1\u{1B}[?2026l\u{1B}[?2026hframe2".utf8)
+        guard !MyAgyTerminalView.hasUnclosedSynchronizedUpdate(plainBytes),
+              MyAgyTerminalView.hasUnclosedSynchronizedUpdate(syncOpen),
+              !MyAgyTerminalView.hasUnclosedSynchronizedUpdate(syncClosed),
+              MyAgyTerminalView.hasUnclosedSynchronizedUpdate(syncReopened) else {
+            fputs("FAIL: hasUnclosedSynchronizedUpdate mismatch\n", stderr)
+            return 1
+        }
+
         print("SELF_TEST_PASSED")
         return 0
     }

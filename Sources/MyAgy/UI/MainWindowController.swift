@@ -22,6 +22,12 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
     private var pollTickCount: Int = 0
     private var lastSidebarSignature: String = ""
 
+    private let pollQueue = DispatchQueue(label: "com.myagy.background-poll", qos: .utility)
+    private var isPolling = false
+    private var isTerminating = false
+    private var isUpdatingAppearance = false
+    private var cachedAgentStates: [String: (state: String, updatedAt: Double)] = [:]
+
     init(
         sessionStore: SessionStore,
         terminalManager: TerminalSessionManager,
@@ -99,6 +105,14 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         refreshTimer?.invalidate()
     }
 
+    func prepareForTermination() {
+        isTerminating = true
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        containerController.bottomBar.stopTimers()
+        window?.orderOut(nil)
+    }
+
     // MARK: - Menu & Global Actions
 
     @objc func newAgySession(_ sender: Any?) {
@@ -121,8 +135,9 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
     }
 
     @objc func refreshDataNow(_ sender: Any?) {
-        _ = sessionStore.reloadFromCLI(force: true)
+        reloadFromCLIAsync(force: true)
         refreshTokenMetrics(force: true)
+        refreshAccount(forceCLIVersion: true)
     }
 
     @objc func toggleSidebar(_ sender: Any?) {
@@ -141,14 +156,16 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         let index = sender.tag - 1
         let sessions = sessionStore.allSessions
         guard index >= 0, index < sessions.count else { return }
-        sidebarDidSelectSession(sessions[index].id)
+        let targetId = sessions[index].id
+        sidebarController.selectSessionIfNeeded(targetId)
+        sidebarDidSelectSession(targetId)
     }
 
     // MARK: - SidebarViewControllerDelegate
 
     func sidebarDidSelectSession(_ id: String) {
         explicitlyHibernatedIds.remove(id)
-        sessionStore.selectSession(id: id)
+        sessionStore.selectSession(id: id, notify: false)
         if let item = sessionStore.session(withId: id) {
             metricsStore.selectedSessionId = item.agyConversationId
             metricsStore.selectedSessionTitle = item.title
@@ -169,7 +186,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         } else {
             sidebarController.revealDefaultWorkspace()
         }
-        refreshAllUI(wakeSelectedIfNeeded: true)
+        refreshWorkspace(wakeSelectedIfNeeded: true)
     }
 
     func sidebarDidRequestAddWorkspace() {
@@ -273,43 +290,48 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         let handleConfirm: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard let self else { return }
             if response == .alertFirstButtonReturn {
-                for session in affectedSessions {
+                let latestAffected = self.sessionStore.allSessions.filter { !$0.isArchived && $0.workspacePath == path }
+                for session in latestAffected {
                     self.explicitlyHibernatedIds.remove(session.id)
                     self.terminalManager.hibernateSession(id: session.id)
                 }
 
-                switch WorkspaceFileService.deleteDirectory(at: path, useTrash: true) {
-                case .success:
-                    self.sidebarController.handleWorkspaceRemoved(path)
-                    let conversationsToClean = self.sessionStore.handleWorkspaceDeleted(path: path)
-                    self.refreshAllUI(wakeSelectedIfNeeded: false)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let result = WorkspaceFileService.deleteDirectory(at: path, useTrash: true)
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        switch result {
+                        case .success:
+                            self.sidebarController.handleWorkspaceRemoved(path)
+                            let conversationsToClean = self.sessionStore.handleWorkspaceDeleted(path: path)
+                            self.refreshWorkspace(wakeSelectedIfNeeded: false)
 
-                    if !conversationsToClean.isEmpty {
-                        let cidToId = Dictionary(uniqueKeysWithValues: conversationsToClean.map { ($0.conversationId, $0.id) })
-                        AgyConversationCleaner.deleteMany(conversationIds: conversationsToClean.map(\.conversationId)) { [weak self] failed in
-                            guard let self else { return }
-                            if failed.isEmpty {
-                                _ = self.sessionStore.reloadFromCLI(force: true)
-                            } else {
-                                for item in failed {
-                                    if let sessionId = cidToId[item.id] {
-                                        self.sessionStore.unmarkDeleted(id: sessionId)
+                            if !conversationsToClean.isEmpty {
+                                let cidToId = Dictionary(uniqueKeysWithValues: conversationsToClean.map { ($0.conversationId, $0.id) })
+                                AgyConversationCleaner.deleteMany(conversationIds: conversationsToClean.map(\.conversationId)) { [weak self] failed in
+                                    guard let self else { return }
+                                    if failed.isEmpty {
+                                        self.reloadFromCLIAsync(force: true)
+                                    } else {
+                                        let restoreIds = failed.compactMap { cidToId[$0.id] }
+                                        self.sessionStore.unmarkDeleted(ids: restoreIds)
+                                        self.reloadFromCLIAsync(force: true)
+                                        let firstMsg = failed.first?.output ?? ""
+                                        let snippet = firstMsg.isEmpty ? "命令执行失败" : String(firstMsg.prefix(400))
+                                        self.presentErrorAlert(
+                                            title: "部分会话删除失败（\(failed.count)/\(conversationsToClean.count)）",
+                                            message: snippet
+                                        )
                                     }
                                 }
-                                _ = self.sessionStore.reloadFromCLI(force: true)
-                                self.refreshAllUI(wakeSelectedIfNeeded: false)
-                                let firstMsg = failed.first?.output ?? ""
-                                let snippet = firstMsg.isEmpty ? "命令执行失败" : String(firstMsg.prefix(400))
-                                self.presentErrorAlert(
-                                    title: "部分会话删除失败（\(failed.count)/\(conversationsToClean.count)）",
-                                    message: snippet
-                                )
                             }
+                        case .failure(let error):
+                            self.presentErrorAlert(title: "删除本地文件夹失败", message: error.localizedDescription)
                         }
+                        self.workspaceController.focusActiveTerminal(from: self.terminalManager.allMountedTerminalViews())
                     }
-                case .failure(let error):
-                    self.presentErrorAlert(title: "删除本地文件夹失败", message: error.localizedDescription)
                 }
+                return
             }
             self.workspaceController.focusActiveTerminal(from: self.terminalManager.allMountedTerminalViews())
         }
@@ -371,21 +393,21 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
 
             if isPending {
                 self.sessionStore.removePendingSession(id: id)
-                self.refreshAllUI(wakeSelectedIfNeeded: false)
+                self.refreshWorkspace(wakeSelectedIfNeeded: false)
                 return
             }
 
             self.sessionStore.markDeleted(id: id)
-            self.refreshAllUI(wakeSelectedIfNeeded: false)
+            self.refreshWorkspace(wakeSelectedIfNeeded: false)
 
             let cid = session.agyConversationId ?? id
             AgyConversationCleaner.delete(conversationId: cid) { [weak self] ok, output in
                 guard let self else { return }
                 if ok {
-                    _ = self.sessionStore.reloadFromCLI(force: true)
+                    self.reloadFromCLIAsync(force: true)
                 } else {
                     self.sessionStore.unmarkDeleted(id: id)
-                    self.refreshAllUI(wakeSelectedIfNeeded: false)
+                    self.refreshWorkspace(wakeSelectedIfNeeded: false)
                     let errAlert = NSAlert()
                     errAlert.alertStyle = .critical
                     errAlert.messageText = "删除失败"
@@ -501,9 +523,9 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
     }
 
     func sidebarDidRequestRefreshSessions() {
-        _ = sessionStore.reloadFromCLI(force: true)
+        reloadFromCLIAsync(force: true)
         refreshTokenMetrics(force: true)
-        refreshAccount()
+        refreshAccount(forceCLIVersion: true)
     }
 
     // MARK: - TerminalWorkspaceViewControllerDelegate
@@ -527,6 +549,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
 
         activeInspectorTab = tab
         inspectorState.activeTab = tab
+        inspectorState.isVisible = true
         syncInspectorStateFromStore()
 
         if inspectorItem.isCollapsed {
@@ -542,6 +565,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
 
     private func collapseInspector() {
         activeInspectorTab = nil
+        inspectorState.isVisible = false
         inspectorItem.animator().isCollapsed = true
         updateSidebarInspectorBadges()
         workspaceController.focusActiveTerminal(from: terminalManager.allMountedTerminalViews())
@@ -565,11 +589,13 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
 
     private func wireCallbacks() {
         sessionStore.onChange = { [weak self] in
-            self?.refreshSidebar()
+            guard let self, !self.isUpdatingAppearance else { return }
+            self.refreshSidebar()
         }
         terminalManager.onStateChange = { [weak self] sessionId, _ in
-            guard let self else { return }
-            self.refreshSidebar()
+            guard let self, !self.isTerminating else { return }
+            self.lastSidebarSignature = self.sidebarSignature()
+            self.sidebarController.refreshVisibleSessionCells()
             if self.sessionStore.selectedSessionId == sessionId {
                 self.refreshWorkspace(wakeSelectedIfNeeded: false)
             }
@@ -580,71 +606,137 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         }
         inspectorState.onSetPresetMode = { [weak self] mode in
             guard let self else { return }
-            self.sessionStore.setPresetMode(mode)
-            self.syncInspectorStateFromStore()
-            self.applyCurrentAppearance()
+            self.withAppearanceUpdate {
+                self.sessionStore.setPresetMode(mode)
+            }
         }
         inspectorState.onSelectTheme = { [weak self] themeId in
             guard let self else { return }
-            self.sessionStore.setTheme(themeId)
-            self.syncInspectorStateFromStore()
-            self.applyCurrentAppearance()
+            self.withAppearanceUpdate {
+                self.sessionStore.setTheme(themeId)
+            }
         }
         inspectorState.onAdjustFontSize = { [weak self] delta in
             guard let self else { return }
-            self.sessionStore.adjustFontSize(delta)
-            self.syncInspectorStateFromStore()
-            self.applyCurrentAppearance()
+            self.withAppearanceUpdate {
+                self.sessionStore.adjustFontSize(delta)
+            }
         }
         inspectorState.onSetUIFontFamily = { [weak self] family in
             guard let self else { return }
-            self.sessionStore.setUIFontFamily(family)
-            self.syncInspectorStateFromStore()
-            self.applyCurrentAppearance()
+            self.withAppearanceUpdate {
+                self.sessionStore.setUIFontFamily(family)
+            }
         }
         inspectorState.onAdjustUIFontSize = { [weak self] delta in
             guard let self else { return }
-            self.sessionStore.adjustUIFontSize(delta)
-            self.syncInspectorStateFromStore()
-            self.applyCurrentAppearance()
+            self.withAppearanceUpdate {
+                self.sessionStore.adjustUIFontSize(delta)
+            }
         }
         inspectorState.onSetTerminalFontFamily = { [weak self] family in
             guard let self else { return }
-            self.sessionStore.setTerminalFontFamily(family)
-            self.syncInspectorStateFromStore()
-            self.applyCurrentAppearance()
+            self.withAppearanceUpdate {
+                self.sessionStore.setTerminalFontFamily(family)
+            }
         }
+    }
+
+    private func withAppearanceUpdate(_ mutation: () -> Void) {
+        isUpdatingAppearance = true
+        mutation()
+        isUpdatingAppearance = false
+        syncInspectorStateFromStore()
+        applyCurrentAppearance()
     }
 
     private func startPollingTimer() {
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            self.pollTickCount += 1
-            _ = self.sessionStore.reloadFromCLI(force: false)
-            self.reconcilePendingSessions()
-            self.metricsStore.updateLiveSpeedOnly()
-            let sig = self.sidebarSignature()
-            if sig != self.lastSidebarSignature {
-                self.lastSidebarSignature = sig
-                self.refreshSidebar()
-            }
-            if self.pollTickCount % 10 == 0 {
-                self.refreshAccount()
-            }
-            if self.activeInspectorTab == .tokens {
-                self.refreshTokenMetrics(force: false)
-            } else {
-                self.updateSidebarInspectorBadges()
+        let timer = Timer(timeInterval: 3.0, repeats: true) { [weak self] _ in
+            self?.runBackgroundPollTick()
+        }
+        timer.tolerance = 0.5
+        RunLoop.main.add(timer, forMode: .common)
+        refreshTimer = timer
+    }
+
+    private func runBackgroundPollTick() {
+        guard !isTerminating, !isPolling else { return }
+        isPolling = true
+        pollTickCount += 1
+
+        let tick = pollTickCount
+        let pendingIds = sessionStore.pendingSessionIds
+        let runningIds = terminalManager.runningSessionIds()
+        let runningCids = runningIds.compactMap { sessionStore.session(withId: $0)?.agyConversationId }
+        let livePath = metricsStore.liveStateFilePath
+        let shouldCheckAccount = (tick % 10 == 0)
+        let shouldRefreshTodayCost = (activeInspectorTab != .tokens && tick % 10 == 0)
+        let store = sessionStore
+
+        pollQueue.async { [weak self] in
+            let discovered = store.discoverExternalDataOffMain(force: false)
+            let pendingMappings = pendingIds.isEmpty ? [:] : PendingSessionMapReader.conversationIds(forPendingIds: pendingIds)
+            let agentStates = runningCids.isEmpty ? [:] : SessionActivityReader.agentStates(for: runningCids)
+            let liveDict = readCachedJSONDict(at: livePath)
+            let accountPair: (String?, String?)? = shouldCheckAccount
+                ? (AccountService.resolveAccountName(), AccountService.resolveCLIVersion(forceRefresh: false))
+                : nil
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.isPolling = false
+                guard !self.isTerminating else { return }
+
+                self.cachedAgentStates = agentStates
+
+                var didReloadSidebar = false
+                if let discovered {
+                    self.sessionStore.applyDiscoveredResult(discovered)
+                    didReloadSidebar = true
+                }
+
+                self.reconcilePendingSessions(mappedIds: pendingMappings)
+                self.metricsStore.applyLiveState(liveDict)
+
+                let sig = self.sidebarSignature()
+                if sig != self.lastSidebarSignature {
+                    self.lastSidebarSignature = sig
+                    if !didReloadSidebar {
+                        self.sidebarController.refreshVisibleSessionCells()
+                    }
+                }
+
+                if let (account, cliVersion) = accountPair {
+                    self.sidebarController.updateAccount(name: account, cliVersion: cliVersion)
+                }
+
+                if self.activeInspectorTab == .tokens || shouldRefreshTodayCost {
+                    self.refreshTokenMetrics(force: false)
+                } else {
+                    self.updateSidebarInspectorBadges()
+                }
             }
         }
     }
 
-    private func refreshAccount() {
+    private func reloadFromCLIAsync(force: Bool) {
+        let store = sessionStore
+        pollQueue.async { [weak self] in
+            guard let discovered = store.discoverExternalDataOffMain(force: force) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isTerminating else { return }
+                self.sessionStore.applyDiscoveredResult(discovered)
+            }
+        }
+    }
+
+    private func refreshAccount(forceCLIVersion: Bool = false) {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let account = AccountService.resolveAccountName()
-            let cliVersion = AccountService.resolveCLIVersion()
+            let cliVersion = AccountService.resolveCLIVersion(forceRefresh: forceCLIVersion)
             DispatchQueue.main.async {
-                self?.sidebarController.updateAccount(name: account, cliVersion: cliVersion)
+                guard let self, !self.isTerminating else { return }
+                self.sidebarController.updateAccount(name: account, cliVersion: cliVersion)
             }
         }
     }
@@ -684,6 +776,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
             presetMode: sessionStore.presetMode,
             fontFamily: effectiveTerminalFamily
         )
+        workspaceController.refreshActiveTerminalLayout()
         updateSidebarInspectorBadges()
     }
 
@@ -713,17 +806,19 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         refreshWorkspace(wakeSelectedIfNeeded: wakeSelectedIfNeeded)
     }
 
-    private func reconcilePendingSessions() {
+    private func reconcilePendingSessions(mappedIds: [String: String]) {
         var changed = false
+        var claimed: Set<String> = []
         for pid in sessionStore.pendingSessionIds {
-            let mapped = PendingSessionMapReader.conversationId(forPendingId: pid)
+            let mapped = mappedIds[pid]
             var cid: String? = nil
-            if let mapped, sessionStore.isDiscoveredConversation(mapped) {
+            if let mapped, !claimed.contains(mapped), sessionStore.isDiscoveredConversation(mapped) {
                 cid = mapped
             } else if mapped == nil, terminalManager.runtimeState(for: pid) != .hibernated {
-                cid = sessionStore.heuristicConversationId(forPending: pid, excluding: [])
+                cid = sessionStore.heuristicConversationId(forPending: pid, excluding: claimed)
             }
             guard let cid else { continue }
+            claimed.insert(cid)
 
             terminalManager.rekeySession(from: pid, to: cid)
             let wasExplicitlyHibernated = (explicitlyHibernatedIds.remove(pid) != nil)
@@ -737,6 +832,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
                     metricsStore.selectedSessionTitle = item.title
                 }
             } else {
+                claimed.remove(cid)
                 terminalManager.rekeySession(from: cid, to: pid)
                 if wasExplicitlyHibernated {
                     explicitlyHibernatedIds.remove(cid)
@@ -745,7 +841,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
             }
         }
         if changed {
-            refreshAllUI(wakeSelectedIfNeeded: false)
+            refreshWorkspace(wakeSelectedIfNeeded: false)
         }
     }
 
@@ -757,7 +853,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
             return .exited(code)
         case .running:
             if let cid = sessionStore.session(withId: id)?.agyConversationId,
-               let info = SessionActivityReader.agentState(conversationId: cid) {
+               let info = cachedAgentStates[cid] {
                 let st = info.state.lowercased()
                 let busyStates: Set<String> = ["working", "thinking", "tool_use", "reviewing"]
                 if busyStates.contains(st) && (Date().timeIntervalSince1970 - info.updatedAt) <= 90.0 {
@@ -771,10 +867,8 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
     private func sidebarSignature() -> String {
         let minuteBucket = Int(Date().timeIntervalSince1970 / 60)
         var parts: [String] = ["\(minuteBucket)"]
-        for session in sessionStore.allSessions {
-            if terminalManager.runtimeState(for: session.id) != .hibernated {
-                parts.append("\(session.id):\(activity(for: session.id))")
-            }
+        for id in terminalManager.runningSessionIds().sorted() {
+            parts.append("\(id):\(activity(for: id))")
         }
         return parts.joined(separator: "|")
     }
@@ -808,7 +902,8 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
 
         var viewToShow = terminalManager.activeTerminalView(for: session.id)
         if viewToShow == nil && wakeSelectedIfNeeded && !explicitlyHibernatedIds.contains(session.id) {
-            viewToShow = terminalManager.startOrGetTerminal(for: session)
+            let expectedFrame = workspaceController.expectedTerminalFrame(for: terminalManager.currentResolvedTerminalFont)
+            viewToShow = terminalManager.startOrGetTerminal(for: session, initialFrame: expectedFrame)
         }
 
         let latestState = terminalManager.runtimeState(for: session.id)
@@ -827,15 +922,16 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         if id.hasPrefix("pending-") {
             sessionStore.removePendingSession(id: id)
         }
-        refreshAllUI(wakeSelectedIfNeeded: false)
+        refreshWorkspace(wakeSelectedIfNeeded: false)
     }
 
     private func wakeSession(id: String) {
         guard let session = sessionStore.session(withId: id) else { return }
         explicitlyHibernatedIds.remove(id)
         sessionStore.selectSession(id: id)
-        _ = terminalManager.startOrGetTerminal(for: session)
-        refreshAllUI(wakeSelectedIfNeeded: false)
+        let expectedFrame = workspaceController.expectedTerminalFrame(for: terminalManager.currentResolvedTerminalFont)
+        _ = terminalManager.startOrGetTerminal(for: session, initialFrame: expectedFrame)
+        refreshWorkspace(wakeSelectedIfNeeded: false)
     }
 
     private func presentTextPrompt(

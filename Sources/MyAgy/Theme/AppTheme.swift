@@ -62,63 +62,67 @@ struct AppTheme: Equatable {
         return NSFont.monospacedSystemFont(ofSize: clamped, weight: .regular)
     }
 
+    private static let cachedClaudeCodeTheme = AppTheme(
+        id: .claudeCode,
+        isDark: true,
+        sidebarBackground: hexNS(0x171615),
+        cardBackground: hexNS(0x282724),
+        borderColor: hexNS(0x383632),
+        headerBackground: hexNS(0x1F1E1D),
+        terminalBackground: hexNS(0x1F1E1D),
+        terminalForeground: hexNS(0xF4F3EE),
+        primaryText: hexNS(0xF4F3EE),
+        secondaryText: hexNS(0xADA79E),
+        accentColor: hexNS(0xD97757),
+        runningColor: hexNS(0x4EBA65),
+        idleColor: hexNS(0x7A756D),
+        exitedColor: hexNS(0xD9A45B),
+        caretColor: hexNS(0xD97757),
+        selectionColor: hexNS(0x4A3228, alpha: 0.85),
+        sidebarSelectionBackground: hexNS(0xD97757, alpha: 0.20),
+        sidebarSelectionBorder: hexNS(0xD97757, alpha: 0.42),
+        ansiColors: makeAnsi(
+            0x2B2A27, 0xE5534B, 0x4EBA65, 0xD9A45B,
+            0xE8C4A8, 0xC98296, 0x5BA8A0, 0xADA79E,
+            0x7A756D, 0xD97757, 0x68CC7E, 0xE8BA6B,
+            0xE08363, 0xD99AAA, 0x73BFB7, 0xFAF9F5
+        )
+    )
+
+    // 中国传统色 · 锚色「琥珀」#CA6924 · NO.542 · 亮色
+    private static let cachedAmberLightTheme = AppTheme(
+        id: .amberLight,
+        isDark: false,
+        sidebarBackground: hexNS(0xF5DAC0),
+        cardBackground: hexNS(0xFFEDDC),
+        borderColor: hexNS(0xDFC0A4),
+        headerBackground: hexNS(0xFCE2C6),
+        terminalBackground: hexNS(0xFFE6CC),
+        terminalForeground: hexNS(0x331B0C),
+        primaryText: hexNS(0x331B0C),
+        secondaryText: hexNS(0x7A5036),
+        accentColor: hexNS(0xCA6924),
+        runningColor: hexNS(0x3E6A3D),
+        idleColor: hexNS(0x9E7A62),
+        exitedColor: hexNS(0x8B5D33),
+        caretColor: hexNS(0x5C3719),
+        selectionColor: hexNS(0xD99B77, alpha: 0.65),
+        sidebarSelectionBackground: hexNS(0xCA6924, alpha: 0.16),
+        sidebarSelectionBorder: hexNS(0xCA6924, alpha: 0.40),
+        ansiColors: makeAnsi(
+            0x391904, 0x5C3719, 0x3E6A3D, 0x5E5314,
+            0x2A52BE, 0x813C85, 0x126E82, 0x6E472F,
+            0x8A5D42, 0x8B5D33, 0x3E6A3D, 0x74692E,
+            0x355ECC, 0x8E4791, 0x136E82, 0x331B0C
+        )
+    )
+
     static func theme(for id: ThemeID) -> AppTheme {
         switch id {
         case .claudeCode:
-            return AppTheme(
-                id: .claudeCode,
-                isDark: true,
-                sidebarBackground: hexNS(0x171615),
-                cardBackground: hexNS(0x282724),
-                borderColor: hexNS(0x383632),
-                headerBackground: hexNS(0x1F1E1D),
-                terminalBackground: hexNS(0x1F1E1D),
-                terminalForeground: hexNS(0xF4F3EE),
-                primaryText: hexNS(0xF4F3EE),
-                secondaryText: hexNS(0xADA79E),
-                accentColor: hexNS(0xD97757),
-                runningColor: hexNS(0x4EBA65),
-                idleColor: hexNS(0x7A756D),
-                exitedColor: hexNS(0xD9A45B),
-                caretColor: hexNS(0xD97757),
-                selectionColor: hexNS(0x4A3228, alpha: 0.85),
-                sidebarSelectionBackground: hexNS(0xD97757, alpha: 0.20),
-                sidebarSelectionBorder: hexNS(0xD97757, alpha: 0.42),
-                ansiColors: makeAnsi(
-                    0x2B2A27, 0xE5534B, 0x4EBA65, 0xD9A45B,
-                    0xE8C4A8, 0xC98296, 0x5BA8A0, 0xADA79E,
-                    0x7A756D, 0xD97757, 0x68CC7E, 0xE8BA6B,
-                    0xE08363, 0xD99AAA, 0x73BFB7, 0xFAF9F5
-                )
-            )
+            return cachedClaudeCodeTheme
         case .amberLight:
-            // 中国传统色 · 锚色「琥珀」#CA6924 · NO.542 · 亮色
-            return AppTheme(
-                id: .amberLight,
-                isDark: false,
-                sidebarBackground: hexNS(0xF5DAC0),
-                cardBackground: hexNS(0xFFEDDC),
-                borderColor: hexNS(0xDFC0A4),
-                headerBackground: hexNS(0xFCE2C6),
-                terminalBackground: hexNS(0xFFE6CC),
-                terminalForeground: hexNS(0x331B0C),
-                primaryText: hexNS(0x331B0C),
-                secondaryText: hexNS(0x7A5036),
-                accentColor: hexNS(0xCA6924),
-                runningColor: hexNS(0x3E6A3D),
-                idleColor: hexNS(0x9E7A62),
-                exitedColor: hexNS(0x8B5D33),
-                caretColor: hexNS(0x5C3719),
-                selectionColor: hexNS(0xD99B77, alpha: 0.65),
-                sidebarSelectionBackground: hexNS(0xCA6924, alpha: 0.16),
-                sidebarSelectionBorder: hexNS(0xCA6924, alpha: 0.40),
-                ansiColors: makeAnsi(
-                    0x391904, 0x5C3719, 0x3E6A3D, 0x5E5314,
-                    0x2A52BE, 0x813C85, 0x126E82, 0x6E472F,
-                    0x8A5D42, 0x8B5D33, 0x3E6A3D, 0x74692E,
-                    0x355ECC, 0x8E4791, 0x136E82, 0x331B0C
-                )
-            )
+            return cachedAmberLightTheme
         }
     }
 

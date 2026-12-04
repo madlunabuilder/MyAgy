@@ -21,7 +21,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        mainWindowController?.prepareForTermination()
         terminalManager.terminateAll()
+        sessionStore.flushPendingWrites()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

@@ -7,13 +7,23 @@ import SwiftTerm
 final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
     private struct ManagedTerminal {
         var sessionId: String
+        let launchToken: UUID
         let terminalView: LocalProcessTerminalView
         let pidFilePath: String
         var state: SessionRuntimeState
+        var appliedThemeId: ThemeID
+        var appliedFontSize: Int
+        var appliedFontFamily: String
     }
 
     private var terminals: [String: ManagedTerminal] = [:]
     private let pidDirectoryURL = URL(fileURLWithPath: "/tmp/myagy-pids", isDirectory: true)
+    private let reapQueue = DispatchQueue(label: "com.myagy.terminal-reaper", qos: .userInitiated)
+    private let importQueue = DispatchQueue(label: "com.myagy.conv-import", qos: .userInitiated)
+    private let inFlightReapLock = NSLock()
+    private var inFlightReapPids: Set<pid_t> = []
+    private static let cachedHomePath = FileManager.default.homeDirectoryForCurrentUser.path
+
     private var currentTheme: AppTheme = ThemeID.claudeCode.theme
     private var currentFontSize: Int = 13
     private var currentFontFamily: String = ""
@@ -47,41 +57,88 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
         pidDirectoryURL.appendingPathComponent("\(sessionId).pid").path
     }
 
+    func runningSessionIds() -> [String] {
+        terminals.compactMap { $0.value.state == .running ? $0.key : nil }
+    }
+
+    var currentResolvedTerminalFont: NSFont {
+        AppTheme.terminalFont(size: currentFontSize, family: currentFontFamily)
+    }
+
     func updateAppearance(theme: AppTheme, fontSize: Int, presetMode: String, fontFamily: String = "") {
         currentTheme = theme
         currentFontSize = fontSize
         currentFontFamily = fontFamily
         currentPresetMode = presetMode
-        for entry in terminals.values {
-            applyAppearance(theme: theme, fontSize: fontSize, to: entry.terminalView)
+
+        let resolvedFont = AppTheme.terminalFont(size: fontSize, family: fontFamily)
+        for key in Array(terminals.keys) {
+            guard var entry = terminals[key] else { continue }
+            let themeChanged = (entry.appliedThemeId != theme.id)
+            let fontChanged = (entry.appliedFontSize != fontSize || entry.appliedFontFamily != fontFamily)
+            guard themeChanged || fontChanged else { continue }
+
+            applyAppearance(
+                theme: theme,
+                font: resolvedFont,
+                applyFont: fontChanged,
+                applyThemeColors: themeChanged,
+                to: entry.terminalView
+            )
+            entry.appliedThemeId = theme.id
+            entry.appliedFontSize = fontSize
+            entry.appliedFontFamily = fontFamily
+            terminals[key] = entry
         }
     }
 
     @discardableResult
-    func startOrGetTerminal(for session: SessionItem) -> LocalProcessTerminalView {
+    func startOrGetTerminal(for session: SessionItem, initialFrame: NSRect? = nil) -> LocalProcessTerminalView {
         if let existing = terminals[session.id], existing.state == .running {
             return existing.terminalView
         }
 
         if terminals[session.id] != nil {
-            cleanupEntry(for: session.id, terminateProcess: true)
+            cleanupEntry(for: session.id, terminateProcess: true, asyncReap: true)
         }
 
-        ensureFallbackConversationImported(cid: session.agyConversationId)
+        let effectiveFrame: NSRect
+        if let initialFrame, initialFrame.width >= 100, initialFrame.height >= 100 {
+            effectiveFrame = initialFrame
+        } else {
+            effectiveFrame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        }
 
-        let terminalView = LocalProcessTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        let terminalView = MyAgyTerminalView(frame: effectiveFrame)
         terminalView.translatesAutoresizingMaskIntoConstraints = false
+        terminalView.disableFullRedrawOnAnyChanges = true
+        #if canImport(MetalKit)
+        terminalView.metalBufferingMode = .perRowPersistent
+        #endif
         terminalView.processDelegate = self
-        applyAppearance(theme: currentTheme, fontSize: currentFontSize, to: terminalView)
+
+        let resolvedFont = AppTheme.terminalFont(size: currentFontSize, family: currentFontFamily)
+        applyAppearance(
+            theme: currentTheme,
+            font: resolvedFont,
+            applyFont: true,
+            applyThemeColors: true,
+            to: terminalView
+        )
 
         let pidFile = pidFilePath(for: session.id)
         try? FileManager.default.removeItem(atPath: pidFile)
 
+        let launchToken = UUID()
         let entry = ManagedTerminal(
             sessionId: session.id,
+            launchToken: launchToken,
             terminalView: terminalView,
             pidFilePath: pidFile,
-            state: .running
+            state: .running,
+            appliedThemeId: currentTheme.id,
+            appliedFontSize: currentFontSize,
+            appliedFontFamily: currentFontFamily
         )
         terminals[session.id] = entry
 
@@ -89,13 +146,35 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
         let launchScript = buildLaunchScript()
         let workingDir = resolveWorkingDirectory(session.effectiveWorkingDirectory)
 
-        terminalView.startProcess(
-            executable: "/bin/zsh",
-            args: ["-l", "-c", launchScript],
-            environment: env,
-            execName: "-zsh",
-            currentDirectory: workingDir
-        )
+        if needsFallbackConversationImport(cid: session.agyConversationId) {
+            let cid = session.agyConversationId
+            let sessionId = session.id
+            importQueue.async { [weak self] in
+                self?.ensureFallbackConversationImported(cid: cid)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self,
+                          let current = self.terminals[sessionId],
+                          current.launchToken == launchToken else {
+                        return
+                    }
+                    current.terminalView.startProcess(
+                        executable: "/bin/zsh",
+                        args: ["-l", "-c", launchScript],
+                        environment: env,
+                        execName: "-zsh",
+                        currentDirectory: workingDir
+                    )
+                }
+            }
+        } else {
+            terminalView.startProcess(
+                executable: "/bin/zsh",
+                args: ["-l", "-c", launchScript],
+                environment: env,
+                execName: "-zsh",
+                currentDirectory: workingDir
+            )
+        }
 
         onStateChange?(session.id, .running)
         return terminalView
@@ -103,7 +182,7 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
 
     func hibernateSession(id: String) {
         guard terminals[id] != nil else { return }
-        cleanupEntry(for: id, terminateProcess: true)
+        cleanupEntry(for: id, terminateProcess: true, asyncReap: true)
         onStateChange?(id, .hibernated)
     }
 
@@ -118,16 +197,46 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
     }
 
     @discardableResult
-    func restartSession(session: SessionItem) -> LocalProcessTerminalView {
-        cleanupEntry(for: session.id, terminateProcess: true)
+    func restartSession(session: SessionItem, initialFrame: NSRect? = nil) -> LocalProcessTerminalView {
+        cleanupEntry(for: session.id, terminateProcess: true, asyncReap: true)
         onStateChange?(session.id, .hibernated)
-        return startOrGetTerminal(for: session)
+        return startOrGetTerminal(for: session, initialFrame: initialFrame)
     }
 
     func terminateAll() {
-        let ids = Array(terminals.keys)
-        for id in ids {
-            cleanupEntry(for: id, terminateProcess: true)
+        let entries = Array(terminals.values)
+        terminals.removeAll()
+
+        var allPids: Set<pid_t> = []
+        var pidFiles: [String] = []
+        pidFiles.reserveCapacity(entries.count)
+
+        for entry in entries {
+            entry.terminalView.processDelegate = nil
+            let pidFromView = entry.terminalView.process?.shellPid ?? 0
+            let pidFromFile = readPidFile(at: entry.pidFilePath)
+            if pidFromView > 1 { allPids.insert(pidFromView) }
+            if pidFromFile > 1 { allPids.insert(pidFromFile) }
+            (entry.terminalView as? MyAgyTerminalView)?.prepareForTermination()
+            entry.terminalView.terminate()
+            entry.terminalView.removeFromSuperview()
+            pidFiles.append(entry.pidFilePath)
+        }
+
+        inFlightReapLock.lock()
+        allPids.formUnion(inFlightReapPids)
+        inFlightReapPids.removeAll()
+        inFlightReapLock.unlock()
+
+        for path in pidFiles {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+
+        reapProcessGroupsParallel(pids: allPids, gracefulBudgetMs: 80, killBudgetMs: 30)
+
+        // Second pass in case a dying shell re-created the pid file before exit
+        for path in pidFiles {
+            try? FileManager.default.removeItem(atPath: path)
         }
     }
 
@@ -155,19 +264,51 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
         terminals.first(where: { $0.value.terminalView === view })?.key
     }
 
-    private func cleanupEntry(for sessionId: String, terminateProcess: Bool) {
+    private func cleanupEntry(for sessionId: String, terminateProcess: Bool, asyncReap: Bool) {
         guard let entry = terminals.removeValue(forKey: sessionId) else { return }
         entry.terminalView.processDelegate = nil
         let pidFromView = entry.terminalView.process?.shellPid ?? 0
         let pidFromFile = readPidFile(at: entry.pidFilePath)
+        let pidFile = entry.pidFilePath
 
         if terminateProcess {
+            (entry.terminalView as? MyAgyTerminalView)?.prepareForTermination()
             entry.terminalView.terminate()
-            reapProcessGroup(pids: [pidFromView, pidFromFile])
         }
 
-        try? FileManager.default.removeItem(atPath: entry.pidFilePath)
+        try? FileManager.default.removeItem(atPath: pidFile)
         entry.terminalView.removeFromSuperview()
+
+        guard terminateProcess else { return }
+
+        let targets = Set([pidFromView, pidFromFile].filter { $0 > 1 })
+        guard !targets.isEmpty else { return }
+
+        // Signal immediately before returning so the child begins tearing down at once
+        for pid in targets {
+            _ = kill(-pid, SIGHUP)
+            _ = kill(pid, SIGHUP)
+            _ = kill(-pid, SIGTERM)
+            _ = kill(pid, SIGTERM)
+        }
+
+        if asyncReap {
+            inFlightReapLock.lock()
+            inFlightReapPids.formUnion(targets)
+            inFlightReapLock.unlock()
+
+            reapQueue.async { [weak self] in
+                self?.reapProcessGroupsParallel(pids: targets, gracefulBudgetMs: 150, killBudgetMs: 50, alreadySignaled: true)
+                try? FileManager.default.removeItem(atPath: pidFile)
+                guard let self else { return }
+                self.inFlightReapLock.lock()
+                self.inFlightReapPids.subtract(targets)
+                self.inFlightReapLock.unlock()
+            }
+        } else {
+            reapProcessGroupsParallel(pids: targets, gracefulBudgetMs: 80, killBudgetMs: 30, alreadySignaled: true)
+            try? FileManager.default.removeItem(atPath: pidFile)
+        }
     }
 
     private func readPidFile(at path: String) -> pid_t {
@@ -179,37 +320,63 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
         return parsed
     }
 
-    private func reapProcessGroup(pids: [pid_t]) {
-        let targets = Set(pids.filter { $0 > 1 })
+    private func reapProcessGroupsParallel(
+        pids: Set<pid_t>,
+        gracefulBudgetMs: Int,
+        killBudgetMs: Int,
+        alreadySignaled: Bool = false
+    ) {
+        let targets = pids.filter { $0 > 1 }
         guard !targets.isEmpty else { return }
 
-        for pid in targets {
-            _ = kill(-pid, SIGHUP)
-            _ = kill(pid, SIGHUP)
-            _ = kill(-pid, SIGTERM)
-            _ = kill(pid, SIGTERM)
+        if !alreadySignaled {
+            for pid in targets {
+                _ = kill(-pid, SIGHUP)
+                _ = kill(pid, SIGHUP)
+                _ = kill(-pid, SIGTERM)
+                _ = kill(pid, SIGTERM)
+            }
         }
 
         var remaining = targets
-        for _ in 0..<20 {
-            for pid in remaining {
-                var status: Int32 = 0
-                let waited = waitpid(pid, &status, WNOHANG)
-                if waited == pid || (waited == -1 && errno == ECHILD) {
-                    remaining.remove(pid)
-                }
-            }
+        let pollStepUs: useconds_t = 4_000 // 4ms
+        let gracefulIterations = max(1, gracefulBudgetMs / 4)
+        for _ in 0..<gracefulIterations {
+            reapDone(from: &remaining)
             if remaining.isEmpty {
                 return
             }
-            usleep(10_000)
+            usleep(pollStepUs)
         }
 
         for pid in remaining {
             _ = kill(-pid, SIGKILL)
             _ = kill(pid, SIGKILL)
+        }
+
+        // Bounded non-blocking reap so an uninterruptible-I/O child can never freeze quit
+        let killIterations = max(1, killBudgetMs / 4)
+        for _ in 0..<killIterations {
+            reapDone(from: &remaining)
+            if remaining.isEmpty {
+                return
+            }
+            usleep(pollStepUs)
+        }
+    }
+
+    private func reapDone(from remaining: inout Set<pid_t>) {
+        for pid in remaining {
             var status: Int32 = 0
-            _ = waitpid(pid, &status, 0)
+            let waited = waitpid(pid, &status, WNOHANG)
+            if waited == pid {
+                remaining.remove(pid)
+            } else if waited == -1 && errno == ECHILD {
+                // Not a direct child (or already reaped); check if process is still alive
+                if kill(pid, 0) != 0 && errno == ESRCH {
+                    remaining.remove(pid)
+                }
+            }
         }
     }
 
@@ -218,12 +385,12 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
         if FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
             return path
         }
-        return FileManager.default.homeDirectoryForCurrentUser.path
+        return Self.cachedHomePath
     }
 
     private func buildEnvironment(for session: SessionItem, pidFilePath: String) -> [String] {
         var env = ProcessInfo.processInfo.environment
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let home = Self.cachedHomePath
 
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
@@ -295,6 +462,39 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
           exec agy
         fi
         """
+    }
+
+    private func needsFallbackConversationImport(cid: String?) -> Bool {
+        if let envDir = ProcessInfo.processInfo.environment["MYAGY_AGY_DIR"], !envDir.isEmpty {
+            return false
+        }
+        guard let rawCid = cid?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawCid.isEmpty,
+              !rawCid.contains("/"),
+              !rawCid.contains("\\"),
+              !rawCid.contains("..") else {
+            return false
+        }
+        let fm = FileManager.default
+        let ideBase = Self.cachedHomePath + "/.gemini/antigravity"
+        let cliBase = Self.cachedHomePath + "/.gemini/antigravity-cli"
+        let srcDBPath = ideBase + "/conversations/\(rawCid).db"
+        guard fm.fileExists(atPath: srcDBPath) else { return false }
+
+        let dstDBPath = cliBase + "/conversations/\(rawCid).db"
+        if !fm.fileExists(atPath: dstDBPath) { return true }
+
+        let srcAnn = ideBase + "/annotations/\(rawCid).pbtxt"
+        let dstAnn = cliBase + "/annotations/\(rawCid).pbtxt"
+        if fm.fileExists(atPath: srcAnn) && !fm.fileExists(atPath: dstAnn) { return true }
+
+        let srcBrain = ideBase + "/brain/\(rawCid)"
+        let dstBrain = cliBase + "/brain/\(rawCid)"
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: srcBrain, isDirectory: &isDir), isDir.boolValue, !fm.fileExists(atPath: dstBrain) {
+            return true
+        }
+        return false
     }
 
     private func ensureFallbackConversationImported(cid: String?) {
@@ -381,13 +581,25 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
         }
     }
 
-    private func applyAppearance(theme: AppTheme, fontSize: Int, to terminalView: LocalProcessTerminalView) {
-        terminalView.font = AppTheme.terminalFont(size: fontSize, family: currentFontFamily)
-        terminalView.nativeBackgroundColor = theme.terminalBackground
-        terminalView.nativeForegroundColor = theme.terminalForeground
-        terminalView.caretColor = theme.caretColor
-        terminalView.selectedTextBackgroundColor = theme.selectionColor
-        terminalView.installColors(theme.ansiColors)
-        terminalView.needsDisplay = true
+    private func applyAppearance(
+        theme: AppTheme,
+        font: NSFont,
+        applyFont: Bool,
+        applyThemeColors: Bool,
+        to terminalView: LocalProcessTerminalView
+    ) {
+        if applyFont {
+            terminalView.font = font
+        }
+        if applyThemeColors {
+            terminalView.nativeBackgroundColor = theme.terminalBackground
+            terminalView.nativeForegroundColor = theme.terminalForeground
+            terminalView.caretColor = theme.caretColor
+            terminalView.selectedTextBackgroundColor = theme.selectionColor
+            terminalView.installColors(theme.ansiColors)
+        }
+        if !terminalView.isUsingMetalRenderer {
+            terminalView.needsDisplay = true
+        }
     }
 }

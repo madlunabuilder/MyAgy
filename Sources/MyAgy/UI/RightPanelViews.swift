@@ -7,6 +7,7 @@ enum RightInspectorTab: Equatable {
 }
 
 final class RightInspectorState: ObservableObject {
+    @Published var isVisible: Bool = false
     @Published var activeTab: RightInspectorTab = .tokens
     @Published var presetMode: String = "custom"
     @Published var selectedThemeId: ThemeID = .claudeCode
@@ -75,16 +76,22 @@ struct RightInspectorRootView: View {
     @ObservedObject var metricsStore: TokenMetricsStore
 
     var body: some View {
-        ZStack {
-            switch state.activeTab {
-            case .tokens:
-                TokenInspectorView(store: metricsStore, onClose: { state.onClose?() })
-            case .appearance:
-                AppearanceInspectorView(state: state)
+        Group {
+            if state.isVisible {
+                ZStack {
+                    switch state.activeTab {
+                    case .tokens:
+                        TokenInspectorView(store: metricsStore, onClose: { state.onClose?() })
+                    case .appearance:
+                        AppearanceInspectorView(state: state)
+                    }
+                }
+                .id("\(state.activeTheme.id.rawValue)|\(state.presetMode)|\(state.uiFontFamily)|\(state.uiFontSize)")
+                .environment(\.colorScheme, state.activeTheme.isDark ? .dark : .light)
+            } else {
+                Color.clear
             }
         }
-        .id("\(state.activeTheme.id.rawValue)|\(state.presetMode)|\(state.uiFontFamily)|\(state.uiFontSize)")
-        .environment(\.colorScheme, state.activeTheme.isDark ? .dark : .light)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(PanelTheme.bg)
     }
@@ -390,10 +397,7 @@ private struct DailyTokenBarChartView: View {
     }
 
     private var todayId: String {
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "yyyy-MM-dd"
-        return df.string(from: Date())
+        formatLocalDayKey(Date())
     }
 
     private var hoveredPoint: DailyTokenPoint? {
@@ -447,10 +451,11 @@ private struct DailyTokenBarChartView: View {
                     .foregroundColor(PanelTheme.text4)
                     .padding(.top, 0)
 
+                let currentTodayId = todayId
                 HStack(alignment: .bottom, spacing: 5) {
                     ForEach(Array(points.enumerated()), id: \.element.id) { idx, pt in
                         let isHovered = (hoveredId == pt.id)
-                        let isToday = (pt.id == todayId)
+                        let isToday = (pt.id == currentTodayId)
                         let barHeight: CGFloat = pt.totalTokens > 0
                             ? max(6, CGFloat(pt.totalTokens) / CGFloat(maxTokens) * 88.0)
                             : 2.0

@@ -68,7 +68,8 @@ enum AgyConversationCleaner {
 
             readGroup.enter()
             DispatchQueue.global(qos: .utility).async {
-                collectedData = pipe.fileHandleForReading.readDataToEndOfFile()
+                collectedData = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
+                try? pipe.fileHandleForReading.close()
                 readGroup.leave()
             }
 
@@ -76,7 +77,10 @@ enum AgyConversationCleaner {
             let timedOut = (waitResult == .timedOut)
             if timedOut {
                 process.terminate()
-                _ = sem.wait(timeout: .now() + 2.0)
+                if sem.wait(timeout: .now() + 2.0) == .timedOut, process.isRunning {
+                    _ = kill(process.processIdentifier, SIGKILL)
+                    _ = sem.wait(timeout: .now() + 1.0)
+                }
             }
             _ = readGroup.wait(timeout: .now() + 2.0)
 

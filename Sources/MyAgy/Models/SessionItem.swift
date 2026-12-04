@@ -67,8 +67,11 @@ struct SessionItem: Identifiable, Equatable {
     var relativeTimeText: String
     var isArchived: Bool = false
 
+    private static let cachedHomePath = FileManager.default.homeDirectoryForCurrentUser.path
+    private static let cachedHomePrefix = cachedHomePath + "/"
+
     var effectiveWorkingDirectory: String {
-        workspacePath ?? FileManager.default.homeDirectoryForCurrentUser.path
+        workspacePath ?? Self.cachedHomePath
     }
 
     var displayPath: String {
@@ -79,12 +82,11 @@ struct SessionItem: Identifiable, Equatable {
     }
 
     static func abbreviatePath(_ path: String) -> String {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        if path == home {
+        if path == cachedHomePath {
             return "~"
         }
-        if path.hasPrefix(home + "/") {
-            return "~" + path.dropFirst(home.count)
+        if path.hasPrefix(cachedHomePrefix) {
+            return "~" + path.dropFirst(cachedHomePath.count)
         }
         return path
     }

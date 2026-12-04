@@ -5,13 +5,25 @@ enum AccountService {
         pattern: #"applyAuthResult:\s*email=([^\s,]+)|OAuth:\s*authenticated successfully as\s+([^\s,]+)|(Logging out current user)"#,
         options: []
     )
+    private static let cacheLock = NSLock()
+    private static var cachedAccountSignature: String?
+    private static var cachedAccountName: String?
+    private static var cachedVersionSignature: String?
+    private static var cachedCLIVersion: String?
+    private static let cachedHomePath = FileManager.default.homeDirectoryForCurrentUser.path
+
+    private static func fileStamp(at path: String, fm: FileManager) -> String {
+        guard let attrs = try? fm.attributesOfItem(atPath: path) else { return "0:0" }
+        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "\(Int64(mtime * 1000)):\(size)"
+    }
 
     static func resolveAccountName() -> String? {
         let fm = FileManager.default
-        let home = fm.homeDirectoryForCurrentUser.path
+        let home = cachedHomePath
         let envAgyDir = ProcessInfo.processInfo.environment["MYAGY_AGY_DIR"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasOverrideDir = (envAgyDir != nil && !(envAgyDir?.isEmpty ?? true))
 
         let agyDir: String
         let liveStatePath: String
@@ -23,18 +35,48 @@ enum AccountService {
             liveStatePath = (home as NSString).appendingPathComponent(".cache/agy-statusline/live_state.json")
         }
 
+        let cliLogPath = (agyDir as NSString).appendingPathComponent("cli.log")
+        let logDirPath = (agyDir as NSString).appendingPathComponent("log")
+        let quickSig = "\(agyDir)|\(fileStamp(at: cliLogPath, fm: fm))|\(fileStamp(at: logDirPath, fm: fm))|\(fileStamp(at: liveStatePath, fm: fm))"
+
+        cacheLock.lock()
+        if cachedAccountSignature == quickSig {
+            let result = cachedAccountName
+            cacheLock.unlock()
+            return result
+        }
+        cacheLock.unlock()
+
+        let resolved = computeAccountName(
+            fm: fm,
+            cliLogPath: cliLogPath,
+            logDirPath: logDirPath,
+            liveStatePath: liveStatePath
+        )
+
+        cacheLock.lock()
+        cachedAccountSignature = quickSig
+        cachedAccountName = resolved
+        cacheLock.unlock()
+        return resolved
+    }
+
+    private static func computeAccountName(
+        fm: FileManager,
+        cliLogPath: String,
+        logDirPath: String,
+        liveStatePath: String
+    ) -> String? {
         // Collect log candidates: cli.log first, then top 3 newest log/cli-*.log deduplicated by realpath
         var logCandidates: [String] = []
         var seenRealPaths: Set<String> = []
 
-        let cliLogPath = (agyDir as NSString).appendingPathComponent("cli.log")
         if fm.fileExists(atPath: cliLogPath) {
             let rp = URL(fileURLWithPath: cliLogPath).resolvingSymlinksInPath().path
             seenRealPaths.insert(rp)
             logCandidates.append(cliLogPath)
         }
 
-        let logDirPath = (agyDir as NSString).appendingPathComponent("log")
         if let entries = try? fm.contentsOfDirectory(atPath: logDirPath) {
             var dated: [(TimeInterval, String)] = []
             for name in entries where name.hasPrefix("cli-") && name.hasSuffix(".log") {
@@ -96,7 +138,6 @@ enum AccountService {
             return cached
         }
 
-        _ = hasOverrideDir
         return nil
     }
 
@@ -116,16 +157,32 @@ enum AccountService {
         return "Antigravity CLI v\(cleaned)"
     }
 
-    static func resolveCLIVersion() -> String? {
+    static func resolveCLIVersion(forceRefresh: Bool = false) -> String? {
         let fm = FileManager.default
-        let home = fm.homeDirectoryForCurrentUser.path
+        let home = cachedHomePath
         let candidates = [
             "\(home)/.local/bin/agy",
             "/opt/homebrew/bin/agy",
             "/usr/local/bin/agy",
         ]
         guard let agyPath = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) else {
+            cacheLock.lock()
+            cachedVersionSignature = nil
+            cachedCLIVersion = nil
+            cacheLock.unlock()
             return nil
+        }
+
+        let resolvedBinary = URL(fileURLWithPath: agyPath).resolvingSymlinksInPath().path
+        let sig = "\(resolvedBinary)|\(fileStamp(at: resolvedBinary, fm: fm))"
+        if !forceRefresh {
+            cacheLock.lock()
+            if cachedVersionSignature == sig {
+                let version = cachedCLIVersion
+                cacheLock.unlock()
+                return version
+            }
+            cacheLock.unlock()
         }
 
         let process = Process()
@@ -161,14 +218,18 @@ enum AccountService {
         let readGroup = DispatchGroup()
         readGroup.enter()
         DispatchQueue.global(qos: .utility).async {
-            collectedData = pipe.fileHandleForReading.readDataToEndOfFile()
+            collectedData = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
+            try? pipe.fileHandleForReading.close()
             readGroup.leave()
         }
 
         let timedOut = (sem.wait(timeout: .now() + 5.0) == .timedOut)
         if timedOut {
             process.terminate()
-            _ = sem.wait(timeout: .now() + 1.0)
+            if sem.wait(timeout: .now() + 1.0) == .timedOut, process.isRunning {
+                _ = kill(process.processIdentifier, SIGKILL)
+                _ = sem.wait(timeout: .now() + 0.5)
+            }
         }
         _ = readGroup.wait(timeout: .now() + 1.0)
 
@@ -177,6 +238,11 @@ enum AccountService {
             .split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty })
+
+        cacheLock.lock()
+        cachedVersionSignature = sig
+        cachedCLIVersion = output
+        cacheLock.unlock()
         return output
     }
 

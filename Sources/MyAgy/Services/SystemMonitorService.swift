@@ -32,9 +32,28 @@ final class SystemMonitorService {
     private static let bytesPerGiB: Double = 1_073_741_824.0
     private static let validTempRange: ClosedRange<Double> = 15.0...115.0
 
+    private let hostPort: mach_port_t
+    private let pageSizeBytes: UInt64
     private var previousCPUTicks: (user: UInt32, system: UInt32, idle: UInt32, nice: UInt32)?
     private lazy var smcReader = AppleSMCTemperatureReader()
     private lazy var hidReader = IOHIDTemperatureReader()
+
+    init() {
+        let port = mach_host_self()
+        self.hostPort = port
+        var ps: vm_size_t = 0
+        if host_page_size(port, &ps) == KERN_SUCCESS, ps > 0 {
+            self.pageSizeBytes = UInt64(ps)
+        } else {
+            self.pageSizeBytes = UInt64(getpagesize())
+        }
+    }
+
+    deinit {
+        if hostPort != MACH_PORT_NULL {
+            mach_port_deallocate(mach_task_self_, hostPort)
+        }
+    }
 
     // MARK: - Sampling
 
@@ -106,7 +125,7 @@ final class SystemMonitorService {
         )
         let kr: kern_return_t = withUnsafeMutablePointer(to: &loadInfo) { ptr in
             ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
-                host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, intPtr, &count)
+                host_statistics(hostPort, HOST_CPU_LOAD_INFO, intPtr, &count)
             }
         }
         guard kr == KERN_SUCCESS else { return nil }
@@ -135,8 +154,7 @@ final class SystemMonitorService {
 
     private func sampleMemoryUsage() -> (used: UInt64, total: UInt64, percent: Double) {
         let total = ProcessInfo.processInfo.physicalMemory
-        var pageSize: vm_size_t = 0
-        guard host_page_size(mach_host_self(), &pageSize) == KERN_SUCCESS, pageSize > 0 else {
+        guard pageSizeBytes > 0 else {
             return (0, total, 0.0)
         }
 
@@ -146,7 +164,7 @@ final class SystemMonitorService {
         )
         let kr: kern_return_t = withUnsafeMutablePointer(to: &vmStats) { ptr in
             ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, intPtr, &count)
+                host_statistics64(hostPort, HOST_VM_INFO64, intPtr, &count)
             }
         }
         guard kr == KERN_SUCCESS else {
@@ -160,7 +178,7 @@ final class SystemMonitorService {
         let wiredPages = UInt64(vmStats.wire_count)
         let compressedPages = UInt64(vmStats.compressor_page_count)
 
-        let rawUsed = (appPages + wiredPages + compressedPages) * UInt64(pageSize)
+        let rawUsed = (appPages + wiredPages + compressedPages) * pageSizeBytes
         let used = min(total, rawUsed)
         let percent = total > 0 ? (Double(used) / Double(total) * 100.0) : 0.0
         return (used, total, min(100.0, max(0.0, percent)))
@@ -227,7 +245,9 @@ private final class AppleSMCTemperatureReader {
     private var connection: io_connect_t = 0
     private var openAttempted = false
     private var cachedKey: CachedKey?
-    private var probeExhausted = false
+    private var nextProbeRetryUptime: TimeInterval = 0
+    private var smcInputBuf = [UInt8](repeating: 0, count: AppleSMCTemperatureReader.smcStructSize)
+    private var smcOutputBuf = [UInt8](repeating: 0, count: AppleSMCTemperatureReader.smcStructSize)
 
     deinit {
         if connection != 0 {
@@ -247,7 +267,8 @@ private final class AppleSMCTemperatureReader {
             cachedKey = nil
         }
 
-        guard !probeExhausted else { return nil }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        guard nowUptime >= nextProbeRetryUptime else { return nil }
 
         for keyName in Self.candidateKeys {
             let keyCode = Self.fourCC(keyName)
@@ -260,11 +281,12 @@ private final class AppleSMCTemperatureReader {
             )
             if let value = readValue(for: candidate), validRange.contains(value) {
                 cachedKey = candidate
+                nextProbeRetryUptime = 0
                 return (value, "SMC \(keyName)")
             }
         }
 
-        probeExhausted = true
+        nextProbeRetryUptime = nowUptime + 60.0
         return nil
     }
 
@@ -285,36 +307,37 @@ private final class AppleSMCTemperatureReader {
         return true
     }
 
+    private func zeroBuffers() {
+        smcInputBuf.withUnsafeMutableBytes { _ = memset($0.baseAddress, 0, Self.smcStructSize) }
+        smcOutputBuf.withUnsafeMutableBytes { _ = memset($0.baseAddress, 0, Self.smcStructSize) }
+    }
+
     private func queryKeyInfo(fourCC: UInt32) -> (dataSize: UInt32, dataType: UInt32)? {
-        var input = [UInt8](repeating: 0, count: Self.smcStructSize)
-        var output = [UInt8](repeating: 0, count: Self.smcStructSize)
+        zeroBuffers()
+        Self.writeUInt32(fourCC, to: &smcInputBuf, offset: Self.offsetKey)
+        smcInputBuf[Self.offsetData8] = Self.kSMCGetKeyInfo
 
-        Self.writeUInt32(fourCC, to: &input, offset: Self.offsetKey)
-        input[Self.offsetData8] = Self.kSMCGetKeyInfo
+        guard callSMC() else { return nil }
 
-        guard callSMC(input: &input, output: &output) else { return nil }
-
-        let dataSize = Self.readUInt32(from: output, offset: Self.offsetKeyInfoDataSize)
-        let dataType = Self.readUInt32(from: output, offset: Self.offsetKeyInfoDataType)
+        let dataSize = Self.readUInt32(from: smcOutputBuf, offset: Self.offsetKeyInfoDataSize)
+        let dataType = Self.readUInt32(from: smcOutputBuf, offset: Self.offsetKeyInfoDataType)
         guard dataSize > 0, dataSize <= 32 else { return nil }
         return (dataSize, dataType)
     }
 
     private func readValue(for key: CachedKey) -> Double? {
-        var input = [UInt8](repeating: 0, count: Self.smcStructSize)
-        var output = [UInt8](repeating: 0, count: Self.smcStructSize)
+        zeroBuffers()
+        Self.writeUInt32(key.fourCC, to: &smcInputBuf, offset: Self.offsetKey)
+        Self.writeUInt32(key.dataSize, to: &smcInputBuf, offset: Self.offsetKeyInfoDataSize)
+        smcInputBuf[Self.offsetData8] = Self.kSMCReadKey
 
-        Self.writeUInt32(key.fourCC, to: &input, offset: Self.offsetKey)
-        Self.writeUInt32(key.dataSize, to: &input, offset: Self.offsetKeyInfoDataSize)
-        input[Self.offsetData8] = Self.kSMCReadKey
-
-        guard callSMC(input: &input, output: &output) else { return nil }
+        guard callSMC() else { return nil }
 
         let typeStr = Self.fourCCString(key.dataType)
-        let b0 = output[Self.offsetBytes]
-        let b1 = output[Self.offsetBytes + 1]
-        let b2 = output[Self.offsetBytes + 2]
-        let b3 = output[Self.offsetBytes + 3]
+        let b0 = smcOutputBuf[Self.offsetBytes]
+        let b1 = smcOutputBuf[Self.offsetBytes + 1]
+        let b2 = smcOutputBuf[Self.offsetBytes + 2]
+        let b3 = smcOutputBuf[Self.offsetBytes + 3]
 
         switch typeStr {
         case "sp78":
@@ -335,10 +358,10 @@ private final class AppleSMCTemperatureReader {
         }
     }
 
-    private func callSMC(input: inout [UInt8], output: inout [UInt8]) -> Bool {
+    private func callSMC() -> Bool {
         var outSize = Self.smcStructSize
-        let kr: kern_return_t = input.withUnsafeBytes { inBuf in
-            output.withUnsafeMutableBytes { outBuf in
+        let kr: kern_return_t = smcInputBuf.withUnsafeBytes { inBuf in
+            smcOutputBuf.withUnsafeMutableBytes { outBuf in
                 guard let inBase = inBuf.baseAddress, let outBase = outBuf.baseAddress else {
                     return KERN_INVALID_ADDRESS
                 }
@@ -412,6 +435,13 @@ private final class IOHIDTemperatureReader {
     private var fnCopyEvent: CopyEventFn?
     private var fnGetFloatValue: GetFloatValueFn?
 
+    private struct CachedSensor {
+        let service: CFTypeRef
+        let isPreferred: Bool
+    }
+    private var cachedSensors: [CachedSensor] = []
+    private var sensorsRefreshedUptime: TimeInterval = 0
+
     func readTemperature(validRange: ClosedRange<Double>) -> (celsius: Double, source: String)? {
         guard ensureInitialized(),
               let client,
@@ -421,48 +451,62 @@ private final class IOHIDTemperatureReader {
               let fnGetFloatValue
         else { return nil }
 
-        guard let servicesCF = fnCopyServices(client)?.takeRetainedValue() else { return nil }
-        let count = CFArrayGetCount(servicesCF)
-        guard count > 0 else { return nil }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        if cachedSensors.isEmpty || (nowUptime - sensorsRefreshedUptime) >= 300.0 {
+            if let servicesCF = fnCopyServices(client)?.takeRetainedValue() {
+                let count = CFArrayGetCount(servicesCF)
+                var next: [CachedSensor] = []
+                next.reserveCapacity(count)
+                for idx in 0..<count {
+                    guard let rawPtr = CFArrayGetValueAtIndex(servicesCF, idx) else { continue }
+                    let service = Unmanaged<CFTypeRef>.fromOpaque(rawPtr).takeUnretainedValue()
+                    let productName: String
+                    if let prop = fnCopyProperty(service, "Product" as CFString)?.takeRetainedValue() as? String {
+                        productName = prop
+                    } else {
+                        productName = ""
+                    }
+                    let lower = productName.lowercased()
+                    let isPreferred = lower.contains("tdie") || lower.contains("soc mtr") || lower.contains("pacc") ||
+                        lower.contains("eacc") || lower.contains("cpu") || lower.contains("die")
+                    next.append(CachedSensor(service: service, isPreferred: isPreferred))
+                }
+                cachedSensors = next
+                sensorsRefreshedUptime = nowUptime
+            }
+        }
 
-        var preferredTemps: [Double] = []
-        var fallbackTemps: [Double] = []
+        guard !cachedSensors.isEmpty else { return nil }
 
-        for idx in 0..<count {
-            guard let rawPtr = CFArrayGetValueAtIndex(servicesCF, idx) else { continue }
-            let service = Unmanaged<CFTypeRef>.fromOpaque(rawPtr).takeUnretainedValue()
+        var preferredSum = 0.0
+        var preferredCount = 0
+        var fallbackSum = 0.0
+        var fallbackCount = 0
 
-            guard let event = fnCopyEvent(service, Self.kIOHIDEventTypeTemperature, nil, 0)?.takeRetainedValue() else {
+        for sensor in cachedSensors {
+            guard let event = fnCopyEvent(sensor.service, Self.kIOHIDEventTypeTemperature, nil, 0)?.takeRetainedValue() else {
                 continue
             }
             let temp = fnGetFloatValue(event, Self.kIOHIDEventFieldTemperatureLevel)
             guard temp.isFinite, validRange.contains(temp) else { continue }
 
-            let productName: String
-            if let prop = fnCopyProperty(service, "Product" as CFString)?.takeRetainedValue() as? String {
-                productName = prop
+            if sensor.isPreferred {
+                preferredSum += temp
+                preferredCount += 1
             } else {
-                productName = ""
-            }
-
-            let lower = productName.lowercased()
-            if lower.contains("tdie") || lower.contains("soc mtr") || lower.contains("pacc") ||
-                lower.contains("eacc") || lower.contains("cpu") || lower.contains("die")
-            {
-                preferredTemps.append(temp)
-            } else {
-                fallbackTemps.append(temp)
+                fallbackSum += temp
+                fallbackCount += 1
             }
         }
 
-        if !preferredTemps.isEmpty {
-            let avg = preferredTemps.reduce(0, +) / Double(preferredTemps.count)
-            return (avg, "SoC/CPU")
+        if preferredCount > 0 {
+            return (preferredSum / Double(preferredCount), "SoC/CPU")
         }
-        if !fallbackTemps.isEmpty {
-            let avg = fallbackTemps.reduce(0, +) / Double(fallbackTemps.count)
-            return (avg, "传感器")
+        if fallbackCount > 0 {
+            return (fallbackSum / Double(fallbackCount), "传感器")
         }
+        // Force refresh on next call if cached sensors stopped responding
+        cachedSensors.removeAll(keepingCapacity: true)
         return nil
     }
 

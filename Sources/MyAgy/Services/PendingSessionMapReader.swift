@@ -5,6 +5,7 @@ enum PendingSessionMapReader {
         pattern: #"^pending-[A-Za-z0-9-]{1,80}$"#,
         options: []
     )
+    private static let cachedHomePath = FileManager.default.homeDirectoryForCurrentUser.path
 
     static func conversationId(forPendingId pendingId: String) -> String? {
         let nsId = pendingId as NSString
@@ -13,7 +14,6 @@ enum PendingSessionMapReader {
             return nil
         }
 
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
         let envDir = ProcessInfo.processInfo.environment["MYAGY_AGY_DIR"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -21,7 +21,7 @@ enum PendingSessionMapReader {
         if let envDir, !envDir.isEmpty {
             mapDir = (envDir as NSString).appendingPathComponent("pending_map")
         } else {
-            mapDir = (home as NSString).appendingPathComponent(".cache/agy-statusline/pending_map")
+            mapDir = (cachedHomePath as NSString).appendingPathComponent(".cache/agy-statusline/pending_map")
         }
 
         let filePath = (mapDir as NSString).appendingPathComponent("\(pendingId).json")
@@ -32,5 +32,15 @@ enum PendingSessionMapReader {
             return nil
         }
         return cid
+    }
+
+    static func conversationIds(forPendingIds pendingIds: [String]) -> [String: String] {
+        var result: [String: String] = [:]
+        for pid in pendingIds {
+            if let cid = conversationId(forPendingId: pid) {
+                result[pid] = cid
+            }
+        }
+        return result
     }
 }

@@ -15,6 +15,9 @@ final class BottomStatusBarView: NSView {
     private let systemMonitor = SystemMonitorService()
     private var latestMetrics: SystemMetricsSnapshot?
     private var isSamplingMetrics = false
+    private var lastRenderedClockKey: String = ""
+    private var lastRenderedMetricsKey: String = ""
+    private var occlusionObserver: NSObjectProtocol?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -32,10 +35,25 @@ final class BottomStatusBarView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil {
+        if let obs = occlusionObserver {
+            NotificationCenter.default.removeObserver(obs)
+            occlusionObserver = nil
+        }
+        if let win = window {
             refresh()
             startMinuteAlignedTimer()
             startMetricsTimers()
+            occlusionObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification,
+                object: win,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self, let w = self.window else { return }
+                if w.occlusionState.contains(.visible) {
+                    self.refresh()
+                    self.triggerMetricsSample()
+                }
+            }
         } else {
             stopTimers()
         }
@@ -45,6 +63,8 @@ final class BottomStatusBarView: NSView {
         currentTheme = theme
         layer?.backgroundColor = theme.headerBackground.cgColor
         topBorder.layer?.backgroundColor = theme.borderColor.cgColor
+        lastRenderedClockKey = ""
+        lastRenderedMetricsKey = ""
         refresh()
         renderMetrics()
     }
@@ -52,6 +72,9 @@ final class BottomStatusBarView: NSView {
     func refresh() {
         let now = Date()
         let p = LunarDateFormatter.parts(for: now)
+        let clockKey = "\(currentTheme.id.rawValue)|\(AppFonts.uiFamily)|\(AppFonts.uiSize)|\(p.date)|\(p.weekday)|\(p.time)|\(p.lunar)"
+        guard clockKey != lastRenderedClockKey else { return }
+        lastRenderedClockKey = clockKey
 
         let regularFont = AppFonts.uiMonoDigit(11, weight: .regular)
         let semiboldFont = AppFonts.uiMonoDigit(11, weight: .semibold)
@@ -120,27 +143,7 @@ final class BottomStatusBarView: NSView {
     }
 
     private func renderMetrics() {
-        let regularFont = AppFonts.uiMonoDigit(11, weight: .regular)
-        let semiboldFont = AppFonts.uiMonoDigit(11, weight: .semibold)
-
-        let labelAttrs: [NSAttributedString.Key: Any] = [
-            .font: regularFont,
-            .foregroundColor: currentTheme.secondaryText,
-        ]
-        let separatorAttrs: [NSAttributedString.Key: Any] = [
-            .font: regularFont,
-            .foregroundColor: currentTheme.secondaryText.withAlphaComponent(0.55),
-        ]
-        let valueAttrs: [NSAttributedString.Key: Any] = [
-            .font: semiboldFont,
-            .foregroundColor: currentTheme.primaryText,
-        ]
-        let warnValueAttrs: [NSAttributedString.Key: Any] = [
-            .font: semiboldFont,
-            .foregroundColor: currentTheme.accentColor,
-        ]
-
-        let attr = NSMutableAttributedString()
+        let styleKey = "\(currentTheme.id.rawValue)|\(AppFonts.uiFamily)|\(AppFonts.uiSize)"
         if let snapshot = latestMetrics {
             let cpuValue = SystemMonitorService.formatCPU(snapshot.cpuUsagePercent)
             let memValue = SystemMonitorService.formatMemory(
@@ -148,7 +151,30 @@ final class BottomStatusBarView: NSView {
                 totalBytes: snapshot.memoryTotalBytes
             )
             let tempValue = SystemMonitorService.formatTemperature(snapshot.temperatureCelsius)
+            let metricsKey = "\(styleKey)|\(cpuValue)|\(snapshot.hasHighCPU)|\(memValue)|\(snapshot.hasHighMemory)|\(tempValue)|\(snapshot.hasHighTemperature)"
+            guard metricsKey != lastRenderedMetricsKey else { return }
+            lastRenderedMetricsKey = metricsKey
 
+            let regularFont = AppFonts.uiMonoDigit(11, weight: .regular)
+            let semiboldFont = AppFonts.uiMonoDigit(11, weight: .semibold)
+            let labelAttrs: [NSAttributedString.Key: Any] = [
+                .font: regularFont,
+                .foregroundColor: currentTheme.secondaryText,
+            ]
+            let separatorAttrs: [NSAttributedString.Key: Any] = [
+                .font: regularFont,
+                .foregroundColor: currentTheme.secondaryText.withAlphaComponent(0.55),
+            ]
+            let valueAttrs: [NSAttributedString.Key: Any] = [
+                .font: semiboldFont,
+                .foregroundColor: currentTheme.primaryText,
+            ]
+            let warnValueAttrs: [NSAttributedString.Key: Any] = [
+                .font: semiboldFont,
+                .foregroundColor: currentTheme.accentColor,
+            ]
+
+            let attr = NSMutableAttributedString()
             attr.append(NSAttributedString(string: "CPU ", attributes: labelAttrs))
             attr.append(NSAttributedString(string: cpuValue, attributes: snapshot.hasHighCPU ? warnValueAttrs : valueAttrs))
             attr.append(NSAttributedString(string: " | ", attributes: separatorAttrs))
@@ -157,15 +183,30 @@ final class BottomStatusBarView: NSView {
             attr.append(NSAttributedString(string: " | ", attributes: separatorAttrs))
             attr.append(NSAttributedString(string: tempValue, attributes: snapshot.hasHighTemperature ? warnValueAttrs : valueAttrs))
 
+            metricsLabel.attributedStringValue = attr
             metricsLabel.toolTip = SystemMonitorService.formatTooltip(snapshot)
         } else {
-            attr.append(NSAttributedString(string: "CPU --% | 内存 -- | --°C", attributes: labelAttrs))
+            let placeholderKey = "\(styleKey)|placeholder"
+            guard placeholderKey != lastRenderedMetricsKey else { return }
+            lastRenderedMetricsKey = placeholderKey
+
+            let regularFont = AppFonts.uiMonoDigit(11, weight: .regular)
+            let labelAttrs: [NSAttributedString.Key: Any] = [
+                .font: regularFont,
+                .foregroundColor: currentTheme.secondaryText,
+            ]
+            metricsLabel.attributedStringValue = NSAttributedString(
+                string: "CPU --% | 内存 -- | --°C",
+                attributes: labelAttrs
+            )
             metricsLabel.toolTip = "正在读取系统状态…"
         }
-        metricsLabel.attributedStringValue = attr
     }
 
     private func triggerMetricsSample() {
+        if let win = window, !win.occlusionState.contains(.visible) {
+            return
+        }
         guard !isSamplingMetrics else { return }
         isSamplingMetrics = true
 
@@ -240,7 +281,11 @@ final class BottomStatusBarView: NSView {
         minuteTimer = nil
     }
 
-    private func stopTimers() {
+    func stopTimers() {
+        if let obs = occlusionObserver {
+            NotificationCenter.default.removeObserver(obs)
+            occlusionObserver = nil
+        }
         stopClockTimers()
         stopMetricsTimers()
     }

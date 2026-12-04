@@ -67,6 +67,7 @@ final class SessionStore {
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
     private let isolatedMode: Bool
+    private let persistenceQueue = DispatchQueue(label: "com.myagy.session-persistence", qos: .utility)
 
     private var preferences = UserPreferences()
     private var discoveredConversations: [DiscoveredConversation] = []
@@ -75,10 +76,15 @@ final class SessionStore {
     private var pendingRenamedIds: Set<String> = []
     private var pendingBaselines: [String: (ids: Set<String>, createdAt: Date)] = [:]
 
+    private var cachedSharedOverridesStamp: String?
+    private var cachedSharedOverrides: [String: [String: Any]] = [:]
+
     private(set) var workspaceGroups: [WorkspaceGroup] = []
     private(set) var defaultWorkspaceSessions: [SessionItem] = []
     private(set) var archiveFolderGroups: [ArchiveFolderGroup] = []
     private(set) var unfiledArchivedSessions: [SessionItem] = []
+    private(set) var allSessions: [SessionItem] = []
+    private var sessionsById: [String: SessionItem] = [:]
     private(set) var selectedSessionId: String?
 
     var archiveFolders: [ArchiveFolder] {
@@ -141,13 +147,6 @@ final class SessionStore {
         preferences.terminalFontFamily
     }
 
-    var allSessions: [SessionItem] {
-        workspaceGroups.flatMap { $0.sessions }
-            + defaultWorkspaceSessions
-            + archiveFolderGroups.flatMap { $0.sessions }
-            + unfiledArchivedSessions
-    }
-
     var pendingSessionIds: [String] {
         pendingSessions.map(\.id)
     }
@@ -204,10 +203,18 @@ final class SessionStore {
 
     @discardableResult
     func reloadFromCLI(force: Bool = false) -> Bool {
-        if !force && !agyDataService.hasExternalDataChanged() {
+        guard let result = agyDataService.discoverIfChanged(force: force) else {
             return false
         }
-        let result = agyDataService.discover()
+        applyDiscoveredResult(result)
+        return true
+    }
+
+    func discoverExternalDataOffMain(force: Bool) -> (conversations: [DiscoveredConversation]?, trustedWorkspaces: [String])? {
+        agyDataService.discoverIfChanged(force: force)
+    }
+
+    func applyDiscoveredResult(_ result: (conversations: [DiscoveredConversation]?, trustedWorkspaces: [String])) {
         trustedWorkspaces = result.trustedWorkspaces
 
         if let convs = result.conversations {
@@ -218,21 +225,28 @@ final class SessionStore {
         }
         rebuildGroupedSessions()
         notifyChanged()
-        return true
     }
 
-    func selectSession(id: String?) {
-        if let id, session(withId: id) == nil {
+    func flushPendingWrites() {
+        persistenceQueue.sync {}
+    }
+
+    func selectSession(id: String?, notify: Bool = true) {
+        if let id, sessionsById[id] == nil {
             return
         }
         guard selectedSessionId != id else { return }
         selectedSessionId = id
-        notifyChanged()
+        if notify {
+            notifyChanged()
+        } else {
+            NotificationCenter.default.post(name: .sessionStoreDidChange, object: self)
+        }
     }
 
     func session(withId id: String?) -> SessionItem? {
         guard let id else { return nil }
-        return allSessions.first(where: { $0.id == id })
+        return sessionsById[id]
     }
 
     @discardableResult
@@ -410,7 +424,18 @@ final class SessionStore {
     }
 
     func unmarkDeleted(id: String) {
-        preferences.deletedIds.remove(id)
+        unmarkDeleted(ids: [id])
+    }
+
+    func unmarkDeleted(ids: [String]) {
+        guard !ids.isEmpty else { return }
+        var changed = false
+        for id in ids {
+            if preferences.deletedIds.remove(id) != nil {
+                changed = true
+            }
+        }
+        guard changed else { return }
         savePreferences()
         rebuildGroupedSessions()
         notifyChanged()
@@ -701,63 +726,91 @@ final class SessionStore {
     }
 
     private func readSharedOverrides() -> [String: [String: Any]] {
+        let path = sharedOverridesURL.path
+        guard let attrs = try? fileManager.attributesOfItem(atPath: path) else {
+            cachedSharedOverridesStamp = nil
+            cachedSharedOverrides = [:]
+            return [:]
+        }
+        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let stamp = "\(Int64(mtime * 1000)):\(size)"
+        if stamp == cachedSharedOverridesStamp {
+            return cachedSharedOverrides
+        }
+
         guard let data = try? Data(contentsOf: sharedOverridesURL),
               let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return [:]
         }
         var out: [String: [String: Any]] = [:]
+        out.reserveCapacity(raw.count)
         for (k, v) in raw {
             if let sub = v as? [String: Any] {
                 out[k] = sub
             }
         }
+        cachedSharedOverridesStamp = stamp
+        cachedSharedOverrides = out
         return out
     }
 
     private func saveSharedOverride(cid: String, title: String?, workspaceOverride: String?) {
         guard !cid.hasPrefix("pending-") else { return }
-        var root: [String: Any] = [:]
-        if let data = try? Data(contentsOf: sharedOverridesURL),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            root = obj
-        }
+        let url = sharedOverridesURL
+        let work = {
+            let fm = FileManager.default
+            var root: [String: Any] = [:]
+            if let data = try? Data(contentsOf: url),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                root = obj
+            }
 
-        var entry = (root[cid] as? [String: Any]) ?? [:]
-        if let t = title {
-            let trimmed = t.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                entry.removeValue(forKey: "title")
+            var entry = (root[cid] as? [String: Any]) ?? [:]
+            if let t = title {
+                let trimmed = t.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    entry.removeValue(forKey: "title")
+                } else {
+                    entry["title"] = trimmed
+                }
+            }
+            if let wsOv = workspaceOverride {
+                if wsOv.isEmpty {
+                    entry.removeValue(forKey: "workspace_override")
+                } else {
+                    entry["workspace_override"] = wsOv
+                }
+            }
+            if entry.isEmpty {
+                root.removeValue(forKey: cid)
             } else {
-                entry["title"] = trimmed
+                root[cid] = entry
+            }
+
+            try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if let data = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted]) {
+                try? data.write(to: url, options: .atomic)
             }
         }
-        if let wsOv = workspaceOverride {
-            if wsOv.isEmpty {
-                entry.removeValue(forKey: "workspace_override")
-            } else {
-                entry["workspace_override"] = wsOv
-            }
-        }
-        if entry.isEmpty {
-            root.removeValue(forKey: cid)
+        cachedSharedOverridesStamp = nil
+        if isolatedMode {
+            persistenceQueue.sync(execute: work)
         } else {
-            root[cid] = entry
-        }
-
-        try? fileManager.createDirectory(at: sharedOverridesURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if let data = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted]) {
-            try? data.write(to: sharedOverridesURL, options: .atomic)
+            persistenceQueue.async(execute: work)
         }
     }
 
     private func rebuildGroupedSessions() {
         let sharedOverrides = readSharedOverrides()
 
-        var sessions: [SessionItem] = pendingSessions.map { item in
+        var sessions: [SessionItem] = []
+        sessions.reserveCapacity(pendingSessions.count + discoveredConversations.count)
+        for item in pendingSessions {
             var copy = item
             copy.isPinned = preferences.pinnedIds.contains(item.id)
             copy.isArchived = preferences.archivedIds.contains(item.id)
-            return copy
+            sessions.append(copy)
         }
 
         for conv in discoveredConversations {
@@ -800,18 +853,22 @@ final class SessionStore {
             )
         }
 
-        let activeSessions = sessions.filter { !$0.isArchived }
-        let archivedSessions = sessions.filter { $0.isArchived }
-
+        var activeByWorkspace: [String: [SessionItem]] = [:]
+        var defaultActive: [SessionItem] = []
+        var archivedSessions: [SessionItem] = []
         var workspaceSet: Set<String> = []
-        for s in activeSessions {
-            if let ws = s.workspacePath {
+
+        for s in sessions {
+            if s.isArchived {
+                archivedSessions.append(s)
+                if let ws = s.workspacePath, !preferences.hiddenWorkspaces.contains(ws) {
+                    workspaceSet.insert(ws)
+                }
+            } else if let ws = s.workspacePath {
                 workspaceSet.insert(ws)
-            }
-        }
-        for s in archivedSessions {
-            if let ws = s.workspacePath, !preferences.hiddenWorkspaces.contains(ws) {
-                workspaceSet.insert(ws)
+                activeByWorkspace[ws, default: []].append(s)
+            } else {
+                defaultActive.append(s)
             }
         }
         for ws in trustedWorkspaces {
@@ -825,7 +882,7 @@ final class SessionStore {
 
         var groups: [WorkspaceGroup] = workspaceSet.map { path in
             let folderName = URL(fileURLWithPath: path).lastPathComponent
-            let groupSessions = sortSessions(activeSessions.filter { $0.workspacePath == path })
+            let groupSessions = sortSessions(activeByWorkspace[path] ?? [])
             return WorkspaceGroup(
                 path: path,
                 name: folderName.isEmpty ? path : folderName,
@@ -847,26 +904,55 @@ final class SessionStore {
         }
 
         let validFolderIds = Set(preferences.archiveFolders.map(\.id))
-        let folderGroups: [ArchiveFolderGroup] = preferences.archiveFolders.map { folder in
-            let folderSessions = sortSessions(
-                archivedSessions.filter { preferences.archiveAssignments[$0.id] == folder.id }
-            )
-            return ArchiveFolderGroup(folder: folder, sessions: folderSessions)
-        }
-        let unfiledSessions = sortSessions(
-            archivedSessions.filter { session in
-                guard let fid = preferences.archiveAssignments[session.id] else { return true }
-                return !validFolderIds.contains(fid)
+        var archivedByFolder: [String: [SessionItem]] = [:]
+        var unfiledRaw: [SessionItem] = []
+        for s in archivedSessions {
+            if let fid = preferences.archiveAssignments[s.id], validFolderIds.contains(fid) {
+                archivedByFolder[fid, default: []].append(s)
+            } else {
+                unfiledRaw.append(s)
             }
-        )
+        }
+
+        let folderGroups: [ArchiveFolderGroup] = preferences.archiveFolders.map { folder in
+            ArchiveFolderGroup(folder: folder, sessions: sortSessions(archivedByFolder[folder.id] ?? []))
+        }
+        let unfiledSessions = sortSessions(unfiledRaw)
+        let sortedDefault = sortSessions(defaultActive)
 
         self.workspaceGroups = groups
-        self.defaultWorkspaceSessions = sortSessions(activeSessions.filter { $0.workspacePath == nil })
+        self.defaultWorkspaceSessions = sortedDefault
         self.archiveFolderGroups = folderGroups
         self.unfiledArchivedSessions = unfiledSessions
 
-        if let selected = selectedSessionId,
-           !allSessions.contains(where: { $0.id == selected }) {
+        var flat: [SessionItem] = []
+        flat.reserveCapacity(sessions.count)
+        var byId: [String: SessionItem] = [:]
+        byId.reserveCapacity(sessions.count)
+        for g in groups {
+            for s in g.sessions {
+                flat.append(s)
+                byId[s.id] = s
+            }
+        }
+        for s in sortedDefault {
+            flat.append(s)
+            byId[s.id] = s
+        }
+        for fg in folderGroups {
+            for s in fg.sessions {
+                flat.append(s)
+                byId[s.id] = s
+            }
+        }
+        for s in unfiledSessions {
+            flat.append(s)
+            byId[s.id] = s
+        }
+        self.allSessions = flat
+        self.sessionsById = byId
+
+        if let selected = selectedSessionId, byId[selected] == nil {
             selectedSessionId = nil
         }
     }
@@ -894,9 +980,20 @@ final class SessionStore {
     }
 
     private func savePreferences() {
-        ensureStorageDirectory()
-        guard let data = try? encoder.encode(preferences) else { return }
-        try? data.write(to: preferencesFileURL, options: .atomic)
+        let snapshot = preferences
+        let dirURL = storageDirectoryURL
+        let fileURL = preferencesFileURL
+        let enc = encoder
+        let work = {
+            try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            guard let data = try? enc.encode(snapshot) else { return }
+            try? data.write(to: fileURL, options: .atomic)
+        }
+        if isolatedMode {
+            persistenceQueue.sync(execute: work)
+        } else {
+            persistenceQueue.async(execute: work)
+        }
     }
 
     private func ensureStorageDirectory() {

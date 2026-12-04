@@ -16,9 +16,22 @@ struct ReadOnlySQLiteHandle {
 }
 
 final class AgyDataService {
+    private struct AnnotationCacheEntry {
+        let existed: Bool
+        let mtimeMs: Int64
+        let size: UInt64
+        let title: String?
+    }
+
     let agyDirectoryURL: URL
     private let fileManager = FileManager.default
+    private let stateLock = NSLock()
     private var lastSignature: String = ""
+    private var lastAnnotationsDirStamp: String = ""
+    private var annotationCache: [String: AnnotationCacheEntry] = [:]
+
+    private static let cachedHomePath = FileManager.default.homeDirectoryForCurrentUser.path
+    private static let formatterLock = NSLock()
 
     private static let isoWithFractional: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -29,6 +42,13 @@ final class AgyDataService {
     private static let isoPlain: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    private static let mmddFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MM-dd"
         return f
     }()
 
@@ -67,6 +87,8 @@ final class AgyDataService {
 
     func hasExternalDataChanged() -> Bool {
         let current = computeChangeSignature()
+        stateLock.lock()
+        defer { stateLock.unlock() }
         if current != lastSignature {
             lastSignature = current
             return true
@@ -79,7 +101,34 @@ final class AgyDataService {
     }
 
     func discover() -> (conversations: [DiscoveredConversation]?, trustedWorkspaces: [String]) {
-        lastSignature = computeChangeSignature()
+        let sig = computeChangeSignature()
+        stateLock.lock()
+        lastSignature = sig
+        stateLock.unlock()
+        let trusted = loadTrustedWorkspaces()
+        let conversations = loadConversationsFromSQLite()
+        return (conversations, trusted)
+    }
+
+    /// Thread-safe combined check + discover for background polling.
+    /// Returns `nil` if external data has not changed and `force == false`.
+    func discoverIfChanged(force: Bool) -> (conversations: [DiscoveredConversation]?, trustedWorkspaces: [String])? {
+        let current = computeChangeSignature()
+        if !force {
+            stateLock.lock()
+            let unchanged = (current == lastSignature)
+            if !unchanged {
+                lastSignature = current
+            }
+            stateLock.unlock()
+            if unchanged {
+                return nil
+            }
+        } else {
+            stateLock.lock()
+            lastSignature = current
+            stateLock.unlock()
+        }
         let trusted = loadTrustedWorkspaces()
         let conversations = loadConversationsFromSQLite()
         return (conversations, trusted)
@@ -192,8 +241,7 @@ final class AgyDataService {
         while path.count > 1 && path.hasSuffix("/") {
             path.removeLast()
         }
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        if path == "/" || path == home {
+        if path == "/" || path == cachedHomePath {
             return nil
         }
         return path
@@ -230,10 +278,21 @@ final class AgyDataService {
         }
         defer { sqlite3_finalize(stmt) }
 
+        let annotationsDirPath = agyDirectoryURL.appendingPathComponent("annotations", isDirectory: true).path
+        let currentAnnotationsDirStamp = fileStamp(atPath: annotationsDirPath)
+        stateLock.lock()
+        let annotationsDirUnchanged = (currentAnnotationsDirStamp == lastAnnotationsDirStamp && !lastAnnotationsDirStamp.isEmpty)
+        lastAnnotationsDirStamp = currentAnnotationsDirStamp
+        stateLock.unlock()
+
+        let now = Date()
         var results: [DiscoveredConversation] = []
+        results.reserveCapacity(64)
+        var seenIds: Set<String> = []
         while sqlite3_step(stmt) == SQLITE_ROW {
             let id = columnText(stmt, index: 0)
             guard !id.isEmpty else { continue }
+            seenIds.insert(id)
 
             let dbTitle = columnText(stmt, index: 1)
             let preview = columnText(stmt, index: 2)
@@ -246,7 +305,10 @@ final class AgyDataService {
             let stepCount = Int(sqlite3_column_int(stmt, 5))
             let modifiedStr = columnText(stmt, index: 6)
 
-            let annotationTitle = loadAnnotationTitle(conversationId: id)
+            let annotationTitle = loadAnnotationTitle(
+                conversationId: id,
+                annotationsDirUnchanged: annotationsDirUnchanged
+            )
             let title = resolveTitle(
                 id: id,
                 annotationTitle: annotationTitle,
@@ -255,7 +317,7 @@ final class AgyDataService {
             )
             let workspacePath = resolveWorkspacePath(workspaceURIsJSON: workspaceURIs, projectId: projectId)
             let modifiedAt = parseDate(modifiedStr) ?? Date(timeIntervalSince1970: 0)
-            let relText = formatRelativeTime(modifiedAt)
+            let relText = formatRelativeTime(modifiedAt, now: now)
 
             results.append(
                 DiscoveredConversation(
@@ -268,6 +330,15 @@ final class AgyDataService {
                 )
             )
         }
+
+        stateLock.lock()
+        if annotationCache.count > seenIds.count + 64 {
+            for key in annotationCache.keys where !seenIds.contains(key) {
+                annotationCache.removeValue(forKey: key)
+            }
+        }
+        stateLock.unlock()
+
         return results
     }
 
@@ -300,41 +371,76 @@ final class AgyDataService {
         return nil
     }
 
-    private func loadAnnotationTitle(conversationId: String) -> String? {
-        let pbtxtURL = agyDirectoryURL
-            .appendingPathComponent("annotations", isDirectory: true)
-            .appendingPathComponent("\(conversationId).pbtxt")
-        guard let content = try? String(contentsOf: pbtxtURL, encoding: .utf8),
-              let titleRange = content.range(of: "title:\"") else {
+    private func loadAnnotationTitle(conversationId: String, annotationsDirUnchanged: Bool) -> String? {
+        stateLock.lock()
+        let cached = annotationCache[conversationId]
+        stateLock.unlock()
+
+        if let cached, !cached.existed && annotationsDirUnchanged {
             return nil
         }
 
-        var idx = titleRange.upperBound
-        var extracted = ""
-        var escaped = false
-        while idx < content.endIndex {
-            let ch = content[idx]
-            if escaped {
-                switch ch {
-                case "n": extracted.append("\n")
-                case "t": extracted.append("\t")
-                case "\"": extracted.append("\"")
-                case "\\": extracted.append("\\")
-                default: extracted.append(ch)
-                }
-                escaped = false
-            } else if ch == "\\" {
-                escaped = true
-            } else if ch == "\"" {
-                break
-            } else {
-                extracted.append(ch)
-            }
-            idx = content.index(after: idx)
+        let pbtxtURL = agyDirectoryURL
+            .appendingPathComponent("annotations", isDirectory: true)
+            .appendingPathComponent("\(conversationId).pbtxt")
+        let pbtxtPath = pbtxtURL.path
+
+        guard let attrs = try? fileManager.attributesOfItem(atPath: pbtxtPath) else {
+            stateLock.lock()
+            annotationCache[conversationId] = AnnotationCacheEntry(existed: false, mtimeMs: 0, size: 0, title: nil)
+            stateLock.unlock()
+            return nil
         }
 
-        let trimmed = extracted.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let mtimeMs = Int64(mtime * 1000)
+
+        if let cached, cached.existed && cached.mtimeMs == mtimeMs && cached.size == size {
+            return cached.title
+        }
+
+        let parsedTitle: String?
+        if let content = try? String(contentsOf: pbtxtURL, encoding: .utf8),
+           let titleRange = content.range(of: "title:\"") {
+            var idx = titleRange.upperBound
+            var extracted = ""
+            var escaped = false
+            while idx < content.endIndex {
+                let ch = content[idx]
+                if escaped {
+                    switch ch {
+                    case "n": extracted.append("\n")
+                    case "t": extracted.append("\t")
+                    case "\"": extracted.append("\"")
+                    case "\\": extracted.append("\\")
+                    default: extracted.append(ch)
+                    }
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    break
+                } else {
+                    extracted.append(ch)
+                }
+                idx = content.index(after: idx)
+            }
+            let trimmed = extracted.trimmingCharacters(in: .whitespacesAndNewlines)
+            parsedTitle = trimmed.isEmpty ? nil : trimmed
+        } else {
+            parsedTitle = nil
+        }
+
+        stateLock.lock()
+        annotationCache[conversationId] = AnnotationCacheEntry(
+            existed: true,
+            mtimeMs: mtimeMs,
+            size: size,
+            title: parsedTitle
+        )
+        stateLock.unlock()
+        return parsedTitle
     }
 
     private func resolveTitle(
@@ -370,6 +476,8 @@ final class AgyDataService {
     private func parseDate(_ raw: String) -> Date? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        Self.formatterLock.lock()
+        defer { Self.formatterLock.unlock() }
         if let d = Self.isoWithFractional.date(from: trimmed) ?? Self.isoPlain.date(from: trimmed) {
             return d
         }
@@ -381,16 +489,23 @@ final class AgyDataService {
         return nil
     }
 
-    private func formatRelativeTime(_ date: Date) -> String {
+    private func formatRelativeTime(_ date: Date, now: Date) -> String {
         guard date.timeIntervalSince1970 > 0 else { return "" }
-        let diff = Date().timeIntervalSince(date)
+        let diff = now.timeIntervalSince(date)
         if diff < 60 { return "刚刚" }
         if diff < 3600 { return "\(Int(diff / 60)) 分钟前" }
         if diff < 86400 { return "\(Int(diff / 3600)) 小时前" }
         if diff < 86400 * 7 { return "\(Int(diff / 86400)) 天前" }
-        let df = DateFormatter()
-        df.dateFormat = "MM-dd"
-        return df.string(from: date)
+        Self.formatterLock.lock()
+        defer { Self.formatterLock.unlock() }
+        return Self.mmddFormatter.string(from: date)
+    }
+
+    private func fileStamp(atPath path: String) -> String {
+        guard let attrs = try? fileManager.attributesOfItem(atPath: path) else { return "0:0" }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "\(Int64(mtime * 1000)):\(size)"
     }
 
     private func computeChangeSignature() -> String {
@@ -400,11 +515,6 @@ final class AgyDataService {
             agyDirectoryURL.appendingPathComponent("settings.json").path,
             agyDirectoryURL.appendingPathComponent("annotations").path,
         ]
-        return paths.map { path in
-            guard let attrs = try? fileManager.attributesOfItem(atPath: path) else { return "0:0" }
-            let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-            let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-            return "\(Int64(mtime * 1000)):\(size)"
-        }.joined(separator: "|")
+        return paths.map { fileStamp(atPath: $0) }.joined(separator: "|")
     }
 }

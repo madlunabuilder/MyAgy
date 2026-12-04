@@ -27,11 +27,9 @@ enum WorkspaceFileError: LocalizedError, Equatable {
 }
 
 enum WorkspaceFileService {
-    static func isProtectedPath(_ rawPath: String) -> Bool {
-        let standardized = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+    private static let protectedPathsLowercased: Set<String> = {
         let home = URL(fileURLWithPath: FileManager.default.homeDirectoryForCurrentUser.path).standardizedFileURL.path
-
-        let protected: Set<String> = [
+        let raw: [String] = [
             "/",
             home,
             home + "/Desktop",
@@ -58,7 +56,17 @@ enum WorkspaceFileService {
             "/etc",
             "/opt",
         ]
-        return protected.contains(standardized)
+        return Set(raw.map { $0.lowercased() })
+    }()
+
+    static func isProtectedPath(_ rawPath: String) -> Bool {
+        let standardizedURL = URL(fileURLWithPath: rawPath).standardizedFileURL
+        let standardized = standardizedURL.path.lowercased()
+        if protectedPathsLowercased.contains(standardized) {
+            return true
+        }
+        let resolved = standardizedURL.resolvingSymlinksInPath().path.lowercased()
+        return protectedPathsLowercased.contains(resolved)
     }
 
     static func directoryExists(at path: String) -> Bool {
@@ -107,6 +115,10 @@ enum WorkspaceFileService {
 
         if newURL.path == oldURL.path {
             return .success(AgyDataService.normalizeWorkspacePath(oldURL.path) ?? oldURL.path)
+        }
+
+        if isProtectedPath(newURL.path) {
+            return .failure(.protectedPath(newURL.path))
         }
 
         let isCaseOnlyRename = (oldURL.path.lowercased() == newURL.path.lowercased())

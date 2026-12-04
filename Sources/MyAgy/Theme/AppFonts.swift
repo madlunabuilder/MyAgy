@@ -6,6 +6,16 @@ struct FontChoice: Identifiable, Hashable {
 }
 
 enum AppFonts {
+    private struct FontCacheKey: Hashable {
+        let family: String
+        let sizeTenths: Int
+        let weightRaw: Int
+        let monoDigit: Bool
+    }
+
+    private static let cacheLock = NSLock()
+    private static var fontCache: [FontCacheKey: NSFont] = [:]
+
     static var uiFamily: String = ""
     static var uiSize: Int = 13
 
@@ -15,22 +25,77 @@ enum AppFonts {
 
     static func ui(_ size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
         let scaled = ((size * scale) * 2.0).rounded() / 2.0
-        if !uiFamily.isEmpty, let custom = resolve(family: uiFamily, size: scaled, weight: weight) {
-            return custom
+        let family = uiFamily
+        let key = FontCacheKey(
+            family: family,
+            sizeTenths: Int((scaled * 10.0).rounded()),
+            weightRaw: Int((weight.rawValue * 1000.0).rounded()),
+            monoDigit: false
+        )
+        cacheLock.lock()
+        if let cached = fontCache[key] {
+            cacheLock.unlock()
+            return cached
         }
-        return NSFont.systemFont(ofSize: scaled, weight: weight)
+        cacheLock.unlock()
+
+        let resolved: NSFont
+        if !family.isEmpty, let custom = resolve(family: family, size: scaled, weight: weight) {
+            resolved = custom
+        } else {
+            resolved = NSFont.systemFont(ofSize: scaled, weight: weight)
+        }
+
+        cacheLock.lock()
+        fontCache[key] = resolved
+        cacheLock.unlock()
+        return resolved
     }
 
     static func uiMonoDigit(_ size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
         let scaled = ((size * scale) * 2.0).rounded() / 2.0
-        if !uiFamily.isEmpty, let custom = resolve(family: uiFamily, size: scaled, weight: weight) {
-            return custom
+        let family = uiFamily
+        let key = FontCacheKey(
+            family: family,
+            sizeTenths: Int((scaled * 10.0).rounded()),
+            weightRaw: Int((weight.rawValue * 1000.0).rounded()),
+            monoDigit: true
+        )
+        cacheLock.lock()
+        if let cached = fontCache[key] {
+            cacheLock.unlock()
+            return cached
         }
-        return NSFont.monospacedDigitSystemFont(ofSize: scaled, weight: weight)
+        cacheLock.unlock()
+
+        let resolved: NSFont
+        if !family.isEmpty, let custom = resolve(family: family, size: scaled, weight: weight) {
+            resolved = custom
+        } else {
+            resolved = NSFont.monospacedDigitSystemFont(ofSize: scaled, weight: weight)
+        }
+
+        cacheLock.lock()
+        fontCache[key] = resolved
+        cacheLock.unlock()
+        return resolved
     }
 
     static func resolve(family: String, size: CGFloat, weight: NSFont.Weight) -> NSFont? {
         guard !family.isEmpty else { return nil }
+        let key = FontCacheKey(
+            family: "raw:\(family)",
+            sizeTenths: Int((size * 10.0).rounded()),
+            weightRaw: Int((weight.rawValue * 1000.0).rounded()),
+            monoDigit: false
+        )
+        cacheLock.lock()
+        if let cached = fontCache[key] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
         let fmWeight: Int
         if weight.rawValue <= NSFont.Weight.light.rawValue {
             fmWeight = 3
@@ -43,10 +108,14 @@ enum AppFonts {
         } else {
             fmWeight = 9
         }
-        if let font = NSFontManager.shared.font(withFamily: family, traits: [], weight: fmWeight, size: size) {
-            return font
+        let found = NSFontManager.shared.font(withFamily: family, traits: [], weight: fmWeight, size: size)
+            ?? NSFont(name: family, size: size)
+        if let found {
+            cacheLock.lock()
+            fontCache[key] = found
+            cacheLock.unlock()
         }
-        return NSFont(name: family, size: size)
+        return found
     }
 }
 

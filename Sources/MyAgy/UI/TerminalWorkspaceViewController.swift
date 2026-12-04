@@ -1,5 +1,47 @@
 import AppKit
+import CoreText
 import SwiftTerm
+
+enum TerminalLayoutCalculator {
+    static let horizontalPadding: CGFloat = 6
+    static let minTopPadding: CGFloat = 2
+    static let bottomPadding: CGFloat = 0
+
+    static func cellHeight(for font: NSFont, backingScale: CGFloat) -> CGFloat {
+        let ctFont = font as CTFont
+        let rawHeight = ceil(CTFontGetAscent(ctFont) + CTFontGetDescent(ctFont) + CTFontGetLeading(ctFont))
+        let scale = max(1.0, backingScale)
+        let snapped = ceil(rawHeight * scale) / scale
+        return max(1.0, min(snapped, 8192.0))
+    }
+
+    static func computeTopPadding(containerHeight: CGFloat, cellHeight: CGFloat, backingScale: CGFloat) -> CGFloat {
+        guard containerHeight > 0, cellHeight.isFinite, cellHeight >= 1.0 else {
+            return minTopPadding
+        }
+        let scale = max(1.0, backingScale)
+        let availableHeight = max(cellHeight, containerHeight - minTopPadding - bottomPadding)
+        let targetRows = max(1, Int(floor(availableHeight / cellHeight)))
+        var exactHeight = CGFloat(targetRows) * cellHeight
+        if Int(exactHeight / cellHeight) < targetRows {
+            exactHeight += 1.0 / scale
+        }
+        let rawTop = containerHeight - bottomPadding - exactHeight
+        let snappedTop = floor(rawTop * scale) / scale
+        return max(minTopPadding, snappedTop)
+    }
+
+    static func expectedTerminalFrame(containerBounds: NSRect, font: NSFont, backingScale: CGFloat) -> NSRect {
+        guard containerBounds.width >= 160, containerBounds.height >= 120 else {
+            return NSRect(x: 0, y: 0, width: 800, height: 600)
+        }
+        let ch = cellHeight(for: font, backingScale: backingScale)
+        let top = computeTopPadding(containerHeight: containerBounds.height, cellHeight: ch, backingScale: backingScale)
+        let width = max(120, containerBounds.width - horizontalPadding * 2)
+        let height = max(ch, containerBounds.height - top - bottomPadding)
+        return NSRect(x: 0, y: 0, width: width, height: height)
+    }
+}
 
 protocol TerminalWorkspaceViewControllerDelegate: AnyObject {
     func workspaceDidRequestToggleHibernateCurrentSession()
@@ -21,6 +63,7 @@ final class TerminalWorkspaceViewController: NSViewController {
     private var currentTheme: AppTheme = ThemeID.claudeCode.theme
     private var currentSession: SessionItem?
     private var totalDiscoveredCount: Int = 0
+    private var terminalTopConstraints: [ObjectIdentifier: NSLayoutConstraint] = [:]
 
     override func loadView() {
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 820, height: 600))
@@ -34,6 +77,87 @@ final class TerminalWorkspaceViewController: NSViewController {
         setupTerminalContainer()
         setupPlaceholder()
         applyTheme(currentTheme)
+    }
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        for subview in terminalContainer.subviews {
+            if let term = subview as? LocalProcessTerminalView, !term.isHidden {
+                enableMetalIfNeeded(on: term)
+                updateTerminalVerticalAlignment(for: term)
+            }
+        }
+    }
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        pruneStaleTerminalConstraints()
+        for subview in terminalContainer.subviews {
+            if let term = subview as? LocalProcessTerminalView, !term.isHidden {
+                updateTerminalVerticalAlignment(for: term)
+            }
+        }
+    }
+
+    func expectedTerminalFrame(for font: NSFont) -> NSRect {
+        let scale = view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        return TerminalLayoutCalculator.expectedTerminalFrame(
+            containerBounds: terminalContainer.bounds,
+            font: font,
+            backingScale: scale
+        )
+    }
+
+    func refreshActiveTerminalLayout() {
+        for subview in terminalContainer.subviews {
+            if let term = subview as? LocalProcessTerminalView, !term.isHidden {
+                updateTerminalVerticalAlignment(for: term)
+                if let myAgyTerm = term as? MyAgyTerminalView {
+                    myAgyTerm.syncWindowSizeToProcess(force: false)
+                }
+            }
+        }
+    }
+
+    private func enableMetalIfNeeded(on terminalView: LocalProcessTerminalView) {
+        #if canImport(MetalKit)
+        // SwiftTerm 1.21.0's experimental Metal renderer causes typing flicker on Intel GPUs
+        // (single-frame semaphore drops + full-screen invalidation on synchronized output end).
+        // Default to CoreGraphics with partial-dirty-rect redraws; keep Metal opt-in for testing.
+        guard ProcessInfo.processInfo.environment["MYAGY_ENABLE_METAL"] == "1" else { return }
+        guard terminalView.window != nil, !terminalView.isUsingMetalRenderer else { return }
+        terminalView.metalBufferingMode = .perRowPersistent
+        try? terminalView.setUseMetal(true)
+        #endif
+    }
+
+    private func updateTerminalVerticalAlignment(for terminalView: LocalProcessTerminalView) {
+        guard let topConstraint = terminalTopConstraints[ObjectIdentifier(terminalView)] else { return }
+        let containerHeight = terminalContainer.bounds.height
+        guard containerHeight > 0 else { return }
+
+        let scale = view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let rows = max(1, terminalView.terminal.rows)
+        let optimalHeight = terminalView.getOptimalFrameSize().height
+        let measuredCellHeight = optimalHeight / CGFloat(rows)
+        let cellHeight = (measuredCellHeight.isFinite && measuredCellHeight >= 6)
+            ? measuredCellHeight
+            : TerminalLayoutCalculator.cellHeight(for: terminalView.font, backingScale: scale)
+
+        let desiredTop = TerminalLayoutCalculator.computeTopPadding(
+            containerHeight: containerHeight,
+            cellHeight: cellHeight,
+            backingScale: scale
+        )
+        if abs(topConstraint.constant - desiredTop) > 0.25 {
+            topConstraint.constant = desiredTop
+        }
+    }
+
+    private func pruneStaleTerminalConstraints() {
+        guard !terminalTopConstraints.isEmpty else { return }
+        let liveIds = Set(terminalContainer.subviews.map { ObjectIdentifier($0) })
+        terminalTopConstraints = terminalTopConstraints.filter { liveIds.contains($0.key) }
     }
 
     func applyTheme(_ theme: AppTheme) {
@@ -85,16 +209,45 @@ final class TerminalWorkspaceViewController: NSViewController {
         if let terminalView {
             if terminalView.superview !== terminalContainer {
                 terminalContainer.addSubview(terminalView)
+                let scale = view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+                let initialTop = TerminalLayoutCalculator.computeTopPadding(
+                    containerHeight: terminalContainer.bounds.height,
+                    cellHeight: TerminalLayoutCalculator.cellHeight(for: terminalView.font, backingScale: scale),
+                    backingScale: scale
+                )
+                let topConstraint = terminalView.topAnchor.constraint(
+                    equalTo: terminalContainer.topAnchor,
+                    constant: initialTop
+                )
+                terminalTopConstraints[ObjectIdentifier(terminalView)] = topConstraint
                 NSLayoutConstraint.activate([
-                    terminalView.topAnchor.constraint(equalTo: terminalContainer.topAnchor, constant: 4),
-                    terminalView.bottomAnchor.constraint(equalTo: terminalContainer.bottomAnchor, constant: -4),
-                    terminalView.leadingAnchor.constraint(equalTo: terminalContainer.leadingAnchor, constant: 6),
-                    terminalView.trailingAnchor.constraint(equalTo: terminalContainer.trailingAnchor, constant: -6),
+                    topConstraint,
+                    terminalView.bottomAnchor.constraint(
+                        equalTo: terminalContainer.bottomAnchor,
+                        constant: -TerminalLayoutCalculator.bottomPadding
+                    ),
+                    terminalView.leadingAnchor.constraint(
+                        equalTo: terminalContainer.leadingAnchor,
+                        constant: TerminalLayoutCalculator.horizontalPadding
+                    ),
+                    terminalView.trailingAnchor.constraint(
+                        equalTo: terminalContainer.trailingAnchor,
+                        constant: -TerminalLayoutCalculator.horizontalPadding
+                    ),
                 ])
             }
             terminalView.isHidden = false
             placeholderView.isHidden = true
+            enableMetalIfNeeded(on: terminalView)
+            updateTerminalVerticalAlignment(for: terminalView)
             view.window?.makeFirstResponder(terminalView)
+            if let myAgyTerm = terminalView as? MyAgyTerminalView {
+                DispatchQueue.main.async { [weak self, weak myAgyTerm] in
+                    guard let self, let myAgyTerm, !myAgyTerm.isHidden else { return }
+                    self.updateTerminalVerticalAlignment(for: myAgyTerm)
+                    myAgyTerm.syncWindowSizeToProcess(force: false)
+                }
+            }
         } else {
             placeholderTitle.stringValue = "当前会话已休眠，后台内存已释放"
             placeholderSubtitle.stringValue = session.displayPath

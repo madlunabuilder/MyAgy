@@ -127,6 +127,15 @@ final class SidebarViewController: NSViewController,
     private var isProgrammaticSelection = false
     private var isRestoringExpansion = false
 
+    private var lastWorkspaceStructureKey: [String] = []
+    private var lastDefaultStructureKey: [String] = []
+    private var lastArchiveStructureKey: [String] = []
+    private var lastSyncedSelectedId: String?
+    private var defaultTableNeedsReload = false
+    private var archiveOutlineNeedsReload = false
+    private var lastBadgeSignature: String = ""
+    private var lastAccountSignature: String = ""
+
     private enum ContextTarget {
         case workspace(WorkspaceGroup)
         case session(SessionItem)
@@ -192,12 +201,23 @@ final class SidebarViewController: NSViewController,
 
         defaultTableView.rowHeight = (30 * AppFonts.scale).rounded()
         reloadOutlinePreservingExpansion()
-        reloadArchiveOutlinePreservingExpansion()
-        defaultTableView.reloadData()
+        if isArchiveCollapsed {
+            archiveOutlineNeedsReload = true
+        } else {
+            reloadArchiveOutlinePreservingExpansion()
+            archiveOutlineNeedsReload = false
+        }
+        if isDefaultCollapsed {
+            defaultTableNeedsReload = true
+        } else {
+            defaultTableView.reloadData()
+            defaultTableNeedsReload = false
+        }
         updateRowViewsTheme(outlineView, theme: theme)
         updateRowViewsTheme(archiveOutlineView, theme: theme)
         updateRowViewsTheme(defaultTableView, theme: theme)
-        syncSelection()
+        lastBadgeSignature = ""
+        syncSelection(scrollToVisible: false)
     }
 
     private func applyFonts() {
@@ -216,6 +236,11 @@ final class SidebarViewController: NSViewController,
 
     func updateAccount(name: String?, cliVersion: String? = nil) {
         let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let versionLabel = AccountService.formatCLIVersionLabel(cliVersion)
+        let sig = "\(trimmed)|\(versionLabel)"
+        guard sig != lastAccountSignature else { return }
+        lastAccountSignature = sig
+
         if trimmed.isEmpty {
             accountNameLabel.stringValue = "未检测到账户"
             accountNameLabel.toolTip = "未检测到账户"
@@ -227,7 +252,6 @@ final class SidebarViewController: NSViewController,
             accountAvatarLabel.stringValue = initial
         }
 
-        let versionLabel = AccountService.formatCLIVersionLabel(cliVersion)
         accountSubtitleLabel.stringValue = versionLabel
         accountSubtitleLabel.toolTip = versionLabel
         let accountSummary = trimmed.isEmpty ? "未检测到账户" : trimmed
@@ -240,6 +264,10 @@ final class SidebarViewController: NSViewController,
         tokenBadgeAccent: Bool,
         themeBadge: String
     ) {
+        let sig = "\(String(describing: activeTab))|\(tokenBadge)|\(tokenBadgeAccent)|\(themeBadge)|\(currentTheme.id.rawValue)|\(AppFonts.uiFamily)|\(AppFonts.uiSize)"
+        guard sig != lastBadgeSignature else { return }
+        lastBadgeSignature = sig
+
         self.activeInspectorTab = activeTab
         tokenNavButton.setBadge(tokenBadge, highlighted: tokenBadgeAccent)
         themeNavButton.setBadge(themeBadge, highlighted: false)
@@ -255,6 +283,7 @@ final class SidebarViewController: NSViewController,
         selectedSessionId: String?,
         activityProvider: @escaping (String) -> SessionActivity
     ) {
+        let selectionChanged = (self.selectedSessionId != selectedSessionId)
         self.workspaceGroups = workspaceGroups
         self.defaultSessions = defaultSessions
         self.archiveFolderGroups = archiveFolders
@@ -262,20 +291,141 @@ final class SidebarViewController: NSViewController,
         self.selectedSessionId = selectedSessionId
         self.activityProvider = activityProvider
 
+        let nextWorkspaceKey = workspaceStructureKey(workspaceGroups)
+        let nextDefaultKey = defaultSessions.map(\.id)
+        let nextArchiveKey = archiveStructureKey(archiveFolders, unfiled: unfiledArchivedSessions)
+
         rebuildOutlineNodes()
-        reloadOutlinePreservingExpansion()
+        if nextWorkspaceKey != lastWorkspaceStructureKey {
+            lastWorkspaceStructureKey = nextWorkspaceKey
+            reloadOutlinePreservingExpansion()
+        } else {
+            refreshVisibleWorkspaceCells(now: Date())
+        }
         outlineEmptyLabel.isHidden = !workspaceNodes.isEmpty
 
-        defaultTableView.reloadData()
+        if isDefaultCollapsed {
+            if nextDefaultKey != lastDefaultStructureKey {
+                lastDefaultStructureKey = nextDefaultKey
+                defaultTableNeedsReload = true
+            }
+        } else if nextDefaultKey != lastDefaultStructureKey || defaultTableNeedsReload {
+            lastDefaultStructureKey = nextDefaultKey
+            defaultTableNeedsReload = false
+            defaultTableView.reloadData()
+        } else {
+            refreshVisibleDefaultCells(now: Date())
+        }
         updateDefaultEmptyState()
 
         rebuildArchiveOutlineNodes()
-        reloadArchiveOutlinePreservingExpansion()
+        if isArchiveCollapsed {
+            if nextArchiveKey != lastArchiveStructureKey {
+                lastArchiveStructureKey = nextArchiveKey
+                archiveOutlineNeedsReload = true
+            }
+        } else if nextArchiveKey != lastArchiveStructureKey || archiveOutlineNeedsReload {
+            lastArchiveStructureKey = nextArchiveKey
+            archiveOutlineNeedsReload = false
+            reloadArchiveOutlinePreservingExpansion()
+        } else {
+            refreshVisibleArchiveCells(now: Date())
+        }
         let archivedCount = archiveFolders.reduce(0) { $0 + $1.sessions.count } + unfiledArchivedSessions.count
-        archiveCountLabel.stringValue = "(\(archivedCount))"
+        let countText = "(\(archivedCount))"
+        if archiveCountLabel.stringValue != countText {
+            archiveCountLabel.stringValue = countText
+        }
         updateArchiveEmptyState()
 
-        syncSelection()
+        syncSelection(scrollToVisible: selectionChanged)
+    }
+
+    func selectSessionIfNeeded(_ sessionId: String?) {
+        guard selectedSessionId != sessionId else { return }
+        selectedSessionId = sessionId
+        syncSelection(scrollToVisible: true)
+    }
+
+    func refreshVisibleSessionCells() {
+        let now = Date()
+        refreshVisibleWorkspaceCells(now: now)
+        if !isDefaultCollapsed {
+            refreshVisibleDefaultCells(now: now)
+        }
+        if !isArchiveCollapsed {
+            refreshVisibleArchiveCells(now: now)
+        }
+    }
+
+    private func workspaceStructureKey(_ groups: [WorkspaceGroup]) -> [String] {
+        var keys: [String] = []
+        keys.reserveCapacity(groups.count * 4)
+        for g in groups {
+            keys.append("G:\(g.path)")
+            for s in g.sessions {
+                keys.append("S:\(s.id)")
+            }
+        }
+        return keys
+    }
+
+    private func archiveStructureKey(_ folders: [ArchiveFolderGroup], unfiled: [SessionItem]) -> [String] {
+        var keys: [String] = []
+        keys.reserveCapacity(folders.count * 2 + unfiled.count)
+        for fg in folders {
+            keys.append("F:\(fg.folder.id)")
+            for s in fg.sessions {
+                keys.append("S:\(s.id)")
+            }
+        }
+        for s in unfiled {
+            keys.append("U:\(s.id)")
+        }
+        return keys
+    }
+
+    private func refreshVisibleWorkspaceCells(now: Date) {
+        outlineView.enumerateAvailableRowViews { [weak self] rowView, row in
+            guard let self, let item = self.outlineView.item(atRow: row),
+                  let cellView = rowView.view(atColumn: 0) else { return }
+            if let groupNode = item as? WorkspaceOutlineItem,
+               let groupCell = cellView as? WorkspaceGroupCellView {
+                groupCell.configure(group: groupNode.group, theme: self.currentTheme) { [weak self] path in
+                    self?.delegate?.sidebarDidRequestNewSession(workspacePath: path)
+                }
+            } else if let sessionNode = item as? SessionOutlineItem,
+                      let sessionCell = cellView as? SessionItemCellView {
+                let activity = self.activityProvider(sessionNode.session.id)
+                sessionCell.configure(session: sessionNode.session, activity: activity, theme: self.currentTheme, now: now)
+            }
+        }
+    }
+
+    private func refreshVisibleDefaultCells(now: Date) {
+        defaultTableView.enumerateAvailableRowViews { [weak self] rowView, row in
+            guard let self, row >= 0, row < self.defaultSessions.count,
+                  let sessionCell = rowView.view(atColumn: 0) as? SessionItemCellView else { return }
+            let session = self.defaultSessions[row]
+            let activity = self.activityProvider(session.id)
+            sessionCell.configure(session: session, activity: activity, theme: self.currentTheme, now: now)
+        }
+    }
+
+    private func refreshVisibleArchiveCells(now: Date) {
+        archiveOutlineView.enumerateAvailableRowViews { [weak self] rowView, row in
+            guard let self, let item = self.archiveOutlineView.item(atRow: row),
+                  let cellView = rowView.view(atColumn: 0) else { return }
+            if let folderNode = item as? ArchiveFolderOutlineItem,
+               let folderCell = cellView as? ArchiveFolderCellView {
+                folderCell.configure(group: folderNode.group, theme: self.currentTheme)
+            } else if let sessionNode = item as? SessionOutlineItem,
+                      let sessionCell = cellView as? SessionItemCellView {
+                let session = sessionNode.session
+                let activity = self.activityProvider(session.id)
+                sessionCell.configure(session: session, activity: activity, theme: self.currentTheme, origin: session.displayPath, now: now)
+            }
+        }
     }
 
     func restoreExpansionState(
@@ -803,6 +953,11 @@ final class SidebarViewController: NSViewController,
 
         defaultDivider.isHidden = collapsed
         defaultScrollView.isHidden = collapsed
+        if !collapsed && defaultTableNeedsReload {
+            defaultTableNeedsReload = false
+            defaultTableView.reloadData()
+            syncSelection(scrollToVisible: false)
+        }
         updateDefaultEmptyState()
 
         let symbolName = collapsed ? "chevron.right" : "chevron.down"
@@ -831,6 +986,11 @@ final class SidebarViewController: NSViewController,
 
         archiveDivider.isHidden = collapsed
         archiveScrollView.isHidden = collapsed
+        if !collapsed && archiveOutlineNeedsReload {
+            archiveOutlineNeedsReload = false
+            reloadArchiveOutlinePreservingExpansion()
+            syncSelection(scrollToVisible: false)
+        }
         updateArchiveEmptyState()
 
         let symbolName = collapsed ? "chevron.right" : "chevron.down"
@@ -950,40 +1110,55 @@ final class SidebarViewController: NSViewController,
         archiveRootNodes = nextRoots
     }
 
-    private func syncSelection() {
+    private func syncSelection(scrollToVisible: Bool = false) {
         isProgrammaticSelection = true
-        defer { isProgrammaticSelection = false }
+        defer {
+            isProgrammaticSelection = false
+            lastSyncedSelectedId = selectedSessionId
+        }
 
         if let selectedSessionId,
            let node = sessionNodeCache[selectedSessionId] {
             let row = outlineView.row(forItem: node)
             if row >= 0 {
-                outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-                outlineView.scrollRowToVisible(row)
-                archiveOutlineView.deselectAll(nil)
-                defaultTableView.deselectAll(nil)
+                if outlineView.selectedRow != row {
+                    outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                }
+                if scrollToVisible {
+                    outlineView.scrollRowToVisible(row)
+                }
+                if archiveOutlineView.selectedRow >= 0 { archiveOutlineView.deselectAll(nil) }
+                if defaultTableView.selectedRow >= 0 { defaultTableView.deselectAll(nil) }
                 return
             }
         }
-        outlineView.deselectAll(nil)
+        if outlineView.selectedRow >= 0 { outlineView.deselectAll(nil) }
 
         if let selectedSessionId,
            let node = archiveSessionNodeCache[selectedSessionId] {
             let row = archiveOutlineView.row(forItem: node)
             if row >= 0 {
-                archiveOutlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-                archiveOutlineView.scrollRowToVisible(row)
-                defaultTableView.deselectAll(nil)
+                if archiveOutlineView.selectedRow != row {
+                    archiveOutlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                }
+                if scrollToVisible {
+                    archiveOutlineView.scrollRowToVisible(row)
+                }
+                if defaultTableView.selectedRow >= 0 { defaultTableView.deselectAll(nil) }
                 return
             }
         }
-        archiveOutlineView.deselectAll(nil)
+        if archiveOutlineView.selectedRow >= 0 { archiveOutlineView.deselectAll(nil) }
 
         if let selectedSessionId,
            let row = defaultSessions.firstIndex(where: { $0.id == selectedSessionId }) {
-            defaultTableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            defaultTableView.scrollRowToVisible(row)
-        } else {
+            if defaultTableView.selectedRow != row {
+                defaultTableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            }
+            if scrollToVisible {
+                defaultTableView.scrollRowToVisible(row)
+            }
+        } else if defaultTableView.selectedRow >= 0 {
             defaultTableView.deselectAll(nil)
         }
     }
@@ -1113,8 +1288,14 @@ final class SidebarViewController: NSViewController,
         }
     }
 
+    private static let rowViewIdentifier = NSUserInterfaceItemIdentifier("ThemedSidebarRowView")
+
     func outlineView(_ outlineView: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {
-        let rowView = ThemedSidebarRowView()
+        let rowView = (outlineView.makeView(withIdentifier: Self.rowViewIdentifier, owner: self) as? ThemedSidebarRowView) ?? {
+            let v = ThemedSidebarRowView()
+            v.identifier = Self.rowViewIdentifier
+            return v
+        }()
         rowView.applyTheme(currentTheme)
         return rowView
     }
@@ -1257,7 +1438,11 @@ final class SidebarViewController: NSViewController,
     }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        let rowView = ThemedSidebarRowView()
+        let rowView = (tableView.makeView(withIdentifier: Self.rowViewIdentifier, owner: self) as? ThemedSidebarRowView) ?? {
+            let v = ThemedSidebarRowView()
+            v.identifier = Self.rowViewIdentifier
+            return v
+        }()
         rowView.applyTheme(currentTheme)
         return rowView
     }
@@ -1965,8 +2150,16 @@ private final class ArchiveFolderCellView: NSTableCellView {
 }
 
 private final class SessionStatusIconView: NSView {
+    private static let readyImage = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "就绪")
+    private static let hibernatedImage = NSImage(systemSymbolName: "moon.zzz.fill", accessibilityDescription: "已休眠")
+        ?? NSImage(systemSymbolName: "moon.fill", accessibilityDescription: "已休眠")
+    private static let exitedImage = NSImage(systemSymbolName: "exclamationmark.circle.fill", accessibilityDescription: "已退出")
+
     private let imageView = NSImageView()
     private let spinnerLayer = CAShapeLayer()
+    private var currentActivity: SessionActivity?
+    private var currentThemeId: ThemeID?
+    private var lastGeometrySize: CGSize = .zero
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -2002,6 +2195,15 @@ private final class SessionStatusIconView: NSView {
         updateSpinnerGeometry()
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            spinnerLayer.removeAnimation(forKey: "spin")
+        } else if case .generating = currentActivity {
+            ensureSpinAnimation()
+        }
+    }
+
     override func layout() {
         super.layout()
         updateSpinnerGeometry()
@@ -2009,6 +2211,8 @@ private final class SessionStatusIconView: NSView {
 
     private func updateSpinnerGeometry() {
         let rect = bounds.isEmpty ? CGRect(x: 0, y: 0, width: 12, height: 12) : bounds
+        guard rect.size != lastGeometrySize else { return }
+        lastGeometrySize = rect.size
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         spinnerLayer.frame = rect
@@ -2023,7 +2227,27 @@ private final class SessionStatusIconView: NSView {
         CATransaction.commit()
     }
 
+    private func ensureSpinAnimation() {
+        guard spinnerLayer.animation(forKey: "spin") == nil else { return }
+        let anim = CABasicAnimation(keyPath: "transform.rotation.z")
+        anim.fromValue = 0.0
+        anim.toValue = -Double.pi * 2.0
+        anim.duration = 0.9
+        anim.repeatCount = .infinity
+        anim.timingFunction = CAMediaTimingFunction(name: .linear)
+        anim.isRemovedOnCompletion = false
+        spinnerLayer.add(anim, forKey: "spin")
+    }
+
     func configure(activity: SessionActivity, theme: AppTheme) {
+        if currentActivity == activity && currentThemeId == theme.id {
+            if case .generating = activity, window != nil {
+                ensureSpinAnimation()
+            }
+            return
+        }
+        currentActivity = activity
+        currentThemeId = theme.id
         toolTip = activity.label
         switch activity {
         case .generating:
@@ -2034,34 +2258,26 @@ private final class SessionStatusIconView: NSView {
             spinnerLayer.strokeColor = theme.accentColor.cgColor
             CATransaction.commit()
             updateSpinnerGeometry()
-            if spinnerLayer.animation(forKey: "spin") == nil {
-                let anim = CABasicAnimation(keyPath: "transform.rotation.z")
-                anim.fromValue = 0.0
-                anim.toValue = -Double.pi * 2.0
-                anim.duration = 0.9
-                anim.repeatCount = .infinity
-                anim.timingFunction = CAMediaTimingFunction(name: .linear)
-                anim.isRemovedOnCompletion = false
-                spinnerLayer.add(anim, forKey: "spin")
+            if window != nil {
+                ensureSpinAnimation()
             }
         case .ready:
             spinnerLayer.removeAnimation(forKey: "spin")
             spinnerLayer.isHidden = true
             imageView.isHidden = false
-            imageView.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: activity.label)
+            imageView.image = Self.readyImage
             imageView.contentTintColor = theme.runningColor
         case .hibernated:
             spinnerLayer.removeAnimation(forKey: "spin")
             spinnerLayer.isHidden = true
             imageView.isHidden = false
-            imageView.image = NSImage(systemSymbolName: "moon.zzz.fill", accessibilityDescription: activity.label)
-                ?? NSImage(systemSymbolName: "moon.fill", accessibilityDescription: activity.label)
+            imageView.image = Self.hibernatedImage
             imageView.contentTintColor = theme.idleColor
         case .exited:
             spinnerLayer.removeAnimation(forKey: "spin")
             spinnerLayer.isHidden = true
             imageView.isHidden = false
-            imageView.image = NSImage(systemSymbolName: "exclamationmark.circle.fill", accessibilityDescription: activity.label)
+            imageView.image = Self.exitedImage
             imageView.contentTintColor = theme.exitedColor
         }
     }
@@ -2069,6 +2285,7 @@ private final class SessionStatusIconView: NSView {
 
 private final class ThemedSidebarRowView: NSTableRowView {
     private var theme: AppTheme = ThemeID.claudeCode.theme
+    private var appliedThemeId: ThemeID?
 
     override var selectionHighlightStyle: NSTableView.SelectionHighlightStyle {
         get { .none }
@@ -2093,8 +2310,12 @@ private final class ThemedSidebarRowView: NSTableRowView {
     }
 
     func applyTheme(_ theme: AppTheme) {
+        guard appliedThemeId != theme.id else { return }
+        appliedThemeId = theme.id
         self.theme = theme
-        needsDisplay = true
+        if isSelected {
+            needsDisplay = true
+        }
     }
 
     override func drawSelection(in dirtyRect: NSRect) {
@@ -2122,6 +2343,13 @@ private final class SessionItemCellView: NSTableCellView {
     private let iconView = SessionStatusIconView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let timeLabel = NSTextField(labelWithString: "")
+
+    private var lastThemeId: ThemeID?
+    private var lastFontKey: String = ""
+    private var lastTitleText: String = ""
+    private var lastTitleTooltip: String?
+    private var lastTimeText: String = ""
+    private var lastModifiedEpoch: TimeInterval = -1
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -2166,23 +2394,50 @@ private final class SessionItemCellView: NSTableCellView {
         ])
     }
 
-    func configure(session: SessionItem, activity: SessionActivity, theme: AppTheme, origin: String? = nil) {
+    func configure(session: SessionItem, activity: SessionActivity, theme: AppTheme, origin: String? = nil, now: Date = Date()) {
         iconView.configure(activity: activity, theme: theme)
 
-        titleLabel.font = AppFonts.ui(12.5, weight: .medium)
-        let pinPrefix = session.isPinned ? "📌 " : ""
-        titleLabel.stringValue = pinPrefix + session.title
-        titleLabel.textColor = theme.primaryText
-        if let origin, !origin.isEmpty {
-            titleLabel.toolTip = "\(session.title)\n来自：\(origin)"
-        } else {
-            titleLabel.toolTip = session.title
+        let fontKey = "\(AppFonts.uiFamily)|\(AppFonts.uiSize)"
+        if lastFontKey != fontKey {
+            lastFontKey = fontKey
+            titleLabel.font = AppFonts.ui(12.5, weight: .medium)
+            timeLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
         }
 
-        timeLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
-        timeLabel.stringValue = SessionItem.relativeText(for: session.lastModifiedAt)
-        timeLabel.textColor = theme.secondaryText
-        let fullTime = SessionItem.fullDateTimeText(for: session.lastModifiedAt)
-        timeLabel.toolTip = fullTime.isEmpty ? nil : fullTime
+        if lastThemeId != theme.id {
+            lastThemeId = theme.id
+            titleLabel.textColor = theme.primaryText
+            timeLabel.textColor = theme.secondaryText
+        }
+
+        let displayTitle = session.isPinned ? ("📌 " + session.title) : session.title
+        if lastTitleText != displayTitle {
+            lastTitleText = displayTitle
+            titleLabel.stringValue = displayTitle
+        }
+
+        let nextTooltip: String
+        if let origin, !origin.isEmpty {
+            nextTooltip = "\(session.title)\n来自：\(origin)"
+        } else {
+            nextTooltip = session.title
+        }
+        if lastTitleTooltip != nextTooltip {
+            lastTitleTooltip = nextTooltip
+            titleLabel.toolTip = nextTooltip
+        }
+
+        let relText = SessionItem.relativeText(for: session.lastModifiedAt, now: now)
+        if lastTimeText != relText {
+            lastTimeText = relText
+            timeLabel.stringValue = relText
+        }
+
+        let modEpoch = session.lastModifiedAt.timeIntervalSince1970
+        if lastModifiedEpoch != modEpoch {
+            lastModifiedEpoch = modEpoch
+            let fullTime = SessionItem.fullDateTimeText(for: session.lastModifiedAt)
+            timeLabel.toolTip = fullTime.isEmpty ? nil : fullTime
+        }
     }
 }
