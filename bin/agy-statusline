@@ -1,0 +1,942 @@
+#!/usr/bin/env python3
+"""Dynamic 2-line bottom-left status line for Antigravity CLI (agy).
+
+Line 1 displays agent state, conversation title, active model (with Orchestrator
+phase detection), context window progress bar, and active model-pool 5h / weekly
+quotas with reset countdowns (width-adaptive).
+Line 2 displays local date, weekday, time (HH:MM), and Chinese lunar date.
+Still writes estimated tok/s into live_state.json for MyAgy.
+"""
+
+from datetime import date, datetime, timezone
+import json
+import os
+import re
+import shutil
+import sys
+sys.dont_write_bytecode = True
+import time
+import unicodedata
+
+R = "\033[0m"
+B = "\033[1m"
+TERRACOTTA = "\033[91m"  # #D97757 in Claude Code Terminal profile
+GREEN = "\033[92m"
+AMBER = "\033[93m"
+RED = "\033[31m"
+BLUE = "\033[94m"
+TEAL = "\033[96m"
+MUTED = "\033[90m"
+IVORY = "\033[97m"
+
+ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+AUTH_LOG_RE = re.compile(
+    r"applyAuthResult:\s*email=([^\s,]+)|OAuth:\s*authenticated successfully as\s+([^\s,]+)|(Logging out current user)"
+)
+CACHE_DIR = os.path.expanduser("~/.cache/agy-statusline")
+CACHE_PATH = os.path.join(CACHE_DIR, "speed_cache.json")
+PREFS_PATH = os.path.join(CACHE_DIR, "ui_prefs.json")
+LIVE_STATE_PATH = os.path.join(CACHE_DIR, "live_state.json")
+CONV_STATE_DIR = os.path.join(CACHE_DIR, "conv_state")
+OVERRIDES_PATH = os.path.join(CACHE_DIR, "conv_overrides.json")
+GEOM_PATH = os.path.join(CACHE_DIR, "window_geometry.json")
+CLI_DIR = os.path.expanduser("~/.gemini/antigravity-cli")
+
+CLAUDE_GPT_TOKENS = ("claude", "opus", "sonnet", "anthropic", "gpt", "openai", "third", "partner")
+GEMINI_TOKENS = ("gemini", "neon", "carbon", "argon", "hydrogen", "flash", "pro")
+WEEKLY_TOKENS = ("weekly", "week", "7d", "7-day", "7_day")
+FIVE_HOUR_TOKENS = ("5h", "5-hour", "5_hour", "five", "hour", "short", "burst", "rolling", "window")
+
+# Compact bitmask table for Chinese lunar years 1900-2100 (201 entries)
+LUNAR_INFO = (
+    0x04bd8, 0x04ae0, 0x0a570, 0x054d5, 0x0d260, 0x0d950, 0x16554, 0x056a0, 0x09ad0, 0x055d2,
+    0x04ae0, 0x0a5b6, 0x0a4d0, 0x0d250, 0x1d255, 0x0b540, 0x0d6a0, 0x0ada2, 0x095b0, 0x14977,
+    0x04970, 0x0a4b0, 0x0b4b5, 0x06a50, 0x06d40, 0x1ab54, 0x02b60, 0x09570, 0x052f2, 0x04970,
+    0x06566, 0x0d4a0, 0x0ea50, 0x06e95, 0x05ad0, 0x02b60, 0x186e3, 0x092e0, 0x1c8d7, 0x0c950,
+    0x0d4a0, 0x1d8a6, 0x0b550, 0x056a0, 0x1a5b4, 0x025d0, 0x092d0, 0x0d2b2, 0x0a950, 0x0b557,
+    0x06ca0, 0x0b550, 0x15355, 0x04da0, 0x0a5b0, 0x14573, 0x052b0, 0x0a9a8, 0x0e950, 0x06aa0,
+    0x0aea6, 0x0ab50, 0x04b60, 0x0aae4, 0x0a570, 0x05260, 0x0f263, 0x0d950, 0x05b57, 0x056a0,
+    0x096d0, 0x04dd5, 0x04ad0, 0x0a4d0, 0x0d4d4, 0x0d250, 0x0d558, 0x0b540, 0x0b6a0, 0x195a6,
+    0x095b0, 0x049b0, 0x0a974, 0x0a4b0, 0x0b27a, 0x06a50, 0x06d40, 0x0af46, 0x0ab60, 0x09570,
+    0x04af5, 0x04970, 0x064b0, 0x074a3, 0x0ea50, 0x06b58, 0x05ac0, 0x0ab60, 0x096d5, 0x092e0,
+    0x0c960, 0x0d954, 0x0d4a0, 0x0da50, 0x07552, 0x056a0, 0x0abb7, 0x025d0, 0x092d0, 0x0cab5,
+    0x0a950, 0x0b4a0, 0x0baa4, 0x0ad50, 0x055d9, 0x04ba0, 0x0a5b0, 0x15176, 0x052b0, 0x0a930,
+    0x07954, 0x06aa0, 0x0ad50, 0x05b52, 0x04b60, 0x0a6e6, 0x0a4e0, 0x0d260, 0x0ea65, 0x0d530,
+    0x05aa0, 0x076a3, 0x096d0, 0x04afb, 0x04ad0, 0x0a4d0, 0x1d0b6, 0x0d250, 0x0d520, 0x0dd45,
+    0x0b5a0, 0x056d0, 0x055b2, 0x049b0, 0x0a577, 0x0a4b0, 0x0aa50, 0x1b255, 0x06d20, 0x0ada0,
+    0x14b63, 0x09370, 0x049f8, 0x04970, 0x064b0, 0x168a6, 0x0ea50, 0x06b20, 0x1a6c4, 0x0aae0,
+    0x092e0, 0x0d2e3, 0x0c960, 0x0d557, 0x0d4a0, 0x0da50, 0x05d55, 0x056a0, 0x0a6d0, 0x055d4,
+    0x052d0, 0x0a9b8, 0x0a950, 0x0b4a0, 0x0b6a6, 0x0ad50, 0x055a0, 0x0aba4, 0x0a5b0, 0x052b0,
+    0x0b273, 0x06930, 0x07337, 0x06aa0, 0x0ad50, 0x14b55, 0x04b60, 0x0a570, 0x054e4, 0x0d160,
+    0x0e968, 0x0d520, 0x0daa0, 0x16aa6, 0x056d0, 0x04ae0, 0x0a9d4, 0x0a2d0, 0x0d150, 0x0f252,
+    0x0d520,
+)
+GAN = "甲乙丙丁戊己庚辛壬癸"
+ZHI = "子丑寅卯辰巳午未申酉戌亥"
+LUNAR_MONTHS = ("正月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "冬月", "腊月")
+LUNAR_DAYS = (
+    "初一", "初二", "初三", "初四", "初五", "初六", "初七", "初八", "初九", "初十",
+    "十一", "十二", "十三", "十四", "十五", "十六", "十七", "十八", "十九", "二十",
+    "廿一", "廿二", "廿三", "廿四", "廿五", "廿六", "廿七", "廿八", "廿九", "三十",
+)
+WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+
+def _lunar_leap_month(y):
+    return LUNAR_INFO[y - 1900] & 0xF
+
+
+def _lunar_leap_days(y):
+    if not _lunar_leap_month(y):
+        return 0
+    return 30 if (LUNAR_INFO[y - 1900] & 0x10000) else 29
+
+
+def _lunar_month_days(y, m):
+    return 30 if (LUNAR_INFO[y - 1900] & (0x10000 >> m)) else 29
+
+
+def _lunar_year_days(y):
+    info = LUNAR_INFO[y - 1900]
+    s = 348
+    mask = 0x8000
+    while mask > 0x8:
+        if info & mask:
+            s += 1
+        mask >>= 1
+    return s + _lunar_leap_days(y)
+
+
+def solar_to_lunar_str(d: date) -> str:
+    """Convert Gregorian date (1900-01-31 .. 2100-12-31) to Chinese lunar date string."""
+    offset = (d - date(1900, 1, 31)).days
+    if offset < 0:
+        return ""
+    y = 1900
+    while y < 2101:
+        yd = _lunar_year_days(y)
+        if offset < yd:
+            break
+        offset -= yd
+        y += 1
+    if y > 2100:
+        return ""
+
+    lm = _lunar_leap_month(y)
+    lunar_month = 12
+    is_leap = False
+    lunar_day = 1
+    for m in range(1, 13):
+        md = _lunar_month_days(y, m)
+        if offset < md:
+            lunar_month, is_leap, lunar_day = m, False, offset + 1
+            break
+        offset -= md
+        if lm == m:
+            ld = _lunar_leap_days(y)
+            if offset < ld:
+                lunar_month, is_leap, lunar_day = m, True, offset + 1
+                break
+            offset -= ld
+
+    gz = GAN[(y - 4) % 10] + ZHI[(y - 4) % 12]
+    leap_prefix = "闰" if is_leap else ""
+    return f"{gz}年{leap_prefix}{LUNAR_MONTHS[lunar_month - 1]}{LUNAR_DAYS[lunar_day - 1]}"
+
+
+def format_datetime_lunar_line(now_dt=None) -> str:
+    """Format line 2 with local date, weekday, time, and Chinese lunar date."""
+    now_dt = now_dt or datetime.now().astimezone()
+    date_str = now_dt.strftime("%Y-%m-%d")
+    wk_str = WEEKDAYS[now_dt.weekday()]
+    time_str = now_dt.strftime("%H:%M")
+    lunar_body = solar_to_lunar_str(now_dt.date())
+    base = f"{MUTED}└─{R} {IVORY}{date_str}{R} {MUTED}{wk_str}{R} {IVORY}{B}{time_str}{R}"
+    if lunar_body:
+        return f"{base}  {MUTED}·{R}  {MUTED}农历{R}{TERRACOTTA}{lunar_body}{R}"
+    return base
+
+
+def parse_iso(ts):
+    if not ts or not isinstance(ts, str):
+        return None
+    s = ts.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def fmt_tok(n):
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{round(n / 1_000)}k"
+    return str(n)
+
+
+def fmt_countdown(sec):
+    if sec is None or sec <= 0:
+        return ""
+    sec = int(sec)
+    if sec >= 86400:
+        return f"{sec // 86400}d{(sec % 86400) // 3600}h"
+    if sec >= 3600:
+        return f"{sec // 3600}h{(sec % 3600) // 60}m"
+    return f"{max(1, sec // 60)}m"
+
+
+def display_width(text):
+    clean = ANSI_RE.sub("", text)
+    w = 0
+    for ch in clean:
+        w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return w
+
+
+def format_conv_title(raw_title, max_cols=12):
+    t = (raw_title or "").strip() or "新会话"
+    if display_width(t) <= max_cols:
+        return t
+    out = []
+    cols = 0
+    for ch in t:
+        cw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if cols + cw > max_cols:
+            break
+        out.append(ch)
+        cols += cw
+    return "".join(out) + "…"
+
+
+def truncate_ansi(text, max_cols):
+    if max_cols < 4 or display_width(text) <= max_cols:
+        return text
+    target = max_cols - 1
+    out = []
+    cols = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "\033":
+            m = ANSI_RE.match(text, i)
+            if m:
+                out.append(m.group(0))
+                i = m.end()
+                continue
+        ch = text[i]
+        cw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if cols + cw > target:
+            break
+        out.append(ch)
+        cols += cw
+        i += 1
+    out.append("…")
+    out.append(R)
+    return "".join(out)
+
+
+def load_json_file(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_json_file(path, data):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def resolve_transcript_path(transcript_path, conversation_id):
+    if transcript_path and transcript_path.endswith(".jsonl") and os.path.isfile(transcript_path):
+        return transcript_path
+    if conversation_id:
+        for base in ("~/.gemini/antigravity-cli/brain", "~/.gemini/antigravity/brain"):
+            cand = os.path.expanduser(f"{base}/{conversation_id}/.system_generated/logs/transcript.jsonl")
+            if os.path.isfile(cand):
+                return cand
+    if transcript_path and os.path.isfile(transcript_path):
+        return transcript_path
+    return ""
+
+
+def count_steps(transcript_path, conversation_id):
+    """Return total step count (last step_index + 1) from tail of transcript.jsonl."""
+    resolved = resolve_transcript_path(transcript_path, conversation_id)
+    if not resolved:
+        return None
+    try:
+        with open(resolved, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            start = max(0, size - 65536)
+            f.seek(start)
+            raw = f.read().decode("utf-8", errors="ignore")
+        lines = raw.splitlines()
+        if start > 0 and len(lines) > 1:
+            lines = lines[1:]
+        for line in reversed(lines):
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except Exception:
+                continue
+            if isinstance(obj, dict):
+                si = obj.get("step_index")
+                if isinstance(si, int) and not isinstance(si, bool) and si >= 0:
+                    return si + 1
+    except Exception:
+        return None
+    return None
+
+
+def inspect_transcript(transcript_path, conversation_id, cw):
+    """Read last 256 KiB of transcript.jsonl for live model engine & tok/s."""
+    last_engine = ""
+    tok_s = None
+    now_ts = time.time()
+
+    raw_cache = load_json_file(CACHE_PATH)
+    if raw_cache.get("conv_id") == conversation_id:
+        conv_cache = {
+            "conv_id": conversation_id,
+            "steps": dict(raw_cache.get("steps") or {}),
+            "last_tok_s": raw_cache.get("last_tok_s"),
+            "out_track": raw_cache.get("out_track"),
+        }
+    else:
+        conv_cache = {"conv_id": conversation_id, "steps": {}, "last_tok_s": None, "out_track": None}
+
+    resolved_path = resolve_transcript_path(transcript_path, conversation_id)
+    if resolved_path:
+        try:
+            with open(resolved_path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                start = max(0, size - 262144)
+                f.seek(start)
+                raw = f.read().decode("utf-8", errors="ignore")
+            lines = raw.splitlines()
+            if start > 0 and len(lines) > 1:
+                lines = lines[1:]
+
+            steps = []
+            for line in lines:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                    if isinstance(obj, dict):
+                        steps.append(obj)
+                except Exception:
+                    continue
+
+            for s in reversed(steps):
+                if s.get("source") == "MODEL" and s.get("model"):
+                    last_engine = str(s["model"])
+                    break
+
+            for min_tok in (10, 1):
+                for idx in range(len(steps) - 1, -1, -1):
+                    s = steps[idx]
+                    out_tok = int(s.get("output_tokens") or 0)
+                    if s.get("source") != "MODEL" or out_tok < min_tok:
+                        continue
+                    s_key = str(s.get("step_index", idx))
+                    cached_steps = conv_cache["steps"]
+                    if s_key in cached_steps and isinstance(cached_steps[s_key], (int, float)):
+                        tok_s = float(cached_steps[s_key])
+                        if conv_cache.get("last_tok_s") != tok_s:
+                            conv_cache["last_tok_s"] = tok_s
+                            save_json_file(CACHE_PATH, conv_cache)
+                        break
+
+                    t_start = parse_iso(s.get("created_at"))
+                    if t_start is None:
+                        continue
+
+                    dt = None
+                    if idx + 1 < len(steps):
+                        next_s = steps[idx + 1]
+                        if next_s.get("source") != "USER_EXPLICIT" and next_s.get("created_at"):
+                            t_end = parse_iso(next_s.get("created_at"))
+                            if t_end is not None:
+                                dt = t_end - t_start
+                    elif s.get("status") == "DONE":
+                        t_end = os.path.getmtime(resolved_path)
+                        dt = t_end - t_start
+
+                    if dt is not None and 0.2 <= dt <= 300:
+                        tok_s = out_tok / dt
+                        cached_steps[s_key] = tok_s
+                        if len(cached_steps) > 30:
+                            for old_k in list(cached_steps.keys())[:-30]:
+                                cached_steps.pop(old_k, None)
+                        conv_cache["last_tok_s"] = tok_s
+                        save_json_file(CACHE_PATH, conv_cache)
+                        break
+
+                if tok_s is not None:
+                    break
+        except Exception:
+            pass
+
+    if tok_s is None and isinstance(conv_cache.get("last_tok_s"), (int, float)):
+        tok_s = float(conv_cache["last_tok_s"])
+
+    if tok_s is None:
+        try:
+            cur_out = int(cw.get("total_output_tokens") or 0)
+            ot = conv_cache.get("out_track")
+            if isinstance(ot, dict) and isinstance(ot.get("ts"), (int, float)):
+                delta = cur_out - int(ot.get("total_out") or 0)
+                dt = now_ts - float(ot["ts"])
+                if delta >= 15 and 0.2 <= dt <= 180:
+                    tok_s = delta / dt
+                    conv_cache["last_tok_s"] = tok_s
+                    conv_cache["out_track"] = {"ts": now_ts, "total_out": cur_out}
+                    save_json_file(CACHE_PATH, conv_cache)
+                elif delta < 0 or dt > 180:
+                    conv_cache["out_track"] = {"ts": now_ts, "total_out": cur_out}
+                    save_json_file(CACHE_PATH, conv_cache)
+            else:
+                conv_cache["out_track"] = {"ts": now_ts, "total_out": cur_out}
+                save_json_file(CACHE_PATH, conv_cache)
+        except Exception:
+            pass
+
+    return last_engine, tok_s
+
+
+def classify_buckets(quota):
+    """Classify non-disabled quota buckets by broad pool and time window."""
+    classified = {}
+    if not isinstance(quota, dict):
+        return classified
+
+    now = time.time()
+    for bid, entry in quota.items():
+        if not isinstance(entry, dict) or entry.get("disabled") is True:
+            continue
+        k = str(bid).lower()
+        if any(t in k for t in CLAUDE_GPT_TOKENS):
+            pool = "claude_gpt"
+        elif any(t in k for t in GEMINI_TOKENS):
+            pool = "gemini"
+        else:
+            pool = "general"
+
+        if any(t in k for t in WEEKLY_TOKENS):
+            win = "weekly"
+        elif any(t in k for t in FIVE_HOUR_TOKENS):
+            win = "5h"
+        else:
+            sec = entry.get("reset_in_seconds")
+            if sec is None and entry.get("reset_time"):
+                rt = parse_iso(entry.get("reset_time"))
+                sec = (rt - now) if rt is not None else None
+            if isinstance(sec, (int, float)) and 0 < sec <= 21600:
+                win = "5h"
+            elif isinstance(sec, (int, float)) and sec > 86400:
+                win = "weekly"
+            else:
+                win = "5h"
+
+        classified[bid] = {"pool": pool, "win": win, "entry": entry, "lower": k}
+    return classified
+
+
+def resolve_pool(classified, broad_group, preferred_tags, default_label):
+    """Pick matching (5h_key, weekly_key, display_label) for a model pool."""
+    candidates = {k: v for k, v in classified.items() if v["pool"] == broad_group}
+    if not candidates:
+        other_specific = any(v["pool"] != "general" for v in classified.values())
+        if not other_specific:
+            candidates = {k: v for k, v in classified.items() if v["pool"] == "general"}
+
+    def pick(win):
+        win_keys = [k for k, v in candidates.items() if v["win"] == win]
+        if not win_keys:
+            return None
+        for tag in preferred_tags:
+            for k in win_keys:
+                if tag in candidates[k]["lower"]:
+                    return k
+        return win_keys[0]
+
+    k5 = pick("5h")
+    kw = pick("weekly")
+
+    label = default_label
+    matched_lowers = [candidates[k]["lower"] for k in (k5, kw) if k is not None]
+    all_lowers = [v["lower"] for v in candidates.values()]
+
+    if broad_group == "gemini" and len(candidates) > 2:
+        sub_names = [
+            ("neon", "Gemini·Neon池"),
+            ("carbon", "Gemini·Carbon池"),
+            ("argon", "Gemini·Argon池"),
+            ("hydrogen", "Gemini·Hydrogen池"),
+            ("flash", "Gemini·Flash池"),
+            ("pro", "Gemini·Pro池"),
+        ]
+        for tag, sub_label in sub_names:
+            if any(tag in ml for ml in matched_lowers) and any(tag not in al for al in all_lowers):
+                label = sub_label
+                break
+    elif broad_group == "claude_gpt" and len(candidates) > 2:
+        sub_names = [
+            ("opus", "Claude Opus池"),
+            ("sonnet", "Claude Sonnet池"),
+            ("gpt", "GPT池"),
+        ]
+        for tag, sub_label in sub_names:
+            if any(tag in ml for ml in matched_lowers) and any(tag not in al for al in all_lowers):
+                label = sub_label
+                break
+
+    return k5, kw, label
+
+
+def format_bucket_val(classified, bucket_key, show_reset_word=True, tight=False):
+    if bucket_key is None or bucket_key not in classified:
+        return f"{MUTED}—{R}"
+    entry = classified[bucket_key]["entry"]
+    frac = entry.get("remaining_fraction")
+    amt = entry.get("remaining_amount")
+
+    if isinstance(frac, (int, float)):
+        pct = max(0.0, min(100.0, float(frac) * 100.0))
+        color = GREEN if pct >= 50.0 else AMBER if pct >= 20.0 else RED
+        val_str = f"{color}{B}{pct:.1f}%{R}"
+    elif amt is not None:
+        val_str = f"{IVORY}{B}{amt}{R}"
+    else:
+        return f"{MUTED}—{R}"
+
+    sec = entry.get("reset_in_seconds")
+    if sec is None and entry.get("reset_time"):
+        rt = parse_iso(entry.get("reset_time"))
+        if rt is not None:
+            sec = max(0, int(rt - time.time()))
+    cd = fmt_countdown(sec)
+    if cd:
+        sep = "" if tight else " "
+        return f"{val_str}{sep}{MUTED}({cd}){R}"
+    return val_str
+
+
+def format_bucket_tight(classified, bucket_key):
+    return format_bucket_val(classified, bucket_key, show_reset_word=False, tight=True)
+
+
+def single_pool_candidates(classified, k5, kw):
+    v5 = format_bucket_val(classified, k5)
+    vw = format_bucket_val(classified, kw)
+    v5_t = format_bucket_tight(classified, k5)
+    vw_t = format_bucket_tight(classified, kw)
+    return [
+        f"{MUTED}5h余量:{R} {v5} {MUTED}·{R} {MUTED}周余量:{R} {vw}",
+        f"{MUTED}5h{R} {v5} {MUTED}· 周{R} {vw}",
+        f"{MUTED}5h{R} {v5_t} {MUTED}· 周{R} {vw_t}",
+    ]
+
+
+def resolve_account_prefix(payload) -> str:
+    """Resolve current Antigravity CLI account prefix (email local-part)."""
+    if isinstance(payload, dict):
+        user_obj = payload.get("user")
+        direct_cands = [
+            payload.get("user_email"),
+            payload.get("email"),
+            user_obj.get("email") if isinstance(user_obj, dict) else None,
+        ]
+        for cand in direct_cands:
+            if isinstance(cand, str) and cand.strip():
+                return cand.strip().split("@", 1)[0]
+
+    log_candidates = []
+    seen_real = set()
+    cli_log = os.path.join(CLI_DIR, "cli.log")
+    if os.path.isfile(cli_log):
+        rp = os.path.realpath(cli_log)
+        seen_real.add(rp)
+        log_candidates.append(cli_log)
+
+    log_dir = os.path.join(CLI_DIR, "log")
+    if os.path.isdir(log_dir):
+        try:
+            dated = []
+            for name in os.listdir(log_dir):
+                if name.startswith("cli-") and name.endswith(".log"):
+                    fp = os.path.join(log_dir, name)
+                    try:
+                        mt = os.path.getmtime(fp)
+                    except OSError:
+                        mt = 0.0
+                    dated.append((mt, fp))
+            dated.sort(key=lambda item: item[0], reverse=True)
+            for _, fp in dated[:3]:
+                rp = os.path.realpath(fp)
+                if rp not in seen_real:
+                    seen_real.add(rp)
+                    log_candidates.append(fp)
+        except Exception:
+            pass
+
+    for path in log_candidates:
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                if size <= 262144:
+                    f.seek(0)
+                    raw_bytes = f.read()
+                else:
+                    f.seek(0)
+                    head = f.read(65536)
+                    f.seek(max(0, size - 196608))
+                    tail = f.read(196608)
+                    raw_bytes = head + b"\n" + tail
+            text = raw_bytes.decode("utf-8", errors="ignore")
+            matches = list(AUTH_LOG_RE.finditer(text))
+            if matches:
+                last_m = matches[-1]
+                if last_m.group(3):
+                    return "未登录"
+                email = (last_m.group(1) or last_m.group(2) or "").strip()
+                if email:
+                    return email.split("@", 1)[0]
+        except Exception:
+            continue
+
+    cached = str(load_json_file(LIVE_STATE_PATH).get("account_name") or "").strip()
+    if cached:
+        return cached
+    return os.environ.get("USER") or ""
+
+
+def resolve_terminal_width(payload) -> int:
+    if isinstance(payload, dict):
+        try:
+            tw = int(payload.get("terminal_width") or 0)
+            if tw >= 40:
+                return tw
+        except Exception:
+            pass
+    try:
+        cols = int(((load_json_file(GEOM_PATH).get("__last__") or {}).get("cols")) or 0)
+        if cols >= 40:
+            return cols
+    except Exception:
+        pass
+    return shutil.get_terminal_size((122, 43)).columns
+
+
+def format_user_badge(account_name: str) -> str:
+    name = (account_name or "").strip()
+    if not name:
+        return ""
+    return f"{TERRACOTTA}✦{R} {IVORY}{name}{R}"
+
+
+def compose_left_right(left_ansi: str, right_ansi: str, max_cols: int) -> str:
+    if not right_ansi:
+        return truncate_ansi(left_ansi, max_cols)
+    lw = display_width(left_ansi)
+    rw = display_width(right_ansi)
+    min_gap = 2
+    if lw + min_gap + rw <= max_cols:
+        return f"{left_ansi}{' ' * (max_cols - lw - rw)}{right_ansi}"
+    if max_cols > rw + min_gap + 12:
+        left_trunc = truncate_ansi(left_ansi, max_cols - rw - min_gap)
+        pad = max(min_gap, max_cols - display_width(left_trunc) - rw)
+        return f"{left_trunc}{' ' * pad}{right_ansi}"
+    return truncate_ansi(f"{left_ansi}  {right_ansi}", max_cols)
+
+
+def main():
+    embedded = os.environ.get("MYAGY_EMBEDDED") == "1"
+    raw = sys.stdin.read().strip()
+    payload = json.loads(raw) if raw else {}
+
+    agent_state = str(payload.get("agent_state") or "idle").lower()
+    state_map = {
+        "idle": f"{GREEN}{B}● READY  {R}",
+        "working": f"{AMBER}{B}◆ WORKING{R}",
+        "thinking": f"{AMBER}{B}◆ WORKING{R}",
+        "tool_use": f"{TEAL}{B}⚙ TOOL   {R}",
+        "reviewing": f"{BLUE}{B}◈ REVIEW {R}",
+        "error": f"{RED}{B}✖ ERROR  {R}",
+    }
+    state_str = state_map.get(agent_state, f"{IVORY}{B}⏳ {agent_state.upper()}{R}")
+
+    cw = payload.get("context_window") or {}
+    transcript_path = payload.get("transcript_path") or ""
+    conversation_id = payload.get("conversation_id") or payload.get("session_id") or ""
+    last_engine, tok_s = inspect_transcript(transcript_path, conversation_id, cw)
+
+    overrides = load_json_file(OVERRIDES_PATH)
+    ov_entry = overrides.get(conversation_id) if isinstance(overrides, dict) and conversation_id else None
+    ov_title = str(ov_entry.get("title") or "").strip() if isinstance(ov_entry, dict) else ""
+    effective_title = ov_title or payload.get("conversation_title") or ""
+
+    short_title = format_conv_title(effective_title, 12)
+    title_str = f"{IVORY}{short_title}{R}"
+
+    model_obj = payload.get("model") or {}
+    mid = str(model_obj.get("id") or "").lower()
+    mname = str(model_obj.get("display_name") or model_obj.get("id") or "未选择模型")
+    mfull = f"{mid} {mname.lower()}"
+    is_orchestrator = ("orchestrator" in mid) or ("orchestrator" in mname.lower())
+
+    phase_badge = ""
+    if is_orchestrator and last_engine:
+        eng = last_engine.lower()
+        if "hydrogen" in eng or "worker" in eng or "flash" in eng:
+            phase_badge = f" {MUTED}[执行]{R}"
+        else:
+            phase_badge = f" {MUTED}[规划]{R}"
+    model_str = f"{TERRACOTTA}{B}{mname}{R}{phase_badge}"
+
+    used_pct = float(cw.get("used_percentage") or 0.0)
+    cw_size = int(cw.get("context_window_size") or 0)
+    filled = max(0, min(10, int(round(used_pct / 10.0))))
+    bar_color = RED if used_pct >= 85.0 else AMBER if used_pct >= 60.0 else GREEN
+    bar_str = f"{bar_color}{'█' * filled}{MUTED}{'░' * (10 - filled)}{R}"
+
+    cu = cw.get("current_usage")
+    if isinstance(cu, dict):
+        used_tok = sum(
+            int(cu.get(k) or 0)
+            for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
+        )
+    elif cw_size > 0:
+        used_tok = int(cw_size * used_pct / 100.0)
+    else:
+        used_tok = 0
+
+    pct_str = f"{IVORY}{used_pct:.1f}%{R}"
+    if cw_size > 0:
+        pct_str += f" {MUTED}({fmt_tok(used_tok)}/{fmt_tok(cw_size)}){R}"
+
+    if embedded:
+        line1_prefix = (
+            f"{state_str} {MUTED}·{R} {model_str} "
+            f"{MUTED}│{R} {MUTED}Ctx{R} {bar_str} {pct_str}"
+        )
+        steps = count_steps(transcript_path, conversation_id)
+        if steps is not None:
+            line1_prefix += f" {MUTED}│{R} {IVORY}{steps}{R} {MUTED}步{R}"
+    else:
+        line1_prefix = (
+            f"{state_str} {MUTED}·{R} {title_str} {MUTED}·{R} {model_str} "
+            f"{MUTED}│{R} {MUTED}Ctx{R} {bar_str} {pct_str}"
+        )
+
+    quota = payload.get("quota") or {}
+    classified = classify_buckets(quota)
+    win5_keys = [k for k, v in classified.items() if v["win"] == "5h"]
+    winw_keys = [k for k, v in classified.items() if v["win"] == "weekly"]
+    unified = bool(classified) and len(win5_keys) <= 1 and len(winw_keys) <= 1
+
+    active_5h_key = None
+    if not classified:
+        candidates = [f"{MUTED}余量待同步{R}"]
+    elif unified:
+        k5 = win5_keys[0] if win5_keys else None
+        kw = winw_keys[0] if winw_keys else None
+        active_5h_key = k5
+        candidates = single_pool_candidates(classified, k5, kw)
+    elif is_orchestrator:
+        if any(t in mfull for t in ("claude", "opus", "sonnet", "anthropic")):
+            p_tag = "opus" if "opus" in mfull else "sonnet" if "sonnet" in mfull else "claude"
+            pk5, pkw, _ = resolve_pool(classified, "claude_gpt", [p_tag, "claude"], "Claude池")
+        elif "neon" in mfull:
+            pk5, pkw, _ = resolve_pool(classified, "gemini", ["neon", "pro", "gemini"], "Gemini池")
+        elif "argon" in mfull:
+            pk5, pkw, _ = resolve_pool(classified, "gemini", ["argon", "pro", "gemini"], "Gemini池")
+        else:
+            pk5, pkw, _ = resolve_pool(classified, "gemini", ["carbon", "pro", "gemini"], "Gemini池")
+
+        eng = last_engine.lower()
+        if any(t in eng for t in ("claude", "opus", "sonnet", "anthropic")):
+            ek5, ekw, _ = resolve_pool(classified, "claude_gpt", ["sonnet", "opus", "claude"], "Claude池")
+        elif any(t in eng for t in ("gpt", "openai")):
+            ek5, ekw, _ = resolve_pool(classified, "claude_gpt", ["gpt", "openai"], "GPT池")
+        else:
+            ek5, ekw, _ = resolve_pool(classified, "gemini", ["hydrogen", "flash", "gemini"], "Gemini池")
+
+        if ek5 is None and ekw is None:
+            ek5, ekw = pk5, pkw
+        if pk5 is None and pkw is None:
+            pk5, pkw = ek5, ekw
+
+        active_5h_key = pk5
+        if (pk5, pkw) == (ek5, ekw):
+            candidates = single_pool_candidates(classified, pk5, pkw)
+        else:
+            pv5 = format_bucket_val(classified, pk5, show_reset_word=False)
+            pvw = format_bucket_val(classified, pkw, show_reset_word=False)
+            ev5 = format_bucket_val(classified, ek5, show_reset_word=False)
+            evw = format_bucket_val(classified, ekw, show_reset_word=False)
+            pv5_t = format_bucket_tight(classified, pk5)
+            pvw_t = format_bucket_tight(classified, pkw)
+            ev5_t = format_bucket_tight(classified, ek5)
+            evw_t = format_bucket_tight(classified, ekw)
+            ak5, akw = (ek5, ekw) if "[执行]" in phase_badge else (pk5, pkw)
+            av5_t = format_bucket_tight(classified, ak5)
+            avw_t = format_bucket_tight(classified, akw)
+            candidates = [
+                (
+                    f"{TERRACOTTA}规划{MUTED} 5h{R} {pv5} {MUTED}· 周{R} {pvw}"
+                    f" {MUTED}│{R} "
+                    f"{TEAL}执行{MUTED} 5h{R} {ev5} {MUTED}· 周{R} {evw}"
+                ),
+                f"{TERRACOTTA}规{R} {pv5_t}{MUTED}/{R}{pvw_t} {MUTED}·{R} {TEAL}执{R} {ev5_t}{MUTED}/{R}{evw_t}",
+                f"{MUTED}5h{R} {av5_t} {MUTED}· 周{R} {avw_t}",
+            ]
+    else:
+        if any(t in mfull for t in ("claude", "opus", "sonnet", "anthropic", "gpt", "openai")):
+            tag = "opus" if "opus" in mfull else "sonnet" if "sonnet" in mfull else "gpt" if "gpt" in mfull else "claude"
+            has_gpt_bucket = any("gpt" in v["lower"] for v in classified.values())
+            default_label = "GPT池" if ("gpt" in mfull and has_gpt_bucket) else "Claude/GPT池"
+            k5, kw, _ = resolve_pool(classified, "claude_gpt", [tag, "claude", "gpt"], default_label)
+        else:
+            sub = next((t for t in ("neon", "carbon", "argon", "hydrogen", "flash") if t in mfull), "gemini")
+            tier = "flash" if sub == "flash" else "pro"
+            k5, kw, _ = resolve_pool(classified, "gemini", [sub, tier, "gemini"], "Gemini池")
+
+        if k5 is None and kw is None:
+            k5, kw, _ = resolve_pool(classified, "gemini", ["pro", "gemini"], "Gemini池")
+        if k5 is None and kw is None:
+            k5 = win5_keys[0] if win5_keys else None
+            kw = winw_keys[0] if winw_keys else None
+
+        active_5h_key = k5
+        candidates = single_pool_candidates(classified, k5, kw)
+
+    term_width = resolve_terminal_width(payload)
+    limit = max(40, term_width - 1)
+    quota_str = candidates[-1]
+    for cand in candidates:
+        if display_width(f"{line1_prefix} {MUTED}│{R} {cand}") <= limit:
+            quota_str = cand
+            break
+
+    account_name = resolve_account_prefix(payload)
+    user_badge = format_user_badge(account_name)
+
+    line1 = f"{line1_prefix} {MUTED}│{R} {quota_str}"
+    line2 = format_datetime_lunar_line()
+
+    active_5h_pct = None
+    if active_5h_key and active_5h_key in classified:
+        frac = classified[active_5h_key]["entry"].get("remaining_fraction")
+        if isinstance(frac, (int, float)):
+            active_5h_pct = round(max(0.0, min(100.0, float(frac) * 100.0)), 1)
+
+    save_json_file(
+        LIVE_STATE_PATH,
+        {
+            "updated_at": time.time(),
+            "conversation_id": conversation_id,
+            "model_id": mid,
+            "model_name": mname,
+            "phase": ANSI_RE.sub("", phase_badge).strip(),
+            "agent_state": agent_state,
+            "used_pct": round(used_pct, 1),
+            "used_tok_fmt": fmt_tok(used_tok),
+            "cw_size_fmt": fmt_tok(cw_size) if cw_size > 0 else "",
+            "tok_s": round(tok_s) if tok_s is not None else None,
+            "quota_plain": ANSI_RE.sub("", quota_str).strip(),
+            "line2_plain": ANSI_RE.sub("", line2).replace("└─", "").strip(),
+            "active_5h_pct": active_5h_pct,
+            "account_name": account_name,
+            "cwd": payload.get("cwd") or "",
+            "conversation_title": effective_title,
+            "quota_buckets": sorted(f"{bid}:{v['pool']}/{v['win']}" for bid, v in classified.items()),
+            "quota_keys_raw": sorted(str(k) for k in quota.keys())[:20] if isinstance(quota, dict) else [],
+        },
+    )
+
+    if conversation_id and re.fullmatch(r"[A-Za-z0-9._-]{1,80}", conversation_id):
+        save_json_file(
+            os.path.join(CONV_STATE_DIR, f"{conversation_id}.json"),
+            {
+                "agent_state": agent_state,
+                "updated_at": time.time(),
+            },
+        )
+
+    if embedded:
+        myagy_prefs_path = os.environ.get("MYAGY_PREFS_PATH") or ""
+        myagy_prefs = load_json_file(myagy_prefs_path) if myagy_prefs_path else {}
+        bar_style = str(myagy_prefs.get("barStyle") or "full").lower()
+        if bar_style == "hidden":
+            print("")
+            return
+        print(truncate_ansi(line1, limit))
+        return
+
+    prefs = load_json_file(PREFS_PATH)
+    bar_style = str(prefs.get("bar_style") or "full").lower()
+    if bar_style == "hidden":
+        print("")
+        return
+
+    if bar_style == "compact":
+        if user_badge and display_width(line1) + 2 + display_width(user_badge) <= limit:
+            print(compose_left_right(line1, user_badge, limit))
+        else:
+            print(truncate_ansi(line1, limit))
+    else:
+        print(truncate_ansi(line1, limit))
+        print(compose_left_right(line2, user_badge, limit))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        embedded = os.environ.get("MYAGY_EMBEDDED") == "1"
+        if embedded:
+            myagy_prefs_path = os.environ.get("MYAGY_PREFS_PATH") or ""
+            myagy_prefs = load_json_file(myagy_prefs_path) if myagy_prefs_path else {}
+            style = str(myagy_prefs.get("barStyle") or "full").lower()
+            if style == "hidden":
+                print("")
+            else:
+                limit = max(40, resolve_terminal_width({}) - 1)
+                l1 = f"{GREEN}{B}● READY  {R} {MUTED}│ 余量: —{R}"
+                print(truncate_ansi(l1, limit))
+        else:
+            style = str(load_json_file(PREFS_PATH).get("bar_style") or "full").lower()
+            if style == "hidden":
+                print("")
+            else:
+                limit = max(40, resolve_terminal_width({}) - 1)
+                badge = format_user_badge(resolve_account_prefix({}))
+                l1 = f"{GREEN}{B}● READY  {R} {MUTED}│ 余量: —{R}"
+                if style == "compact":
+                    if badge and display_width(l1) + 2 + display_width(badge) <= limit:
+                        print(compose_left_right(l1, badge, limit))
+                    else:
+                        print(truncate_ansi(l1, limit))
+                else:
+                    print(truncate_ansi(l1, limit))
+                    print(compose_left_right(format_datetime_lunar_line(), badge, limit))

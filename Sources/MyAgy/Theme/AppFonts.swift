@@ -1,0 +1,98 @@
+import AppKit
+
+struct FontChoice: Identifiable, Hashable {
+    let id: String
+    let label: String
+}
+
+enum AppFonts {
+    static var uiFamily: String = ""
+    static var uiSize: Int = 13
+
+    static var scale: CGFloat {
+        CGFloat(uiSize) / 13.0
+    }
+
+    static func ui(_ size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
+        let scaled = ((size * scale) * 2.0).rounded() / 2.0
+        if !uiFamily.isEmpty, let custom = resolve(family: uiFamily, size: scaled, weight: weight) {
+            return custom
+        }
+        return NSFont.systemFont(ofSize: scaled, weight: weight)
+    }
+
+    static func uiMonoDigit(_ size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
+        let scaled = ((size * scale) * 2.0).rounded() / 2.0
+        if !uiFamily.isEmpty, let custom = resolve(family: uiFamily, size: scaled, weight: weight) {
+            return custom
+        }
+        return NSFont.monospacedDigitSystemFont(ofSize: scaled, weight: weight)
+    }
+
+    static func resolve(family: String, size: CGFloat, weight: NSFont.Weight) -> NSFont? {
+        guard !family.isEmpty else { return nil }
+        let fmWeight: Int
+        if weight.rawValue <= NSFont.Weight.light.rawValue {
+            fmWeight = 3
+        } else if weight.rawValue < NSFont.Weight.medium.rawValue {
+            fmWeight = 5
+        } else if weight.rawValue < NSFont.Weight.semibold.rawValue {
+            fmWeight = 6
+        } else if weight.rawValue < NSFont.Weight.bold.rawValue {
+            fmWeight = 8
+        } else {
+            fmWeight = 9
+        }
+        if let font = NSFontManager.shared.font(withFamily: family, traits: [], weight: fmWeight, size: size) {
+            return font
+        }
+        return NSFont(name: family, size: size)
+    }
+}
+
+enum FontCatalog {
+    static let systemMonoId = "__system_mono__"
+
+    private static let availableFamilies: Set<String> = Set(NSFontManager.shared.availableFontFamilies)
+
+    static func uiChoices() -> [FontChoice] {
+        var result: [FontChoice] = [
+            FontChoice(id: "", label: "系统默认（苹方）")
+        ]
+        let candidates: [(String, String)] = [
+            ("PingFang SC", "PingFang SC"),
+            ("LXGW WenKai", "霞鹜文楷"),
+            ("Hiragino Sans GB", "冬青黑体"),
+            ("Songti SC", "宋体"),
+            ("Kaiti SC", "楷体"),
+            ("Helvetica Neue", "Helvetica Neue"),
+            ("Avenir Next", "Avenir Next"),
+        ]
+        for (family, label) in candidates where availableFamilies.contains(family) {
+            result.append(FontChoice(id: family, label: label))
+        }
+        return result
+    }
+
+    static func terminalChoices() -> [FontChoice] {
+        var result: [FontChoice] = [
+            FontChoice(id: "", label: "默认（霞鹜文楷 Mono）"),
+            FontChoice(id: systemMonoId, label: "SF Mono（系统等宽）"),
+        ]
+        let candidates: [(String, String)] = [
+            ("LXGW WenKai Mono", "霞鹜文楷 Mono"),
+            ("Menlo", "Menlo"),
+            ("Monaco", "Monaco"),
+            ("Courier New", "Courier New"),
+            ("PT Mono", "PT Mono"),
+            ("Andale Mono", "Andale Mono"),
+            ("JetBrains Mono", "JetBrains Mono"),
+            ("Fira Code", "Fira Code"),
+            ("Sarasa Mono SC", "Sarasa Mono SC"),
+        ]
+        for (family, label) in candidates where availableFamilies.contains(family) {
+            result.append(FontChoice(id: family, label: label))
+        }
+        return result
+    }
+}

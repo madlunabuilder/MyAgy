@@ -1,0 +1,662 @@
+import AppKit
+import SwiftTerm
+
+final class MainWindowController: NSWindowController, SidebarViewControllerDelegate, TerminalWorkspaceViewControllerDelegate {
+    private let sessionStore: SessionStore
+    private let terminalManager: TerminalSessionManager
+    private let metricsStore: TokenMetricsStore
+
+    private let splitViewController = NSSplitViewController()
+    private let containerController: MainContainerViewController
+    private let sidebarController = SidebarViewController()
+    private let workspaceController = TerminalWorkspaceViewController()
+    private let inspectorState = RightInspectorState()
+    private let inspectorController: RightInspectorViewController
+
+    private var sidebarItem: NSSplitViewItem!
+    private var inspectorItem: NSSplitViewItem!
+
+    private var activeInspectorTab: RightInspectorTab? = nil
+    private var explicitlyHibernatedIds: Set<String> = []
+    private var refreshTimer: Timer?
+    private var pollTickCount: Int = 0
+    private var lastSidebarSignature: String = ""
+
+    init(
+        sessionStore: SessionStore,
+        terminalManager: TerminalSessionManager,
+        metricsStore: TokenMetricsStore
+    ) {
+        self.sessionStore = sessionStore
+        self.terminalManager = terminalManager
+        self.metricsStore = metricsStore
+        self.containerController = MainContainerViewController(splitViewController: splitViewController)
+        self.inspectorController = RightInspectorViewController(state: inspectorState, metricsStore: metricsStore)
+
+        terminalManager.preferencesPath = sessionStore.preferencesFileURL.path
+
+        let initialTheme = sessionStore.currentTheme
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1120, height: 740),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "MyAgy · CLI 工作台"
+        window.minSize = NSSize(width: 820, height: 520)
+        window.appearance = NSAppearance(named: initialTheme.isDark ? .darkAqua : .aqua)
+        window.backgroundColor = initialTheme.terminalBackground
+        window.center()
+        window.setFrameAutosaveName("MyAgyMainWindow")
+
+        super.init(window: window)
+
+        sidebarController.delegate = self
+        workspaceController.delegate = self
+
+        sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarController)
+        sidebarItem.minimumThickness = 250
+        sidebarItem.maximumThickness = 360
+        sidebarItem.canCollapse = true
+
+        let workspaceItem = NSSplitViewItem(viewController: workspaceController)
+        workspaceItem.minimumThickness = 380
+
+        inspectorItem = NSSplitViewItem(viewController: inspectorController)
+        inspectorItem.minimumThickness = 448
+        inspectorItem.maximumThickness = 480
+        inspectorItem.canCollapse = true
+        inspectorItem.isCollapsed = true
+
+        splitViewController.addSplitViewItem(sidebarItem)
+        splitViewController.addSplitViewItem(workspaceItem)
+        splitViewController.addSplitViewItem(inspectorItem)
+        window.contentViewController = containerController
+
+        wireCallbacks()
+        syncInspectorStateFromStore()
+        applyCurrentAppearance()
+        refreshAllUI(wakeSelectedIfNeeded: false)
+        refreshTokenMetrics(force: true)
+        refreshAccount()
+        startPollingTimer()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        refreshTimer?.invalidate()
+    }
+
+    // MARK: - Menu & Global Actions
+
+    @objc func newAgySession(_ sender: Any?) {
+        let workspacePath = sessionStore.session(withId: sessionStore.selectedSessionId)?.workspacePath
+        sidebarDidRequestNewSession(workspacePath: workspacePath)
+    }
+
+    @objc func addWorkspaceFolder(_ sender: Any?) {
+        sidebarDidRequestAddWorkspace()
+    }
+
+    @objc func renameSelectedSession(_ sender: Any?) {
+        guard let id = sessionStore.selectedSessionId else { return }
+        presentRenameAlert(for: id)
+    }
+
+    @objc func hibernateSelectedSession(_ sender: Any?) {
+        guard let id = sessionStore.selectedSessionId else { return }
+        hibernateSession(id: id)
+    }
+
+    @objc func refreshDataNow(_ sender: Any?) {
+        _ = sessionStore.reloadFromCLI(force: true)
+        refreshTokenMetrics(force: true)
+    }
+
+    @objc func toggleSidebar(_ sender: Any?) {
+        splitViewController.toggleSidebar(sender)
+    }
+
+    @objc func toggleTokensInspector(_ sender: Any?) {
+        toggleInspector(.tokens)
+    }
+
+    @objc func toggleAppearanceInspector(_ sender: Any?) {
+        toggleInspector(.appearance)
+    }
+
+    @objc func selectSessionByIndex(_ sender: NSMenuItem) {
+        let index = sender.tag - 1
+        let sessions = sessionStore.allSessions
+        guard index >= 0, index < sessions.count else { return }
+        sidebarDidSelectSession(sessions[index].id)
+    }
+
+    // MARK: - SidebarViewControllerDelegate
+
+    func sidebarDidSelectSession(_ id: String) {
+        explicitlyHibernatedIds.remove(id)
+        sessionStore.selectSession(id: id)
+        if let item = sessionStore.session(withId: id) {
+            metricsStore.selectedSessionId = item.agyConversationId
+            metricsStore.selectedSessionTitle = item.title
+        }
+        refreshWorkspace(wakeSelectedIfNeeded: true)
+        if activeInspectorTab == .tokens {
+            refreshTokenMetrics(force: true)
+        }
+    }
+
+    func sidebarDidRequestNewSession(workspacePath: String?) {
+        let created = sessionStore.createNewAgySession(workspacePath: workspacePath)
+        explicitlyHibernatedIds.remove(created.id)
+        metricsStore.selectedSessionId = nil
+        metricsStore.selectedSessionTitle = created.title
+        refreshAllUI(wakeSelectedIfNeeded: true)
+    }
+
+    func sidebarDidRequestAddWorkspace() {
+        let currentDir = sessionStore.session(withId: sessionStore.selectedSessionId)?.workspacePath
+        pickFolder(initialPath: currentDir) { [weak self] url in
+            guard let self, let url else { return }
+            self.sessionStore.addCustomWorkspace(path: url.path)
+            self.refreshSidebar()
+        }
+    }
+
+    func sidebarDidRequestRemoveWorkspace(_ path: String) {
+        sessionStore.removeCustomWorkspace(path: path)
+        refreshSidebar()
+    }
+
+    func sidebarDidRequestOpenWorkspaceInFinder(_ path: String) {
+        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
+    }
+
+    func sidebarDidRequestRenameSession(_ id: String) {
+        presentRenameAlert(for: id)
+    }
+
+    func sidebarDidRequestTogglePin(_ id: String) {
+        sessionStore.togglePin(id: id)
+    }
+
+    func sidebarDidRequestHibernateSession(_ id: String) {
+        hibernateSession(id: id)
+    }
+
+    func sidebarDidRequestDeleteSession(_ id: String) {
+        guard let session = sessionStore.session(withId: id) else { return }
+        let isPending = id.hasPrefix("pending-")
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "删除会话「\(session.title)」？"
+        alert.informativeText = isPending
+            ? "该会话尚未产生对话记录，将直接移除。"
+            : "将通过 agy conversations clean 永久删除这个会话的对话记录，无法恢复。"
+        let deleteBtn = alert.addButton(withTitle: "删除")
+        deleteBtn.hasDestructiveAction = true
+        alert.addButton(withTitle: "取消")
+
+        let handleConfirm: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            self.explicitlyHibernatedIds.remove(id)
+            self.terminalManager.hibernateSession(id: id)
+
+            if isPending {
+                self.sessionStore.removePendingSession(id: id)
+                self.refreshAllUI(wakeSelectedIfNeeded: false)
+                return
+            }
+
+            self.sessionStore.markDeleted(id: id)
+            self.refreshAllUI(wakeSelectedIfNeeded: false)
+
+            let cid = session.agyConversationId ?? id
+            AgyConversationCleaner.delete(conversationId: cid) { [weak self] ok, output in
+                guard let self else { return }
+                if ok {
+                    _ = self.sessionStore.reloadFromCLI(force: true)
+                } else {
+                    self.sessionStore.unmarkDeleted(id: id)
+                    self.refreshAllUI(wakeSelectedIfNeeded: false)
+                    let errAlert = NSAlert()
+                    errAlert.alertStyle = .critical
+                    errAlert.messageText = "删除失败"
+                    let snippet = output.isEmpty ? "命令执行失败" : String(output.prefix(500))
+                    errAlert.informativeText = snippet
+                    errAlert.addButton(withTitle: "好")
+                    if let window = self.window {
+                        errAlert.beginSheetModal(for: window, completionHandler: nil)
+                    } else {
+                        errAlert.runModal()
+                    }
+                }
+            }
+        }
+
+        if let window {
+            alert.beginSheetModal(for: window, completionHandler: handleConfirm)
+        } else {
+            handleConfirm(alert.runModal())
+        }
+    }
+
+    func sidebarDidRequestToggleInspector(_ tab: RightInspectorTab) {
+        toggleInspector(tab)
+    }
+
+    func sidebarDidRequestRefreshSessions() {
+        _ = sessionStore.reloadFromCLI(force: true)
+        refreshTokenMetrics(force: true)
+    }
+
+    // MARK: - TerminalWorkspaceViewControllerDelegate
+
+    func workspaceDidRequestToggleHibernateCurrentSession() {
+        guard let id = sessionStore.selectedSessionId else { return }
+        if terminalManager.runtimeState(for: id) == .running {
+            hibernateSession(id: id)
+        } else {
+            wakeSession(id: id)
+        }
+    }
+
+    // MARK: - Inspector Expand / Collapse
+
+    private func toggleInspector(_ tab: RightInspectorTab) {
+        if !inspectorItem.isCollapsed && activeInspectorTab == tab {
+            collapseInspector()
+            return
+        }
+
+        activeInspectorTab = tab
+        inspectorState.activeTab = tab
+        syncInspectorStateFromStore()
+
+        if inspectorItem.isCollapsed {
+            ensureWindowWidthForInspector()
+            inspectorItem.animator().isCollapsed = false
+        }
+
+        if tab == .tokens {
+            refreshTokenMetrics(force: true)
+        }
+        updateSidebarInspectorBadges()
+    }
+
+    private func collapseInspector() {
+        activeInspectorTab = nil
+        inspectorItem.animator().isCollapsed = true
+        updateSidebarInspectorBadges()
+        workspaceController.focusActiveTerminal(from: terminalManager.allMountedTerminalViews())
+    }
+
+    private func ensureWindowWidthForInspector() {
+        guard let window else { return }
+        let screenFrame = (window.screen ?? NSScreen.main)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let targetWidth = min(screenFrame.width - 24, max(window.frame.width, 1220))
+        guard targetWidth > window.frame.width else { return }
+        var frame = window.frame
+        frame.size.width = targetWidth
+        if frame.maxX > screenFrame.maxX {
+            frame.origin.x = max(screenFrame.minX, screenFrame.maxX - targetWidth)
+        }
+        window.setFrame(frame, display: true, animate: true)
+    }
+
+    // MARK: - Private Helpers
+
+    private func wireCallbacks() {
+        sessionStore.onChange = { [weak self] in
+            self?.refreshSidebar()
+        }
+        terminalManager.onStateChange = { [weak self] sessionId, _ in
+            guard let self else { return }
+            self.refreshSidebar()
+            if self.sessionStore.selectedSessionId == sessionId {
+                self.refreshWorkspace(wakeSelectedIfNeeded: false)
+            }
+        }
+
+        inspectorState.onClose = { [weak self] in
+            self?.collapseInspector()
+        }
+        inspectorState.onSetPresetMode = { [weak self] mode in
+            guard let self else { return }
+            self.sessionStore.setPresetMode(mode)
+            self.syncInspectorStateFromStore()
+            self.applyCurrentAppearance()
+        }
+        inspectorState.onSetBarStyle = { [weak self] style in
+            guard let self else { return }
+            self.sessionStore.setBarStyle(style)
+            self.syncInspectorStateFromStore()
+        }
+        inspectorState.onSelectTheme = { [weak self] themeId in
+            guard let self else { return }
+            self.sessionStore.setTheme(themeId)
+            self.syncInspectorStateFromStore()
+            self.applyCurrentAppearance()
+        }
+        inspectorState.onAdjustFontSize = { [weak self] delta in
+            guard let self else { return }
+            self.sessionStore.adjustFontSize(delta)
+            self.syncInspectorStateFromStore()
+            self.applyCurrentAppearance()
+        }
+        inspectorState.onSetUIFontFamily = { [weak self] family in
+            guard let self else { return }
+            self.sessionStore.setUIFontFamily(family)
+            self.syncInspectorStateFromStore()
+            self.applyCurrentAppearance()
+        }
+        inspectorState.onAdjustUIFontSize = { [weak self] delta in
+            guard let self else { return }
+            self.sessionStore.adjustUIFontSize(delta)
+            self.syncInspectorStateFromStore()
+            self.applyCurrentAppearance()
+        }
+        inspectorState.onSetTerminalFontFamily = { [weak self] family in
+            guard let self else { return }
+            self.sessionStore.setTerminalFontFamily(family)
+            self.syncInspectorStateFromStore()
+            self.applyCurrentAppearance()
+        }
+    }
+
+    private func startPollingTimer() {
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.pollTickCount += 1
+            _ = self.sessionStore.reloadFromCLI(force: false)
+            self.metricsStore.updateLiveSpeedOnly()
+            let sig = self.sidebarSignature()
+            if sig != self.lastSidebarSignature {
+                self.lastSidebarSignature = sig
+                self.refreshSidebar()
+            }
+            if self.pollTickCount % 10 == 0 {
+                self.refreshAccount()
+            }
+            if self.activeInspectorTab == .tokens {
+                self.refreshTokenMetrics(force: false)
+            } else {
+                self.updateSidebarInspectorBadges()
+            }
+        }
+    }
+
+    private func refreshAccount() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let account = AccountService.resolveAccountName()
+            DispatchQueue.main.async {
+                self?.sidebarController.updateAccount(name: account)
+            }
+        }
+    }
+
+    private func refreshTokenMetrics(force: Bool) {
+        metricsStore.refresh(force: force) { [weak self] in
+            self?.updateSidebarInspectorBadges()
+        }
+    }
+
+    private func syncInspectorStateFromStore() {
+        inspectorState.presetMode = sessionStore.presetMode
+        inspectorState.barStyle = sessionStore.barStyle
+        inspectorState.selectedThemeId = sessionStore.selectedThemeId
+        inspectorState.terminalFontSize = sessionStore.terminalFontSize
+        inspectorState.uiFontFamily = sessionStore.uiFontFamily
+        inspectorState.uiFontSize = sessionStore.uiFontSize
+        inspectorState.terminalFontFamily = sessionStore.terminalFontFamily
+    }
+
+    private func applyCurrentAppearance() {
+        let isDefaultPreset = (sessionStore.presetMode == "default")
+        AppFonts.uiFamily = isDefaultPreset ? "" : sessionStore.uiFontFamily
+        AppFonts.uiSize = isDefaultPreset ? 13 : sessionStore.uiFontSize
+        let effectiveTerminalFamily = isDefaultPreset ? "" : sessionStore.terminalFontFamily
+
+        let theme = sessionStore.currentTheme
+        window?.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
+        window?.backgroundColor = theme.terminalBackground
+        sidebarController.applyTheme(theme)
+        workspaceController.applyTheme(theme)
+        inspectorController.applyTheme(theme)
+        containerController.bottomBar.applyTheme(theme)
+        terminalManager.updateAppearance(
+            theme: theme,
+            fontSize: sessionStore.terminalFontSize,
+            presetMode: sessionStore.presetMode,
+            fontFamily: effectiveTerminalFamily
+        )
+        updateSidebarInspectorBadges()
+    }
+
+    private func updateSidebarInspectorBadges() {
+        let speed = metricsStore.liveSpeedTokS
+        let isActiveGen = metricsStore.isActivelyGenerating && speed != nil
+        let tokenBadge: String
+        if isActiveGen, let speed {
+            tokenBadge = speed >= 1000.0 ? String(format: "%.1fk t/s", speed / 1000.0) : "\(Int(round(speed))) t/s"
+        } else if metricsStore.todayCostUSD > 0 {
+            tokenBadge = "今日 \(formatUSD(metricsStore.todayCostUSD))"
+        } else {
+            tokenBadge = "查看"
+        }
+
+        let themeName = sessionStore.presetMode == "default" ? "默认" : sessionStore.selectedThemeId.displayName
+        sidebarController.updateInspectorButtons(
+            activeTab: activeInspectorTab,
+            tokenBadge: tokenBadge,
+            tokenBadgeAccent: isActiveGen,
+            themeBadge: themeName
+        )
+    }
+
+    private func refreshAllUI(wakeSelectedIfNeeded: Bool) {
+        refreshSidebar()
+        refreshWorkspace(wakeSelectedIfNeeded: wakeSelectedIfNeeded)
+    }
+
+    private func activity(for id: String) -> SessionActivity {
+        switch terminalManager.runtimeState(for: id) {
+        case .hibernated:
+            return .hibernated
+        case .exited(let code):
+            return .exited(code)
+        case .running:
+            if let cid = sessionStore.session(withId: id)?.agyConversationId,
+               let info = SessionActivityReader.agentState(conversationId: cid) {
+                let st = info.state.lowercased()
+                let busyStates: Set<String> = ["working", "thinking", "tool_use", "reviewing"]
+                if busyStates.contains(st) && (Date().timeIntervalSince1970 - info.updatedAt) <= 90.0 {
+                    return .generating
+                }
+            }
+            return .ready
+        }
+    }
+
+    private func sidebarSignature() -> String {
+        let minuteBucket = Int(Date().timeIntervalSince1970 / 60)
+        var parts: [String] = ["\(minuteBucket)"]
+        for session in sessionStore.allSessions {
+            if terminalManager.runtimeState(for: session.id) != .hibernated {
+                parts.append("\(session.id):\(activity(for: session.id))")
+            }
+        }
+        return parts.joined(separator: "|")
+    }
+
+    private func refreshSidebar() {
+        lastSidebarSignature = sidebarSignature()
+        sidebarController.reloadSessions(
+            workspaceGroups: sessionStore.workspaceGroups,
+            defaultSessions: sessionStore.defaultWorkspaceSessions,
+            selectedSessionId: sessionStore.selectedSessionId,
+            activityProvider: { [weak self] id in
+                self?.activity(for: id) ?? .hibernated
+            }
+        )
+    }
+
+    private func refreshWorkspace(wakeSelectedIfNeeded: Bool) {
+        let totalCount = sessionStore.allSessions.count
+        guard let session = sessionStore.session(withId: sessionStore.selectedSessionId) else {
+            workspaceController.showSession(
+                nil,
+                terminalView: nil,
+                runtimeState: .hibernated,
+                allMountedViews: terminalManager.allMountedTerminalViews(),
+                totalDiscoveredCount: totalCount
+            )
+            window?.title = "MyAgy · CLI 工作台"
+            return
+        }
+
+        var viewToShow = terminalManager.activeTerminalView(for: session.id)
+        if viewToShow == nil && wakeSelectedIfNeeded && !explicitlyHibernatedIds.contains(session.id) {
+            viewToShow = terminalManager.startOrGetTerminal(for: session)
+        }
+
+        let latestState = terminalManager.runtimeState(for: session.id)
+        workspaceController.showSession(
+            session,
+            terminalView: viewToShow,
+            runtimeState: latestState,
+            allMountedViews: terminalManager.allMountedTerminalViews(),
+            totalDiscoveredCount: totalCount
+        )
+        window?.title = "MyAgy · \(session.title)"
+    }
+
+    private func hibernateSession(id: String) {
+        explicitlyHibernatedIds.insert(id)
+        terminalManager.hibernateSession(id: id)
+        if id.hasPrefix("pending-") {
+            sessionStore.removePendingSession(id: id)
+        }
+        refreshAllUI(wakeSelectedIfNeeded: false)
+    }
+
+    private func wakeSession(id: String) {
+        guard let session = sessionStore.session(withId: id) else { return }
+        explicitlyHibernatedIds.remove(id)
+        sessionStore.selectSession(id: id)
+        _ = terminalManager.startOrGetTerminal(for: session)
+        refreshAllUI(wakeSelectedIfNeeded: false)
+    }
+
+    private func presentRenameAlert(for sessionId: String) {
+        guard let session = sessionStore.session(withId: sessionId) else { return }
+
+        let alert = NSAlert()
+        alert.messageText = "重命名会话"
+        alert.informativeText = "输入新的显示名称（清空可恢复原始标题）："
+        alert.addButton(withTitle: "保存")
+        alert.addButton(withTitle: "取消")
+
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        input.stringValue = session.title
+        alert.accessoryView = input
+        alert.window.initialFirstResponder = input
+
+        let handleResult: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard let self else { return }
+            if response == .alertFirstButtonReturn {
+                self.sessionStore.renameSession(id: sessionId, newTitle: input.stringValue)
+                if let updated = self.sessionStore.session(withId: sessionId),
+                   self.sessionStore.selectedSessionId == sessionId {
+                    self.metricsStore.selectedSessionTitle = updated.title
+                    if self.activeInspectorTab == .tokens {
+                        self.refreshTokenMetrics(force: false)
+                    }
+                }
+                self.refreshAllUI(wakeSelectedIfNeeded: false)
+            }
+            self.workspaceController.focusActiveTerminal(from: self.terminalManager.allMountedTerminalViews())
+        }
+
+        if let window {
+            alert.beginSheetModal(for: window, completionHandler: handleResult)
+            input.selectText(nil)
+        } else {
+            let res = alert.runModal()
+            handleResult(res)
+        }
+    }
+
+    private func pickFolder(initialPath: String?, completion: @escaping (URL?) -> Void) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.prompt = "添加工作区目录"
+        if let initialPath, FileManager.default.fileExists(atPath: initialPath) {
+            panel.directoryURL = URL(fileURLWithPath: initialPath)
+        }
+
+        if let window {
+            panel.beginSheetModal(for: window) { response in
+                completion(response == .OK ? panel.url : nil)
+            }
+        } else {
+            let response = panel.runModal()
+            completion(response == .OK ? panel.url : nil)
+        }
+    }
+}
+
+private final class MainContainerViewController: NSViewController {
+    let splitViewController: NSSplitViewController
+    let bottomBar = BottomStatusBarView()
+
+    init(splitViewController: NSSplitViewController) {
+        self.splitViewController = splitViewController
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func loadView() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 1120, height: 740))
+        root.wantsLayer = true
+        self.view = root
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+
+        addChild(splitViewController)
+        let splitView = splitViewController.view
+        splitView.translatesAutoresizingMaskIntoConstraints = false
+        bottomBar.translatesAutoresizingMaskIntoConstraints = false
+
+        view.addSubview(splitView)
+        view.addSubview(bottomBar)
+
+        NSLayoutConstraint.activate([
+            splitView.topAnchor.constraint(equalTo: view.topAnchor),
+            splitView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            splitView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            splitView.bottomAnchor.constraint(equalTo: bottomBar.topAnchor),
+
+            bottomBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            bottomBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            bottomBar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            bottomBar.heightAnchor.constraint(equalToConstant: 24),
+        ])
+    }
+}

@@ -1,0 +1,463 @@
+#!/usr/bin/env python3
+"""Save and restore macOS iTerm2 / Terminal window geometry per Antigravity CLI conversation."""
+
+import ctypes
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+sys.dont_write_bytecode = True
+import time
+from urllib.parse import quote
+
+CACHE_DIR = os.path.expanduser("~/.cache/agy-statusline")
+GEOM_PATH = os.path.join(CACHE_DIR, "window_geometry.json")
+LIVE_PATH = os.path.join(CACHE_DIR, "live_state.json")
+PREFS_PATH = os.path.join(CACHE_DIR, "ui_prefs.json")
+CLI_BASE_DIR = os.path.expanduser("~/.gemini/antigravity-cli")
+IDE_BASE_DIR = os.path.expanduser("~/.gemini/antigravity")
+DB_PATH = os.path.join(CLI_BASE_DIR, "conversation_summaries.db")
+ITERM_PROFILES_PATH = os.path.expanduser(
+    "~/Library/Application Support/iTerm2/DynamicProfiles/ClaudeCode.json"
+)
+
+
+def import_single_fallback_conversation(cid):
+    """Copy a conversation created in Antigravity IDE (~/.gemini/antigravity) into CLI store if missing."""
+    cid = (cid or "").strip()
+    if not cid or "/" in cid or "\\" in cid or ".." in cid:
+        return False
+    src_db = os.path.join(IDE_BASE_DIR, "conversations", f"{cid}.db")
+    dst_db = os.path.join(CLI_BASE_DIR, "conversations", f"{cid}.db")
+    if not os.path.isfile(src_db) or os.path.exists(dst_db):
+        return False
+
+    os.makedirs(os.path.dirname(dst_db), exist_ok=True)
+    tmp_db = f"{dst_db}.tmp.{os.getpid()}"
+    src_conn = None
+    dst_conn = None
+    imported_db = False
+    try:
+        try:
+            src_conn = sqlite3.connect(f"file://{quote(src_db)}?mode=ro", uri=True, timeout=1.0)
+        except Exception:
+            src_conn = sqlite3.connect(f"file://{quote(src_db)}?immutable=1", uri=True, timeout=1.0)
+        dst_conn = sqlite3.connect(tmp_db)
+        src_conn.backup(dst_conn)
+        dst_conn.close()
+        dst_conn = None
+        src_conn.close()
+        src_conn = None
+        os.chmod(tmp_db, 0o600)
+        os.replace(tmp_db, dst_db)
+        imported_db = True
+    except Exception:
+        for conn in (dst_conn, src_conn):
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        try:
+            if os.path.exists(tmp_db):
+                os.remove(tmp_db)
+        except Exception:
+            pass
+        try:
+            shutil.copy2(src_db, tmp_db)
+            os.chmod(tmp_db, 0o600)
+            os.replace(tmp_db, dst_db)
+            imported_db = True
+        except Exception:
+            try:
+                if os.path.exists(tmp_db):
+                    os.remove(tmp_db)
+            except Exception:
+                pass
+            return False
+
+    src_ann = os.path.join(IDE_BASE_DIR, "annotations", f"{cid}.pbtxt")
+    dst_ann = os.path.join(CLI_BASE_DIR, "annotations", f"{cid}.pbtxt")
+    if os.path.isfile(src_ann) and not os.path.exists(dst_ann):
+        try:
+            os.makedirs(os.path.dirname(dst_ann), exist_ok=True)
+            shutil.copy2(src_ann, dst_ann)
+        except Exception:
+            pass
+
+    src_brain = os.path.join(IDE_BASE_DIR, "brain", cid)
+    dst_brain = os.path.join(CLI_BASE_DIR, "brain", cid)
+    if os.path.isdir(src_brain) and not os.path.exists(dst_brain):
+        try:
+            os.makedirs(os.path.dirname(dst_brain), exist_ok=True)
+            shutil.copytree(src_brain, dst_brain)
+        except Exception:
+            pass
+
+    return imported_db
+
+
+def sync_fallback_conversations(target_cid=""):
+    """Sync missing Antigravity IDE conversations into Antigravity CLI store."""
+    imported = []
+    seen = set()
+    candidates = []
+    if target_cid:
+        candidates.append(target_cid.strip())
+    ide_conv_dir = os.path.join(IDE_BASE_DIR, "conversations")
+    if os.path.isdir(ide_conv_dir):
+        try:
+            for name in sorted(os.listdir(ide_conv_dir)):
+                if name.endswith(".db"):
+                    candidates.append(name[:-3])
+        except Exception:
+            pass
+    for cid in candidates:
+        if not cid or cid in seen:
+            continue
+        seen.add(cid)
+        if import_single_fallback_conversation(cid):
+            imported.append(cid)
+    return imported
+
+
+class _CGPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+
+class _CGSize(ctypes.Structure):
+    _fields_ = [("w", ctypes.c_double), ("h", ctypes.c_double)]
+
+
+class _CGRect(ctypes.Structure):
+    _fields_ = [("origin", _CGPoint), ("size", _CGSize)]
+
+
+def get_main_display_size():
+    try:
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cg.CGMainDisplayID.restype = ctypes.c_uint32
+        cg.CGDisplayBounds.argtypes = [ctypes.c_uint32]
+        cg.CGDisplayBounds.restype = _CGRect
+        rect = cg.CGDisplayBounds(cg.CGMainDisplayID())
+        w, h = int(rect.size.w), int(rect.size.h)
+        if w >= 640 and h >= 480:
+            return w, h
+    except Exception:
+        pass
+    return 1440, 900
+
+
+def clamp_bounds(x, y, w, h):
+    sw, sh = get_main_display_size()
+    nw = max(360, min(int(w), sw - 16))
+    nh = max(240, min(int(h), sh - 36))
+    nx = max(0, min(int(x), sw - nw))
+    ny = max(25, min(int(y), sh - nh))
+    return nx, ny, nw, nh
+
+
+def load_json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_json(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def run_osascript(script, args=None):
+    cmd = ["/usr/bin/osascript", "-"] + (args or [])
+    res = subprocess.run(cmd, input=script, text=True, capture_output=True, timeout=4)
+    return res.returncode, (res.stdout or "").strip()
+
+
+def is_default_preset():
+    prefs = load_json(PREFS_PATH)
+    return str(prefs.get("preset_mode") or "custom").lower() == "default"
+
+
+def prefer_iterm2():
+    term_prog = os.environ.get("TERM_PROGRAM", "")
+    if term_prog == "iTerm.app":
+        return True
+    if term_prog == "Apple_Terminal":
+        return False
+    # Outside interactive env, check if iTerm2 is running with windows
+    rc, out = run_osascript(
+        'if application id "com.googlecode.iterm2" is running then\n'
+        '  tell application id "com.googlecode.iterm2" to return (count of windows) as text\n'
+        'end if\n'
+        'return "0"'
+    )
+    return rc == 0 and out.isdigit() and int(out) > 0
+
+
+def resolve_latest_cid_for_cwd(cwd):
+    if not os.path.isfile(DB_PATH):
+        return ""
+    conn = None
+    try:
+        uri = f"file://{quote(DB_PATH)}?immutable=1"
+        conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+        rows = conn.execute(
+            "SELECT conversation_id, workspace_uris FROM conversation_summaries "
+            "WHERE (nesting_depth = 0 OR nesting_depth IS NULL) "
+            "AND (killed = 0 OR killed = 'false' OR killed IS NULL) "
+            "ORDER BY last_modified_time DESC LIMIT 30;"
+        ).fetchall()
+        norm_cwd = os.path.realpath(cwd) if cwd else ""
+        target_uri = f"file://{norm_cwd}"
+        for cid, ws_raw in rows:
+            try:
+                uris = json.loads(ws_raw) if ws_raw else []
+                if isinstance(uris, list) and any(str(u).rstrip("/") == target_uri.rstrip("/") for u in uris):
+                    return str(cid)
+            except Exception:
+                continue
+        if rows:
+            return str(rows[0][0])
+    except Exception:
+        pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return ""
+
+
+def resolve_cid_from_args(cwd, args):
+    it = iter(args)
+    has_continue = False
+    for a in it:
+        if a == "--conversation":
+            nxt = next(it, "").strip()
+            if nxt:
+                return nxt
+        elif a.startswith("--conversation="):
+            val = a.split("=", 1)[1].strip()
+            if val:
+                return val
+        elif a in ("-c", "--continue"):
+            has_continue = True
+    if has_continue:
+        cid = resolve_latest_cid_for_cwd(cwd)
+        if cid:
+            return cid
+    return ""
+
+
+def sync_iterm_dynamic_cols_rows(cols, rows):
+    if cols < 40 or rows < 12 or not os.path.isfile(ITERM_PROFILES_PATH):
+        return
+    data = load_json(ITERM_PROFILES_PATH)
+    profiles = data.get("Profiles")
+    if not isinstance(profiles, list):
+        return
+    changed = False
+    for p in profiles:
+        if isinstance(p, dict) and p.get("Name") in ("Claude Code", "Pro"):
+            if p.get("Columns") != cols or p.get("Rows") != rows:
+                p["Columns"] = cols
+                p["Rows"] = rows
+                changed = True
+    if changed:
+        save_json(ITERM_PROFILES_PATH, data)
+
+
+def cmd_save(explicit_cid=""):
+    use_iterm = prefer_iterm2()
+    if use_iterm:
+        script = """
+        tell application id "com.googlecode.iterm2"
+          if (count of windows) = 0 then return "NO_WIN"
+          set cw to current window
+          set b to bounds of cw
+          set cs to current session of cw
+          set c to columns of cs
+          set r to rows of cs
+          return ((item 1 of b) as text) & "," & ((item 2 of b) as text) & "," & ((item 3 of b) as text) & "," & ((item 4 of b) as text) & "," & (c as text) & "," & (r as text)
+        end tell
+        """
+    else:
+        script = """
+        tell application "Terminal"
+          if (count of windows) = 0 then return "NO_WIN"
+          set fw to front window
+          set b to bounds of fw
+          set st to selected tab of fw
+          set c to number of columns of st
+          set r to number of rows of st
+          return ((item 1 of b) as text) & "," & ((item 2 of b) as text) & "," & ((item 3 of b) as text) & "," & ((item 4 of b) as text) & "," & (c as text) & "," & (r as text)
+        end tell
+        """
+    rc, out = run_osascript(script)
+    if rc != 0 or not out or out == "NO_WIN":
+        return 0
+    parts = [p.strip() for p in out.split(",")]
+    if len(parts) < 6:
+        return 0
+    try:
+        x1, y1, x2, y2, cols, rows = (int(parts[i]) for i in range(6))
+    except ValueError:
+        return 0
+
+    w = x2 - x1
+    h = y2 - y1
+    if w < 340 or h < 240:
+        return 0
+
+    cid = explicit_cid.strip() or str(load_json(LIVE_PATH).get("conversation_id") or "").strip()
+    geom = load_json(GEOM_PATH)
+    entry = {
+        "x": x1,
+        "y": y1,
+        "width": w,
+        "height": h,
+        "cols": cols,
+        "rows": rows,
+        "updated_at": round(time.time(), 2),
+    }
+    geom["__last__"] = entry
+    if cid:
+        geom[cid] = dict(entry)
+    save_json(GEOM_PATH, geom)
+
+    if not is_default_preset() and cols >= 40 and rows >= 12:
+        if use_iterm:
+            sync_iterm_dynamic_cols_rows(cols, rows)
+        else:
+            sync_script = """
+            on run argv
+              set c to (item 1 of argv) as integer
+              set r to (item 2 of argv) as integer
+              tell application "Terminal"
+                if exists settings set "Claude Code" then
+                  set number of columns of settings set "Claude Code" to c
+                  set number of rows of settings set "Claude Code" to r
+                end if
+              end tell
+            end run
+            """
+            run_osascript(sync_script, [str(cols), str(rows)])
+    return 0
+
+
+def cmd_restore(cwd, args):
+    cid = resolve_cid_from_args(cwd, args)
+    try:
+        sync_fallback_conversations(cid)
+    except Exception:
+        pass
+    if is_default_preset():
+        return 0
+    geom = load_json(GEOM_PATH)
+    if not geom:
+        return 0
+    entry = None
+    if cid and isinstance(geom.get(cid), dict):
+        entry = geom[cid]
+    elif isinstance(geom.get("__last__"), dict):
+        entry = geom["__last__"]
+    if not entry:
+        return 0
+
+    target_w = int(entry.get("width") or 0)
+    target_h = int(entry.get("height") or 0)
+    if target_w < 340 or target_h < 240:
+        return 0
+
+    use_iterm = prefer_iterm2()
+    if use_iterm:
+        get_pos_script = """
+        tell application id "com.googlecode.iterm2"
+          if (count of windows) = 0 then return "NO_WIN"
+          set b to bounds of current window
+          return ((item 1 of b) as text) & "," & ((item 2 of b) as text)
+        end tell
+        """
+    else:
+        get_pos_script = """
+        tell application "Terminal"
+          if (count of windows) = 0 then return "NO_WIN"
+          set b to bounds of front window
+          return ((item 1 of b) as text) & "," & ((item 2 of b) as text)
+        end tell
+        """
+    rc, pos_out = run_osascript(get_pos_script)
+    if rc != 0 or not pos_out or pos_out == "NO_WIN":
+        return 0
+    try:
+        cx_s, cy_s = [p.strip() for p in pos_out.split(",")[:2]]
+        cx, cy = int(cx_s), int(cy_s)
+    except Exception:
+        cx, cy = int(entry.get("x") or 120), int(entry.get("y") or 40)
+
+    nx, ny, nw, nh = clamp_bounds(cx, cy, target_w, target_h)
+    if use_iterm:
+        set_script = """
+        on run argv
+          set x1 to (item 1 of argv) as integer
+          set y1 to (item 2 of argv) as integer
+          set x2 to (item 3 of argv) as integer
+          set y2 to (item 4 of argv) as integer
+          tell application id "com.googlecode.iterm2"
+            if (count of windows) > 0 then
+              set bounds of current window to {x1, y1, x2, y2}
+            end if
+          end tell
+        end run
+        """
+    else:
+        set_script = """
+        on run argv
+          set x1 to (item 1 of argv) as integer
+          set y1 to (item 2 of argv) as integer
+          set x2 to (item 3 of argv) as integer
+          set y2 to (item 4 of argv) as integer
+          tell application "Terminal"
+            if (count of windows) > 0 then
+              set bounds of front window to {x1, y1, x2, y2}
+            end if
+          end tell
+        end run
+        """
+    run_osascript(set_script, [str(nx), str(ny), str(nx + nw), str(ny + nh)])
+    return 0
+
+
+def main():
+    action = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if action == "save":
+        cid = sys.argv[2] if len(sys.argv) > 2 else ""
+        return cmd_save(cid)
+    if action == "restore":
+        cwd = sys.argv[2] if len(sys.argv) > 2 else os.getcwd()
+        args = sys.argv[3:] if len(sys.argv) > 3 else []
+        return cmd_restore(cwd, args)
+    if action == "status":
+        print(json.dumps(load_json(GEOM_PATH), ensure_ascii=False, indent=2))
+        return 0
+    if action == "import-fallbacks":
+        target = sys.argv[2] if len(sys.argv) > 2 else ""
+        imported = sync_fallback_conversations(target)
+        print("IMPORTED:" + (",".join(imported) if imported else "none"))
+        return 0
+    sys.stderr.write("Usage: agy-window-geom [save [cid] | restore <cwd> [args...] | status | import-fallbacks [cid]]\n")
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,1157 @@
+import AppKit
+import QuartzCore
+
+protocol SidebarViewControllerDelegate: AnyObject {
+    func sidebarDidSelectSession(_ id: String)
+    func sidebarDidRequestNewSession(workspacePath: String?)
+    func sidebarDidRequestAddWorkspace()
+    func sidebarDidRequestRemoveWorkspace(_ path: String)
+    func sidebarDidRequestOpenWorkspaceInFinder(_ path: String)
+    func sidebarDidRequestRenameSession(_ id: String)
+    func sidebarDidRequestTogglePin(_ id: String)
+    func sidebarDidRequestHibernateSession(_ id: String)
+    func sidebarDidRequestDeleteSession(_ id: String)
+    func sidebarDidRequestToggleInspector(_ tab: RightInspectorTab)
+    func sidebarDidRequestRefreshSessions()
+}
+
+final class SidebarViewController: NSViewController,
+    NSOutlineViewDataSource, NSOutlineViewDelegate,
+    NSTableViewDataSource, NSTableViewDelegate,
+    NSMenuDelegate
+{
+    weak var delegate: SidebarViewControllerDelegate?
+
+    // Three framed sections
+    private let actionsCard = FramedCardView()
+    private let workspacesCard = FramedCardView()
+    private let defaultWorkspaceCard = FramedCardView()
+
+    // Section 1: Account + Token & Theme buttons (open right inspector panel)
+    private let accountRowView = NSView()
+    private let accountAvatarView = NSView()
+    private let accountAvatarLabel = NSTextField(labelWithString: "?")
+    private let accountNameLabel = NSTextField(labelWithString: "未检测到账户")
+    private let accountSubtitleLabel = NSTextField(labelWithString: "Antigravity 账户")
+    private let accountDivider = NSView()
+    private let tokenNavButton = SidebarNavButtonView(
+        symbolName: "gauge.with.dots.needle.67percent",
+        fallbackSymbol: "chart.bar",
+        title: "Token 统计",
+        badge: "查看"
+    )
+    private let actionsDivider = NSView()
+    private let themeNavButton = SidebarNavButtonView(
+        symbolName: "paintbrush",
+        fallbackSymbol: "paintbrush",
+        title: "主题设置",
+        badge: "Claude Code"
+    )
+
+    // Section 2: Workspaces + Sessions
+    private let workspacesHeaderLabel = NSTextField(labelWithString: "工作区域")
+    private let refreshWorkspacesButton = NSButton(title: "↻", target: nil, action: nil)
+    private let addWorkspaceButton = NSButton(title: "+ 目录", target: nil, action: nil)
+    private let workspacesDivider = NSView()
+    private let outlineScrollView = NSScrollView()
+    private let outlineView = NSOutlineView()
+    private let outlineEmptyLabel = NSTextField(labelWithString: "暂无工作区域，点击右上角「+ 目录」添加")
+
+    // Section 3: Default Workspace (Unbound Sessions)
+    private let defaultHeaderLabel = NSTextField(labelWithString: "默认工作区")
+    private let defaultHintLabel = NSTextField(labelWithString: "未绑定")
+    private let newDefaultSessionButton = NSButton(title: "+ 新建", target: nil, action: nil)
+    private let defaultDivider = NSView()
+    private let defaultScrollView = NSScrollView()
+    private let defaultTableView = NSTableView()
+    private let defaultEmptyLabel = NSTextField(labelWithString: "暂无未绑定目录的会话")
+
+    private let outlineContextMenu = NSMenu()
+    private let defaultContextMenu = NSMenu()
+
+    // Data & Caches
+    private var currentTheme: AppTheme = ThemeID.claudeCode.theme
+    private var activeInspectorTab: RightInspectorTab? = nil
+    private var workspaceGroups: [WorkspaceGroup] = []
+    private var defaultSessions: [SessionItem] = []
+    private var selectedSessionId: String?
+    private var activityProvider: (String) -> SessionActivity = { _ in .hibernated }
+
+    private var workspaceNodes: [WorkspaceOutlineItem] = []
+    private var workspaceNodeCache: [String: WorkspaceOutlineItem] = [:]
+    private var sessionNodeCache: [String: SessionOutlineItem] = [:]
+    private var collapsedWorkspacePaths: Set<String> = []
+    private var isProgrammaticSelection = false
+
+    private enum ContextTarget {
+        case workspace(WorkspaceGroup)
+        case session(SessionItem)
+    }
+    private var contextTarget: ContextTarget?
+
+    override func loadView() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 270, height: 700))
+        root.wantsLayer = true
+        self.view = root
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        setupLayout()
+        applyTheme(currentTheme)
+    }
+
+    // MARK: - Public Updates
+
+    func applyTheme(_ theme: AppTheme) {
+        currentTheme = theme
+        view.layer?.backgroundColor = theme.sidebarBackground.cgColor
+        applyFonts()
+
+        actionsCard.applyTheme(theme)
+        workspacesCard.applyTheme(theme)
+        defaultWorkspaceCard.applyTheme(theme)
+
+        accountAvatarView.layer?.backgroundColor = theme.accentColor.cgColor
+        accountAvatarLabel.textColor = .white
+        accountNameLabel.textColor = theme.primaryText
+        accountSubtitleLabel.textColor = theme.secondaryText
+        accountDivider.layer?.backgroundColor = theme.borderColor.cgColor
+
+        actionsDivider.layer?.backgroundColor = theme.borderColor.cgColor
+        tokenNavButton.applyTheme(theme, isActive: activeInspectorTab == .tokens)
+        themeNavButton.applyTheme(theme, isActive: activeInspectorTab == .appearance)
+
+        workspacesHeaderLabel.textColor = theme.primaryText
+        refreshWorkspacesButton.contentTintColor = theme.secondaryText
+        addWorkspaceButton.contentTintColor = theme.accentColor
+        workspacesDivider.layer?.backgroundColor = theme.borderColor.cgColor
+        outlineEmptyLabel.textColor = theme.secondaryText
+
+        defaultHeaderLabel.textColor = theme.primaryText
+        defaultHintLabel.textColor = theme.secondaryText
+        newDefaultSessionButton.contentTintColor = theme.accentColor
+        defaultDivider.layer?.backgroundColor = theme.borderColor.cgColor
+        defaultEmptyLabel.textColor = theme.secondaryText
+
+        defaultTableView.rowHeight = (30 * AppFonts.scale).rounded()
+        reloadOutlinePreservingExpansion()
+        defaultTableView.reloadData()
+        syncSelection()
+    }
+
+    private func applyFonts() {
+        accountAvatarLabel.font = AppFonts.ui(11, weight: .bold)
+        accountNameLabel.font = AppFonts.ui(12.5, weight: .semibold)
+        accountSubtitleLabel.font = AppFonts.ui(10.5, weight: .regular)
+        workspacesHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
+        refreshWorkspacesButton.font = AppFonts.ui(12.5, weight: .medium)
+        addWorkspaceButton.font = AppFonts.ui(11.5, weight: .medium)
+        outlineEmptyLabel.font = AppFonts.ui(11.5, weight: .regular)
+        defaultHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
+        defaultHintLabel.font = AppFonts.ui(10.5, weight: .regular)
+        newDefaultSessionButton.font = AppFonts.ui(11.5, weight: .medium)
+        defaultEmptyLabel.font = AppFonts.ui(11.5, weight: .regular)
+    }
+
+    func updateAccount(name: String?) {
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            accountNameLabel.stringValue = "未检测到账户"
+            accountNameLabel.toolTip = "未检测到账户"
+            accountRowView.toolTip = "未检测到账户"
+            accountAvatarLabel.stringValue = "?"
+        } else {
+            accountNameLabel.stringValue = trimmed
+            accountNameLabel.toolTip = trimmed
+            accountRowView.toolTip = trimmed
+            let initial = trimmed.first.map { String($0).uppercased() } ?? "A"
+            accountAvatarLabel.stringValue = initial
+        }
+    }
+
+    func updateInspectorButtons(
+        activeTab: RightInspectorTab?,
+        tokenBadge: String,
+        tokenBadgeAccent: Bool,
+        themeBadge: String
+    ) {
+        self.activeInspectorTab = activeTab
+        tokenNavButton.setBadge(tokenBadge, highlighted: tokenBadgeAccent)
+        themeNavButton.setBadge(themeBadge, highlighted: false)
+        tokenNavButton.applyTheme(currentTheme, isActive: activeTab == .tokens)
+        themeNavButton.applyTheme(currentTheme, isActive: activeTab == .appearance)
+    }
+
+    func reloadSessions(
+        workspaceGroups: [WorkspaceGroup],
+        defaultSessions: [SessionItem],
+        selectedSessionId: String?,
+        activityProvider: @escaping (String) -> SessionActivity
+    ) {
+        self.workspaceGroups = workspaceGroups
+        self.defaultSessions = defaultSessions
+        self.selectedSessionId = selectedSessionId
+        self.activityProvider = activityProvider
+
+        rebuildOutlineNodes()
+        reloadOutlinePreservingExpansion()
+        outlineEmptyLabel.isHidden = !workspaceNodes.isEmpty
+
+        defaultTableView.reloadData()
+        defaultEmptyLabel.isHidden = !defaultSessions.isEmpty
+
+        syncSelection()
+    }
+
+    // MARK: - Layout Setup
+
+    private func setupLayout() {
+        setupActionsCard()
+        setupWorkspacesCard()
+        setupDefaultWorkspaceCard()
+
+        view.addSubview(actionsCard)
+        view.addSubview(workspacesCard)
+        view.addSubview(defaultWorkspaceCard)
+
+        let heightRatio = workspacesCard.heightAnchor.constraint(equalTo: defaultWorkspaceCard.heightAnchor, multiplier: 1.38)
+        heightRatio.priority = .defaultHigh
+
+        NSLayoutConstraint.activate([
+            actionsCard.topAnchor.constraint(equalTo: view.topAnchor, constant: 10),
+            actionsCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
+            actionsCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
+
+            workspacesCard.topAnchor.constraint(equalTo: actionsCard.bottomAnchor, constant: 10),
+            workspacesCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
+            workspacesCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
+            workspacesCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 150),
+
+            defaultWorkspaceCard.topAnchor.constraint(equalTo: workspacesCard.bottomAnchor, constant: 10),
+            defaultWorkspaceCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
+            defaultWorkspaceCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
+            defaultWorkspaceCard.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10),
+            defaultWorkspaceCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 120),
+            heightRatio,
+        ])
+    }
+
+    private func setupActionsCard() {
+        accountRowView.translatesAutoresizingMaskIntoConstraints = false
+
+        accountAvatarView.translatesAutoresizingMaskIntoConstraints = false
+        accountAvatarView.wantsLayer = true
+        accountAvatarView.layer?.cornerRadius = 11
+        accountAvatarView.layer?.masksToBounds = true
+
+        accountAvatarLabel.translatesAutoresizingMaskIntoConstraints = false
+        accountAvatarLabel.font = AppFonts.ui(11, weight: .bold)
+        accountAvatarLabel.alignment = .center
+        accountAvatarLabel.textColor = .white
+
+        accountAvatarView.addSubview(accountAvatarLabel)
+
+        accountNameLabel.translatesAutoresizingMaskIntoConstraints = false
+        accountNameLabel.font = AppFonts.ui(12.5, weight: .semibold)
+        accountNameLabel.lineBreakMode = .byTruncatingTail
+        accountNameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        accountSubtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        accountSubtitleLabel.font = AppFonts.ui(10.5, weight: .regular)
+        accountSubtitleLabel.lineBreakMode = .byTruncatingTail
+
+        accountRowView.addSubview(accountAvatarView)
+        accountRowView.addSubview(accountNameLabel)
+        accountRowView.addSubview(accountSubtitleLabel)
+
+        accountDivider.translatesAutoresizingMaskIntoConstraints = false
+        accountDivider.wantsLayer = true
+
+        tokenNavButton.translatesAutoresizingMaskIntoConstraints = false
+        tokenNavButton.onTap = { [weak self] in
+            self?.delegate?.sidebarDidRequestToggleInspector(.tokens)
+        }
+
+        actionsDivider.translatesAutoresizingMaskIntoConstraints = false
+        actionsDivider.wantsLayer = true
+
+        themeNavButton.translatesAutoresizingMaskIntoConstraints = false
+        themeNavButton.onTap = { [weak self] in
+            self?.delegate?.sidebarDidRequestToggleInspector(.appearance)
+        }
+
+        actionsCard.addSubview(accountRowView)
+        actionsCard.addSubview(accountDivider)
+        actionsCard.addSubview(tokenNavButton)
+        actionsCard.addSubview(actionsDivider)
+        actionsCard.addSubview(themeNavButton)
+
+        NSLayoutConstraint.activate([
+            accountRowView.topAnchor.constraint(equalTo: actionsCard.topAnchor),
+            accountRowView.leadingAnchor.constraint(equalTo: actionsCard.leadingAnchor),
+            accountRowView.trailingAnchor.constraint(equalTo: actionsCard.trailingAnchor),
+            accountRowView.heightAnchor.constraint(equalToConstant: 40),
+
+            accountAvatarView.leadingAnchor.constraint(equalTo: accountRowView.leadingAnchor, constant: 10),
+            accountAvatarView.centerYAnchor.constraint(equalTo: accountRowView.centerYAnchor),
+            accountAvatarView.widthAnchor.constraint(equalToConstant: 22),
+            accountAvatarView.heightAnchor.constraint(equalToConstant: 22),
+
+            accountAvatarLabel.centerXAnchor.constraint(equalTo: accountAvatarView.centerXAnchor),
+            accountAvatarLabel.centerYAnchor.constraint(equalTo: accountAvatarView.centerYAnchor),
+
+            accountNameLabel.leadingAnchor.constraint(equalTo: accountAvatarView.trailingAnchor, constant: 8),
+            accountNameLabel.trailingAnchor.constraint(lessThanOrEqualTo: accountRowView.trailingAnchor, constant: -10),
+            accountNameLabel.topAnchor.constraint(equalTo: accountRowView.topAnchor, constant: 5),
+
+            accountSubtitleLabel.leadingAnchor.constraint(equalTo: accountNameLabel.leadingAnchor),
+            accountSubtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: accountRowView.trailingAnchor, constant: -10),
+            accountSubtitleLabel.topAnchor.constraint(equalTo: accountNameLabel.bottomAnchor, constant: 1),
+
+            accountDivider.topAnchor.constraint(equalTo: accountRowView.bottomAnchor),
+            accountDivider.leadingAnchor.constraint(equalTo: actionsCard.leadingAnchor, constant: 10),
+            accountDivider.trailingAnchor.constraint(equalTo: actionsCard.trailingAnchor),
+            accountDivider.heightAnchor.constraint(equalToConstant: 1),
+
+            tokenNavButton.topAnchor.constraint(equalTo: accountDivider.bottomAnchor),
+            tokenNavButton.leadingAnchor.constraint(equalTo: actionsCard.leadingAnchor),
+            tokenNavButton.trailingAnchor.constraint(equalTo: actionsCard.trailingAnchor),
+            tokenNavButton.heightAnchor.constraint(equalToConstant: 38),
+
+            actionsDivider.topAnchor.constraint(equalTo: tokenNavButton.bottomAnchor),
+            actionsDivider.leadingAnchor.constraint(equalTo: actionsCard.leadingAnchor, constant: 10),
+            actionsDivider.trailingAnchor.constraint(equalTo: actionsCard.trailingAnchor),
+            actionsDivider.heightAnchor.constraint(equalToConstant: 1),
+
+            themeNavButton.topAnchor.constraint(equalTo: actionsDivider.bottomAnchor),
+            themeNavButton.leadingAnchor.constraint(equalTo: actionsCard.leadingAnchor),
+            themeNavButton.trailingAnchor.constraint(equalTo: actionsCard.trailingAnchor),
+            themeNavButton.heightAnchor.constraint(equalToConstant: 38),
+            themeNavButton.bottomAnchor.constraint(equalTo: actionsCard.bottomAnchor),
+        ])
+    }
+
+    private func setupWorkspacesCard() {
+        workspacesHeaderLabel.translatesAutoresizingMaskIntoConstraints = false
+        workspacesHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
+
+        refreshWorkspacesButton.translatesAutoresizingMaskIntoConstraints = false
+        refreshWorkspacesButton.isBordered = false
+        refreshWorkspacesButton.font = AppFonts.ui(12.5, weight: .medium)
+        refreshWorkspacesButton.target = self
+        refreshWorkspacesButton.action = #selector(handleRefreshSessions)
+        refreshWorkspacesButton.toolTip = "重新扫描工作区与会话 (⌘R)"
+
+        addWorkspaceButton.translatesAutoresizingMaskIntoConstraints = false
+        addWorkspaceButton.isBordered = false
+        addWorkspaceButton.font = AppFonts.ui(11.5, weight: .medium)
+        addWorkspaceButton.target = self
+        addWorkspaceButton.action = #selector(handleAddWorkspace)
+        addWorkspaceButton.toolTip = "添加项目工作区目录 (⇧⌘O)"
+
+        workspacesDivider.translatesAutoresizingMaskIntoConstraints = false
+        workspacesDivider.wantsLayer = true
+
+        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("WorkspaceOutlineCol"))
+        col.resizingMask = .autoresizingMask
+        outlineView.addTableColumn(col)
+        outlineView.outlineTableColumn = col
+        outlineView.headerView = nil
+        outlineView.backgroundColor = .clear
+        outlineView.indentationPerLevel = 10
+        outlineView.intercellSpacing = NSSize(width: 0, height: 2)
+        outlineView.selectionHighlightStyle = .regular
+        outlineView.dataSource = self
+        outlineView.delegate = self
+
+        outlineContextMenu.delegate = self
+        outlineView.menu = outlineContextMenu
+
+        outlineScrollView.translatesAutoresizingMaskIntoConstraints = false
+        outlineScrollView.drawsBackground = false
+        outlineScrollView.hasVerticalScroller = true
+        outlineScrollView.autohidesScrollers = true
+        outlineScrollView.documentView = outlineView
+
+        outlineEmptyLabel.translatesAutoresizingMaskIntoConstraints = false
+        outlineEmptyLabel.font = AppFonts.ui(11.5, weight: .regular)
+        outlineEmptyLabel.alignment = .center
+        outlineEmptyLabel.lineBreakMode = .byWordWrapping
+        outlineEmptyLabel.maximumNumberOfLines = 2
+
+        workspacesCard.addSubview(workspacesHeaderLabel)
+        workspacesCard.addSubview(refreshWorkspacesButton)
+        workspacesCard.addSubview(addWorkspaceButton)
+        workspacesCard.addSubview(workspacesDivider)
+        workspacesCard.addSubview(outlineScrollView)
+        workspacesCard.addSubview(outlineEmptyLabel)
+
+        NSLayoutConstraint.activate([
+            workspacesHeaderLabel.topAnchor.constraint(equalTo: workspacesCard.topAnchor, constant: 7),
+            workspacesHeaderLabel.leadingAnchor.constraint(equalTo: workspacesCard.leadingAnchor, constant: 11),
+
+            addWorkspaceButton.centerYAnchor.constraint(equalTo: workspacesHeaderLabel.centerYAnchor),
+            addWorkspaceButton.trailingAnchor.constraint(equalTo: workspacesCard.trailingAnchor, constant: -8),
+
+            refreshWorkspacesButton.centerYAnchor.constraint(equalTo: workspacesHeaderLabel.centerYAnchor),
+            refreshWorkspacesButton.trailingAnchor.constraint(equalTo: addWorkspaceButton.leadingAnchor, constant: -4),
+            refreshWorkspacesButton.widthAnchor.constraint(equalToConstant: 20),
+
+            workspacesDivider.topAnchor.constraint(equalTo: workspacesHeaderLabel.bottomAnchor, constant: 7),
+            workspacesDivider.leadingAnchor.constraint(equalTo: workspacesCard.leadingAnchor),
+            workspacesDivider.trailingAnchor.constraint(equalTo: workspacesCard.trailingAnchor),
+            workspacesDivider.heightAnchor.constraint(equalToConstant: 1),
+
+            outlineScrollView.topAnchor.constraint(equalTo: workspacesDivider.bottomAnchor, constant: 3),
+            outlineScrollView.leadingAnchor.constraint(equalTo: workspacesCard.leadingAnchor, constant: 3),
+            outlineScrollView.trailingAnchor.constraint(equalTo: workspacesCard.trailingAnchor, constant: -3),
+            outlineScrollView.bottomAnchor.constraint(equalTo: workspacesCard.bottomAnchor, constant: -4),
+
+            outlineEmptyLabel.centerXAnchor.constraint(equalTo: outlineScrollView.centerXAnchor),
+            outlineEmptyLabel.centerYAnchor.constraint(equalTo: outlineScrollView.centerYAnchor),
+            outlineEmptyLabel.leadingAnchor.constraint(greaterThanOrEqualTo: workspacesCard.leadingAnchor, constant: 14),
+            outlineEmptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: workspacesCard.trailingAnchor, constant: -14),
+        ])
+    }
+
+    private func setupDefaultWorkspaceCard() {
+        defaultHeaderLabel.translatesAutoresizingMaskIntoConstraints = false
+        defaultHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
+
+        defaultHintLabel.translatesAutoresizingMaskIntoConstraints = false
+        defaultHintLabel.font = AppFonts.ui(10.5, weight: .regular)
+
+        newDefaultSessionButton.translatesAutoresizingMaskIntoConstraints = false
+        newDefaultSessionButton.isBordered = false
+        newDefaultSessionButton.font = AppFonts.ui(11.5, weight: .medium)
+        newDefaultSessionButton.target = self
+        newDefaultSessionButton.action = #selector(handleNewDefaultSession)
+        newDefaultSessionButton.toolTip = "在默认工作区新建未绑定目录的 AI 会话"
+
+        defaultDivider.translatesAutoresizingMaskIntoConstraints = false
+        defaultDivider.wantsLayer = true
+
+        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("DefaultSessionCol"))
+        col.resizingMask = .autoresizingMask
+        defaultTableView.addTableColumn(col)
+        defaultTableView.headerView = nil
+        defaultTableView.backgroundColor = .clear
+        defaultTableView.rowHeight = 30
+        defaultTableView.intercellSpacing = NSSize(width: 0, height: 2)
+        defaultTableView.selectionHighlightStyle = .regular
+        defaultTableView.dataSource = self
+        defaultTableView.delegate = self
+
+        defaultContextMenu.delegate = self
+        defaultTableView.menu = defaultContextMenu
+
+        defaultScrollView.translatesAutoresizingMaskIntoConstraints = false
+        defaultScrollView.drawsBackground = false
+        defaultScrollView.hasVerticalScroller = true
+        defaultScrollView.autohidesScrollers = true
+        defaultScrollView.documentView = defaultTableView
+
+        defaultEmptyLabel.translatesAutoresizingMaskIntoConstraints = false
+        defaultEmptyLabel.font = AppFonts.ui(11.5, weight: .regular)
+        defaultEmptyLabel.alignment = .center
+
+        defaultWorkspaceCard.addSubview(defaultHeaderLabel)
+        defaultWorkspaceCard.addSubview(defaultHintLabel)
+        defaultWorkspaceCard.addSubview(newDefaultSessionButton)
+        defaultWorkspaceCard.addSubview(defaultDivider)
+        defaultWorkspaceCard.addSubview(defaultScrollView)
+        defaultWorkspaceCard.addSubview(defaultEmptyLabel)
+
+        NSLayoutConstraint.activate([
+            defaultHeaderLabel.topAnchor.constraint(equalTo: defaultWorkspaceCard.topAnchor, constant: 7),
+            defaultHeaderLabel.leadingAnchor.constraint(equalTo: defaultWorkspaceCard.leadingAnchor, constant: 11),
+
+            defaultHintLabel.centerYAnchor.constraint(equalTo: defaultHeaderLabel.centerYAnchor),
+            defaultHintLabel.leadingAnchor.constraint(equalTo: defaultHeaderLabel.trailingAnchor, constant: 6),
+
+            newDefaultSessionButton.centerYAnchor.constraint(equalTo: defaultHeaderLabel.centerYAnchor),
+            newDefaultSessionButton.trailingAnchor.constraint(equalTo: defaultWorkspaceCard.trailingAnchor, constant: -8),
+
+            defaultDivider.topAnchor.constraint(equalTo: defaultHeaderLabel.bottomAnchor, constant: 7),
+            defaultDivider.leadingAnchor.constraint(equalTo: defaultWorkspaceCard.leadingAnchor),
+            defaultDivider.trailingAnchor.constraint(equalTo: defaultWorkspaceCard.trailingAnchor),
+            defaultDivider.heightAnchor.constraint(equalToConstant: 1),
+
+            defaultScrollView.topAnchor.constraint(equalTo: defaultDivider.bottomAnchor, constant: 3),
+            defaultScrollView.leadingAnchor.constraint(equalTo: defaultWorkspaceCard.leadingAnchor, constant: 3),
+            defaultScrollView.trailingAnchor.constraint(equalTo: defaultWorkspaceCard.trailingAnchor, constant: -3),
+            defaultScrollView.bottomAnchor.constraint(equalTo: defaultWorkspaceCard.bottomAnchor, constant: -4),
+
+            defaultEmptyLabel.centerXAnchor.constraint(equalTo: defaultScrollView.centerXAnchor),
+            defaultEmptyLabel.centerYAnchor.constraint(equalTo: defaultScrollView.centerYAnchor),
+        ])
+    }
+
+    // MARK: - Helpers
+
+    private func reloadOutlinePreservingExpansion() {
+        outlineView.reloadData()
+        for node in workspaceNodes {
+            if !collapsedWorkspacePaths.contains(node.group.path) {
+                outlineView.expandItem(node)
+            }
+        }
+    }
+
+    private func rebuildOutlineNodes() {
+        var nextNodes: [WorkspaceOutlineItem] = []
+        var activeGroupPaths: Set<String> = []
+        var activeSessionIds: Set<String> = []
+
+        for group in workspaceGroups {
+            activeGroupPaths.insert(group.path)
+            let node = workspaceNodeCache[group.path] ?? WorkspaceOutlineItem(group: group)
+            node.group = group
+            node.childNodes = group.sessions.map { session in
+                activeSessionIds.insert(session.id)
+                let child = sessionNodeCache[session.id] ?? SessionOutlineItem(session: session)
+                child.session = session
+                sessionNodeCache[session.id] = child
+                return child
+            }
+            workspaceNodeCache[group.path] = node
+            nextNodes.append(node)
+        }
+
+        for key in workspaceNodeCache.keys where !activeGroupPaths.contains(key) {
+            workspaceNodeCache.removeValue(forKey: key)
+        }
+        for key in sessionNodeCache.keys where !activeSessionIds.contains(key) {
+            sessionNodeCache.removeValue(forKey: key)
+        }
+        workspaceNodes = nextNodes
+    }
+
+    private func syncSelection() {
+        isProgrammaticSelection = true
+        defer { isProgrammaticSelection = false }
+
+        if let selectedSessionId,
+           let node = sessionNodeCache[selectedSessionId] {
+            let row = outlineView.row(forItem: node)
+            if row >= 0 {
+                outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                outlineView.scrollRowToVisible(row)
+                defaultTableView.deselectAll(nil)
+                return
+            }
+        }
+        outlineView.deselectAll(nil)
+
+        if let selectedSessionId,
+           let row = defaultSessions.firstIndex(where: { $0.id == selectedSessionId }) {
+            defaultTableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            defaultTableView.scrollRowToVisible(row)
+        } else {
+            defaultTableView.deselectAll(nil)
+        }
+    }
+
+    // MARK: - NSOutlineViewDataSource & Delegate (Section 2)
+
+    func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
+        if item == nil {
+            return workspaceNodes.count
+        }
+        if let groupNode = item as? WorkspaceOutlineItem {
+            return groupNode.childNodes.count
+        }
+        return 0
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
+        if item == nil {
+            return workspaceNodes[index]
+        }
+        if let groupNode = item as? WorkspaceOutlineItem {
+            return groupNode.childNodes[index]
+        }
+        fatalError("Unexpected outline parent")
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
+        item is WorkspaceOutlineItem
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
+        let base: CGFloat = (item is WorkspaceOutlineItem) ? 28 : 30
+        return (base * AppFonts.scale).rounded()
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool {
+        if let groupNode = item as? WorkspaceOutlineItem {
+            if outlineView.isItemExpanded(groupNode) {
+                collapsedWorkspacePaths.insert(groupNode.group.path)
+                outlineView.collapseItem(groupNode)
+            } else {
+                collapsedWorkspacePaths.remove(groupNode.group.path)
+                outlineView.expandItem(groupNode)
+            }
+            return false
+        }
+        return item is SessionOutlineItem
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
+        if let groupNode = item as? WorkspaceOutlineItem {
+            let identifier = NSUserInterfaceItemIdentifier("WorkspaceGroupCell")
+            let cell = (outlineView.makeView(withIdentifier: identifier, owner: self) as? WorkspaceGroupCellView) ?? {
+                let v = WorkspaceGroupCellView()
+                v.identifier = identifier
+                return v
+            }()
+            cell.configure(group: groupNode.group, theme: currentTheme) { [weak self] path in
+                self?.delegate?.sidebarDidRequestNewSession(workspacePath: path)
+            }
+            return cell
+        }
+
+        if let sessionNode = item as? SessionOutlineItem {
+            let session = sessionNode.session
+            let identifier = NSUserInterfaceItemIdentifier("WorkspaceSessionCell")
+            let cell = (outlineView.makeView(withIdentifier: identifier, owner: self) as? SessionItemCellView) ?? {
+                let v = SessionItemCellView()
+                v.identifier = identifier
+                return v
+            }()
+            let activity = activityProvider(session.id)
+            cell.configure(session: session, activity: activity, theme: currentTheme)
+            return cell
+        }
+
+        return nil
+    }
+
+    func outlineViewSelectionDidChange(_ notification: Notification) {
+        guard !isProgrammaticSelection else { return }
+        let row = outlineView.selectedRow
+        guard row >= 0, let sessionNode = outlineView.item(atRow: row) as? SessionOutlineItem else { return }
+
+        isProgrammaticSelection = true
+        defaultTableView.deselectAll(nil)
+        isProgrammaticSelection = false
+
+        delegate?.sidebarDidSelectSession(sessionNode.session.id)
+    }
+
+    // MARK: - NSTableViewDataSource & Delegate (Section 3)
+
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        defaultSessions.count
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard row >= 0, row < defaultSessions.count else { return nil }
+        let session = defaultSessions[row]
+        let identifier = NSUserInterfaceItemIdentifier("DefaultSessionCell")
+        let cell = (tableView.makeView(withIdentifier: identifier, owner: self) as? SessionItemCellView) ?? {
+            let v = SessionItemCellView()
+            v.identifier = identifier
+            return v
+        }()
+        let activity = activityProvider(session.id)
+        cell.configure(session: session, activity: activity, theme: currentTheme)
+        return cell
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        guard !isProgrammaticSelection else { return }
+        let row = defaultTableView.selectedRow
+        guard row >= 0, row < defaultSessions.count else { return }
+
+        isProgrammaticSelection = true
+        outlineView.deselectAll(nil)
+        isProgrammaticSelection = false
+
+        delegate?.sidebarDidSelectSession(defaultSessions[row].id)
+    }
+
+    // MARK: - NSMenuDelegate
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        contextTarget = nil
+
+        if menu === outlineContextMenu {
+            let row = outlineView.clickedRow
+            guard row >= 0, let item = outlineView.item(atRow: row) else { return }
+            if let groupNode = item as? WorkspaceOutlineItem {
+                contextTarget = .workspace(groupNode.group)
+                buildWorkspaceMenu(menu, group: groupNode.group)
+            } else if let sessionNode = item as? SessionOutlineItem {
+                contextTarget = .session(sessionNode.session)
+                buildSessionMenu(menu, session: sessionNode.session)
+            }
+        } else if menu === defaultContextMenu {
+            let row = defaultTableView.clickedRow
+            guard row >= 0, row < defaultSessions.count else { return }
+            let session = defaultSessions[row]
+            contextTarget = .session(session)
+            buildSessionMenu(menu, session: session)
+        }
+    }
+
+    private func buildWorkspaceMenu(_ menu: NSMenu, group: WorkspaceGroup) {
+        menu.autoenablesItems = true
+        menu.addItem(withTitle: "在此工作区新建会话", action: #selector(handleCtxNewInWorkspace), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "在访达中打开目录", action: #selector(handleCtxOpenFinder), keyEquivalent: "").target = self
+        if group.sessions.isEmpty {
+            menu.addItem(NSMenuItem.separator())
+            menu.addItem(withTitle: "移除空工作区", action: #selector(handleCtxRemoveWorkspace), keyEquivalent: "").target = self
+        }
+    }
+
+    private func buildSessionMenu(_ menu: NSMenu, session: SessionItem) {
+        menu.autoenablesItems = false
+        let activity = activityProvider(session.id)
+
+        let renameItem = menu.addItem(withTitle: "重命名…", action: #selector(handleCtxRenameSession), keyEquivalent: "")
+        renameItem.target = self
+
+        let pinItem = menu.addItem(withTitle: session.isPinned ? "取消置顶" : "置顶", action: #selector(handleCtxTogglePin), keyEquivalent: "")
+        pinItem.target = self
+
+        let hibernateItem = menu.addItem(withTitle: "休眠", action: #selector(handleCtxHibernate), keyEquivalent: "")
+        hibernateItem.target = self
+        switch activity {
+        case .generating, .ready:
+            hibernateItem.isEnabled = true
+        case .hibernated, .exited:
+            hibernateItem.isEnabled = false
+        }
+
+        menu.addItem(NSMenuItem.separator())
+
+        let deleteItem = menu.addItem(withTitle: "删除…", action: #selector(handleCtxDeleteSession), keyEquivalent: "")
+        deleteItem.target = self
+    }
+
+    // MARK: - Actions
+
+    @objc private func handleRefreshSessions() {
+        delegate?.sidebarDidRequestRefreshSessions()
+    }
+
+    @objc private func handleAddWorkspace() {
+        delegate?.sidebarDidRequestAddWorkspace()
+    }
+
+    @objc private func handleNewDefaultSession() {
+        delegate?.sidebarDidRequestNewSession(workspacePath: nil)
+    }
+
+    @objc private func handleCtxNewInWorkspace() {
+        if case .workspace(let group) = contextTarget {
+            delegate?.sidebarDidRequestNewSession(workspacePath: group.path)
+        }
+    }
+
+    @objc private func handleCtxOpenFinder() {
+        if case .workspace(let group) = contextTarget {
+            delegate?.sidebarDidRequestOpenWorkspaceInFinder(group.path)
+        }
+    }
+
+    @objc private func handleCtxRemoveWorkspace() {
+        if case .workspace(let group) = contextTarget {
+            delegate?.sidebarDidRequestRemoveWorkspace(group.path)
+        }
+    }
+
+    @objc private func handleCtxRenameSession() {
+        if case .session(let session) = contextTarget {
+            delegate?.sidebarDidRequestRenameSession(session.id)
+        }
+    }
+
+    @objc private func handleCtxTogglePin() {
+        if case .session(let session) = contextTarget {
+            delegate?.sidebarDidRequestTogglePin(session.id)
+        }
+    }
+
+    @objc private func handleCtxHibernate() {
+        if case .session(let session) = contextTarget {
+            delegate?.sidebarDidRequestHibernateSession(session.id)
+        }
+    }
+
+    @objc private func handleCtxDeleteSession() {
+        if case .session(let session) = contextTarget {
+            delegate?.sidebarDidRequestDeleteSession(session.id)
+        }
+    }
+}
+
+// MARK: - Helper Views & Outline Items
+
+private final class SidebarNavButtonView: NSView {
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let badgeLabel = NSTextField(labelWithString: "")
+    private let chevronView = NSImageView()
+    private var isHovered = false
+    private var isActive = false
+    private var badgeHighlighted = false
+    private var theme: AppTheme = ThemeID.claudeCode.theme
+    private var trackingAreaRef: NSTrackingArea?
+
+    var onTap: (() -> Void)?
+
+    init(symbolName: String, fallbackSymbol: String, title: String, badge: String) {
+        super.init(frame: .zero)
+        wantsLayer = true
+
+        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: title)
+            ?? NSImage(systemSymbolName: fallbackSymbol, accessibilityDescription: title) {
+            iconView.image = img
+        }
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.imageScaling = .scaleProportionallyDown
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.stringValue = title
+        titleLabel.font = AppFonts.ui(12.5, weight: .medium)
+
+        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        badgeLabel.stringValue = badge
+        badgeLabel.font = AppFonts.uiMonoDigit(11, weight: .medium)
+        badgeLabel.alignment = .right
+        badgeLabel.lineBreakMode = .byTruncatingTail
+
+        if let chev = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil) {
+            chevronView.image = chev
+        }
+        chevronView.translatesAutoresizingMaskIntoConstraints = false
+        chevronView.imageScaling = .scaleProportionallyDown
+
+        addSubview(iconView)
+        addSubview(titleLabel)
+        addSubview(badgeLabel)
+        addSubview(chevronView)
+
+        NSLayoutConstraint.activate([
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 11),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 15),
+            iconView.heightAnchor.constraint(equalToConstant: 15),
+
+            titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 8),
+            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            badgeLabel.leadingAnchor.constraint(greaterThanOrEqualTo: titleLabel.trailingAnchor, constant: 6),
+            badgeLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            chevronView.leadingAnchor.constraint(equalTo: badgeLabel.trailingAnchor, constant: 4),
+            chevronView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            chevronView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            chevronView.widthAnchor.constraint(equalToConstant: 9),
+            chevronView.heightAnchor.constraint(equalToConstant: 11),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        refreshColors()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        refreshColors()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onTap?()
+        }
+    }
+
+    func setBadge(_ text: String, highlighted: Bool) {
+        badgeLabel.stringValue = text
+        badgeHighlighted = highlighted
+        refreshColors()
+    }
+
+    func applyTheme(_ theme: AppTheme, isActive: Bool) {
+        self.theme = theme
+        self.isActive = isActive
+        titleLabel.font = AppFonts.ui(12.5, weight: .medium)
+        badgeLabel.font = AppFonts.uiMonoDigit(11, weight: .medium)
+        refreshColors()
+    }
+
+    private func refreshColors() {
+        if isActive {
+            layer?.backgroundColor = theme.accentColor.withAlphaComponent(0.16).cgColor
+            iconView.contentTintColor = theme.accentColor
+            titleLabel.textColor = theme.accentColor
+            chevronView.contentTintColor = theme.accentColor
+        } else if isHovered {
+            layer?.backgroundColor = theme.primaryText.withAlphaComponent(0.05).cgColor
+            iconView.contentTintColor = theme.primaryText
+            titleLabel.textColor = theme.primaryText
+            chevronView.contentTintColor = theme.secondaryText
+        } else {
+            layer?.backgroundColor = NSColor.clear.cgColor
+            iconView.contentTintColor = theme.secondaryText
+            titleLabel.textColor = theme.primaryText
+            chevronView.contentTintColor = theme.secondaryText
+        }
+        badgeLabel.textColor = (badgeHighlighted || isActive) ? theme.accentColor : theme.secondaryText
+    }
+}
+
+private final class WorkspaceOutlineItem: NSObject {
+    var group: WorkspaceGroup
+    var childNodes: [SessionOutlineItem] = []
+
+    init(group: WorkspaceGroup) {
+        self.group = group
+    }
+}
+
+private final class SessionOutlineItem: NSObject {
+    var session: SessionItem
+
+    init(session: SessionItem) {
+        self.session = session
+    }
+}
+
+private final class FramedCardView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.borderWidth = 1
+        layer?.masksToBounds = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func applyTheme(_ theme: AppTheme) {
+        layer?.backgroundColor = theme.cardBackground.cgColor
+        layer?.borderColor = theme.borderColor.cgColor
+    }
+}
+
+private final class WorkspaceGroupCellView: NSTableCellView {
+    private let folderLabel = NSTextField(labelWithString: "")
+    private let countLabel = NSTextField(labelWithString: "")
+    private let addButton = NSButton(title: "+", target: nil, action: nil)
+    private var workspacePath: String = ""
+    private var onAddSession: ((String) -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setup()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setup()
+    }
+
+    private func setup() {
+        folderLabel.translatesAutoresizingMaskIntoConstraints = false
+        folderLabel.font = AppFonts.ui(12, weight: .semibold)
+        folderLabel.lineBreakMode = .byTruncatingTail
+
+        countLabel.translatesAutoresizingMaskIntoConstraints = false
+        countLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
+
+        addButton.translatesAutoresizingMaskIntoConstraints = false
+        addButton.isBordered = false
+        addButton.font = AppFonts.ui(13.5, weight: .semibold)
+        addButton.target = self
+        addButton.action = #selector(handleAdd)
+        addButton.toolTip = "在此工作区新建 AI 会话"
+
+        addSubview(folderLabel)
+        addSubview(countLabel)
+        addSubview(addButton)
+
+        NSLayoutConstraint.activate([
+            folderLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            folderLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            countLabel.leadingAnchor.constraint(equalTo: folderLabel.trailingAnchor, constant: 5),
+            countLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            addButton.leadingAnchor.constraint(greaterThanOrEqualTo: countLabel.trailingAnchor, constant: 4),
+            addButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            addButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            addButton.widthAnchor.constraint(equalToConstant: 20),
+        ])
+    }
+
+    func configure(group: WorkspaceGroup, theme: AppTheme, onAdd: @escaping (String) -> Void) {
+        self.workspacePath = group.path
+        self.onAddSession = onAdd
+        folderLabel.font = AppFonts.ui(12, weight: .semibold)
+        countLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
+        addButton.font = AppFonts.ui(13.5, weight: .semibold)
+        folderLabel.stringValue = "📁 \(group.name)"
+        folderLabel.textColor = theme.primaryText
+        folderLabel.toolTip = group.displayPath
+        countLabel.stringValue = "(\(group.sessions.count))"
+        countLabel.textColor = theme.secondaryText
+        addButton.contentTintColor = theme.accentColor
+    }
+
+    @objc private func handleAdd() {
+        onAddSession?(workspacePath)
+    }
+}
+
+private final class SessionStatusDotView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setup()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setup()
+    }
+
+    private func setup() {
+        wantsLayer = true
+        layer?.cornerRadius = 4
+        layer?.masksToBounds = true
+    }
+
+    func configure(activity: SessionActivity, theme: AppTheme) {
+        toolTip = activity.label
+        switch activity {
+        case .generating:
+            layer?.backgroundColor = theme.accentColor.cgColor
+            layer?.borderWidth = 0
+            layer?.borderColor = nil
+            if layer?.animation(forKey: "pulse") == nil {
+                let anim = CABasicAnimation(keyPath: "opacity")
+                anim.fromValue = 1.0
+                anim.toValue = 0.3
+                anim.duration = 0.9
+                anim.autoreverses = true
+                anim.repeatCount = .infinity
+                anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                layer?.add(anim, forKey: "pulse")
+            }
+        case .ready:
+            layer?.removeAnimation(forKey: "pulse")
+            layer?.opacity = 1.0
+            layer?.backgroundColor = theme.runningColor.cgColor
+            layer?.borderWidth = 0
+            layer?.borderColor = nil
+        case .hibernated:
+            layer?.removeAnimation(forKey: "pulse")
+            layer?.opacity = 1.0
+            layer?.backgroundColor = NSColor.clear.cgColor
+            layer?.borderWidth = 1.5
+            layer?.borderColor = theme.idleColor.cgColor
+        case .exited:
+            layer?.removeAnimation(forKey: "pulse")
+            layer?.opacity = 1.0
+            layer?.backgroundColor = theme.exitedColor.cgColor
+            layer?.borderWidth = 0
+            layer?.borderColor = nil
+        }
+    }
+}
+
+private final class SessionItemCellView: NSTableCellView {
+    private let dotView = SessionStatusDotView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let timeLabel = NSTextField(labelWithString: "")
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setup()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setup()
+    }
+
+    private func setup() {
+        dotView.translatesAutoresizingMaskIntoConstraints = false
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = AppFonts.ui(12.5, weight: .medium)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        timeLabel.translatesAutoresizingMaskIntoConstraints = false
+        timeLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
+        timeLabel.alignment = .right
+        timeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        timeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        addSubview(dotView)
+        addSubview(titleLabel)
+        addSubview(timeLabel)
+
+        NSLayoutConstraint.activate([
+            dotView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            dotView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            dotView.widthAnchor.constraint(equalToConstant: 8),
+            dotView.heightAnchor.constraint(equalToConstant: 8),
+
+            titleLabel.leadingAnchor.constraint(equalTo: dotView.trailingAnchor, constant: 7),
+            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: timeLabel.leadingAnchor, constant: -6),
+
+            timeLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            timeLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    func configure(session: SessionItem, activity: SessionActivity, theme: AppTheme) {
+        dotView.configure(activity: activity, theme: theme)
+
+        titleLabel.font = AppFonts.ui(12.5, weight: .medium)
+        let pinPrefix = session.isPinned ? "📌 " : ""
+        titleLabel.stringValue = pinPrefix + session.title
+        titleLabel.textColor = theme.primaryText
+        titleLabel.toolTip = session.title
+
+        timeLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
+        timeLabel.stringValue = SessionItem.relativeText(for: session.lastModifiedAt)
+        timeLabel.textColor = theme.secondaryText
+        let fullTime = SessionItem.fullDateTimeText(for: session.lastModifiedAt)
+        timeLabel.toolTip = fullTime.isEmpty ? nil : fullTime
+    }
+}

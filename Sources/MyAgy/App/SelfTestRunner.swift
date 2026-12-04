@@ -1,0 +1,411 @@
+import AppKit
+import Darwin
+import Foundation
+import SQLite3
+
+enum SelfTestRunner {
+    static func run() -> Int32 {
+        let baseTemp = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("myagy-selftest-\(UUID().uuidString)", isDirectory: true)
+        let dataDir = baseTemp.appendingPathComponent("app-data", isDirectory: true)
+        let agyDir = baseTemp.appendingPathComponent("agy-data", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: baseTemp)
+        }
+
+        do {
+            try setupFixtures(agyDir: agyDir)
+        } catch {
+            fputs("FAIL: fixture setup error: \(error)\n", stderr)
+            return 1
+        }
+
+        // 1. Test CLI Conversation Discovery (including WAL mode) & Reload Stability
+        let store = SessionStore(dataDirectoryOverride: dataDir.path, agyDirectoryOverride: agyDir.path)
+        store.load()
+
+        guard store.selectedSessionId == nil else {
+            fputs("FAIL: initial selectedSessionId must be nil\n", stderr)
+            return 1
+        }
+        guard store.workspaceGroups.count == 1,
+              store.workspaceGroups[0].name == "proj-alpha",
+              store.workspaceGroups[0].sessions.count == 1,
+              store.workspaceGroups[0].sessions[0].title == "Alpha 开发" else {
+            fputs("FAIL: workspace group discovery mismatch\n", stderr)
+            return 1
+        }
+        guard store.defaultWorkspaceSessions.count == 1,
+              store.defaultWorkspaceSessions[0].id == "22222222-2222-2222-2222-222222222222",
+              store.defaultWorkspaceSessions[0].title == "默认助手会话测试" else {
+            fputs("FAIL: default workspace discovery mismatch\n", stderr)
+            return 1
+        }
+        guard store.allSessions.count == 2 else {
+            fputs("FAIL: expected 2 CLI sessions, got \(store.allSessions.count)\n", stderr)
+            return 1
+        }
+
+        // Repeated reloads must never drop sessions
+        _ = store.reloadFromCLI(force: false)
+        _ = store.reloadFromCLI(force: true)
+        guard store.workspaceGroups.first?.sessions.count == 1,
+              store.defaultWorkspaceSessions.count == 1 else {
+            fputs("FAIL: repeated reload dropped sessions\n", stderr)
+            return 1
+        }
+
+        // Test moving session to Default Workspace and back
+        store.toggleMoveToDefaultWorkspace(id: "11111111-1111-1111-1111-111111111111")
+        guard store.workspaceGroups.flatMap(\.sessions).isEmpty,
+              store.defaultWorkspaceSessions.count == 2 else {
+            fputs("FAIL: move to default workspace failed\n", stderr)
+            return 1
+        }
+        store.toggleMoveToDefaultWorkspace(id: "11111111-1111-1111-1111-111111111111")
+        guard store.workspaceGroups.first?.sessions.count == 1,
+              store.defaultWorkspaceSessions.count == 1 else {
+            fputs("FAIL: restore from default workspace failed\n", stderr)
+            return 1
+        }
+
+        // 2. Test Theme Switching, Font Size, Preset Mode, Rename & Persistence
+        for themeId in ThemeID.allCases {
+            store.setTheme(themeId)
+            guard store.currentTheme.id == themeId else {
+                fputs("FAIL: theme switch failed for \(themeId)\n", stderr)
+                return 1
+            }
+        }
+        store.setTheme(.tokyoNight)
+        store.setBarStyle("compact")
+        store.adjustFontSize(2)
+        store.setUIFontFamily("Menlo")
+        store.adjustUIFontSize(2)
+        store.setTerminalFontFamily("Menlo")
+        store.renameSession(id: "22222222-2222-2222-2222-222222222222", newTitle: "自定义默认名称")
+        store.togglePin(id: "22222222-2222-2222-2222-222222222222")
+
+        let reloaded = SessionStore(dataDirectoryOverride: dataDir.path, agyDirectoryOverride: agyDir.path)
+        reloaded.load()
+        guard reloaded.currentTheme.id == .tokyoNight,
+              reloaded.barStyle == "compact",
+              reloaded.terminalFontSize == 15,
+              reloaded.defaultWorkspaceSessions.first?.title == "自定义默认名称",
+              reloaded.defaultWorkspaceSessions.first?.isPinned == true else {
+            fputs("FAIL: preferences persistence mismatch\n", stderr)
+            return 1
+        }
+        guard reloaded.uiFontFamily == "Menlo",
+              reloaded.uiFontSize == 15,
+              reloaded.terminalFontFamily == "Menlo" else {
+            fputs("FAIL: font preferences persistence mismatch\n", stderr)
+            return 1
+        }
+        reloaded.adjustUIFontSize(10)
+        guard reloaded.uiFontSize == 16 else {
+            fputs("FAIL: uiFontSize upper bound clamp mismatch: got \(reloaded.uiFontSize)\n", stderr)
+            return 1
+        }
+        guard AppTheme.terminalFont(size: 13, family: "Menlo").familyName == "Menlo" else {
+            fputs("FAIL: terminalFont Menlo resolution mismatch\n", stderr)
+            return 1
+        }
+        let fallbackFont = AppTheme.terminalFont(size: 13, family: "NoSuchFont-XYZ")
+        guard fallbackFont.pointSize == 13 else {
+            fputs("FAIL: terminalFont fallback mismatch\n", stderr)
+            return 1
+        }
+        guard FontCatalog.uiChoices().first?.id == "",
+              FontCatalog.terminalChoices().contains(where: { $0.id == FontCatalog.systemMonoId }) else {
+            fputs("FAIL: FontCatalog default choices mismatch\n", stderr)
+            return 1
+        }
+
+        // 3. Test TokenMetricsStore across scopes
+        let metrics = TokenMetricsStore(agyDirectoryOverride: agyDir.path)
+        let snapCur = metrics.computeSnapshotSync(
+            scope: .currentSession,
+            preferredSessionId: "11111111-1111-1111-1111-111111111111",
+            preferredSessionTitle: "Alpha 开发"
+        )
+        guard snapCur.sessionTitle == "Alpha 开发",
+              snapCur.inputTokens == 1300,
+              snapCur.cacheReadTokens == 2000,
+              snapCur.outputTokens == 150,
+              snapCur.totalCostUSD > 0,
+              !snapCur.modelBreakdown.isEmpty else {
+            fputs("FAIL: currentSession token metrics mismatch: \(snapCur)\n", stderr)
+            return 1
+        }
+
+        let snapToday = metrics.computeSnapshotSync(scope: .today)
+        guard snapToday.inputTokens == 1200,
+              snapToday.cacheReadTokens == 3000,
+              snapToday.outputTokens == 200,
+              snapToday.conversationCount == 2 else {
+            fputs("FAIL: today token metrics mismatch: \(snapToday)\n", stderr)
+            return 1
+        }
+
+        let snapAll = metrics.computeSnapshotSync(scope: .allTime)
+        guard snapAll.inputTokens == 1500,
+              snapAll.cacheReadTokens == 3000,
+              snapAll.outputTokens == 250,
+              snapAll.totalTokens == 4750,
+              snapAll.dailySeries.count == 12 else {
+            fputs("FAIL: allTime token metrics mismatch: \(snapAll)\n", stderr)
+            return 1
+        }
+
+        // Incremental transcript append + fractional-second ISO date check
+        let fracFmt = ISO8601DateFormatter()
+        fracFmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isoFracNow = fracFmt.string(from: Date())
+        let log1Path = agyDir.appendingPathComponent("brain/11111111-1111-1111-1111-111111111111/.system_generated/logs/transcript.jsonl")
+        let appendedLine = "{\"step_index\":2,\"source\":\"MODEL\",\"model\":\"gemini-4-carbon-high\",\"status\":\"DONE\",\"created_at\":\"\(isoFracNow)\",\"input_tokens\":100,\"cache_read_tokens\":0,\"output_tokens\":10}\n"
+        do {
+            let fh = try FileHandle(forWritingTo: log1Path)
+            defer { try? fh.close() }
+            try fh.seekToEnd()
+            if let appendData = appendedLine.data(using: .utf8) {
+                try fh.write(contentsOf: appendData)
+            }
+        } catch {
+            fputs("FAIL: incremental append error: \(error)\n", stderr)
+            return 1
+        }
+
+        let snapIncremental = metrics.computeSnapshotSync(
+            scope: .currentSession,
+            preferredSessionId: "11111111-1111-1111-1111-111111111111",
+            preferredSessionTitle: "Alpha 开发"
+        )
+        guard snapIncremental.inputTokens == 1400,
+              snapIncremental.outputTokens == 160 else {
+            fputs("FAIL: incremental token metrics mismatch: \(snapIncremental)\n", stderr)
+            return 1
+        }
+
+        // 4. Test Real PTY Spawn & Hibernate Process Reaping
+        _ = NSApplication.shared
+        setenv("MYAGY_TEST_CMD", "/bin/sleep 10", 1)
+        defer { unsetenv("MYAGY_TEST_CMD") }
+
+        let manager = TerminalSessionManager()
+        manager.updateAppearance(
+            theme: reloaded.currentTheme,
+            fontSize: reloaded.terminalFontSize,
+            presetMode: reloaded.presetMode
+        )
+        let targetSession = reloaded.defaultWorkspaceSessions[0]
+        _ = manager.startOrGetTerminal(for: targetSession)
+
+        let pidFile = manager.pidFilePath(for: targetSession.id)
+        var spawnedPid: pid_t = 0
+        let spawnDeadline = Date().addingTimeInterval(3.0)
+        while Date() < spawnDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            if let raw = try? String(contentsOfFile: pidFile, encoding: .utf8),
+               let parsed = pid_t(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+               parsed > 1 {
+                spawnedPid = parsed
+                break
+            }
+        }
+
+        guard spawnedPid > 1, kill(spawnedPid, 0) == 0 else {
+            fputs("FAIL: PTY child process did not start or write pid file\n", stderr)
+            manager.terminateAll()
+            return 1
+        }
+
+        manager.hibernateSession(id: targetSession.id)
+        let reapDeadline = Date().addingTimeInterval(2.0)
+        var reaped = false
+        while Date() < reapDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            if !FileManager.default.fileExists(atPath: pidFile) && kill(spawnedPid, 0) != 0 {
+                reaped = true
+                break
+            }
+        }
+
+        guard reaped else {
+            fputs("FAIL: hibernated PTY child process was not cleanly reaped\n", stderr)
+            manager.terminateAll()
+            return 1
+        }
+
+        // 4b. Test Deleted Session Persistence & Unmark
+        let delStore1 = SessionStore(dataDirectoryOverride: dataDir.path, agyDirectoryOverride: agyDir.path)
+        delStore1.load()
+        delStore1.markDeleted(id: "22222222-2222-2222-2222-222222222222")
+        guard delStore1.defaultWorkspaceSessions.isEmpty else {
+            fputs("FAIL: markDeleted did not remove session from defaultWorkspaceSessions\n", stderr)
+            return 1
+        }
+        let delStore2 = SessionStore(dataDirectoryOverride: dataDir.path, agyDirectoryOverride: agyDir.path)
+        delStore2.load()
+        guard delStore2.defaultWorkspaceSessions.isEmpty else {
+            fputs("FAIL: deleted session was not persisted across reload\n", stderr)
+            return 1
+        }
+        delStore2.unmarkDeleted(id: "22222222-2222-2222-2222-222222222222")
+        guard delStore2.defaultWorkspaceSessions.count == 1 else {
+            fputs("FAIL: unmarkDeleted did not restore session\n", stderr)
+            return 1
+        }
+
+        // 4c. Test SessionItem.relativeText
+        let fixedNow = Date(timeIntervalSince1970: 1_796_300_000)
+        guard SessionItem.relativeText(for: fixedNow.addingTimeInterval(-10), now: fixedNow) == "刚刚",
+              SessionItem.relativeText(for: fixedNow.addingTimeInterval(-120), now: fixedNow) == "2分钟前",
+              SessionItem.relativeText(for: fixedNow.addingTimeInterval(-3 * 86400), now: fixedNow) == "3天前" else {
+            fputs("FAIL: SessionItem.relativeText mismatch\n", stderr)
+            return 1
+        }
+
+        // 5. Test LunarDateFormatter
+        guard let shanghaiTZ = TimeZone(identifier: "Asia/Shanghai") else {
+            fputs("FAIL: unable to load Asia/Shanghai timezone\n", stderr)
+            return 1
+        }
+        var greg = Calendar(identifier: .gregorian)
+        greg.timeZone = shanghaiTZ
+        let lunarCases: [(Int, Int, Int, String)] = [
+            (2026, 12, 3, "丙午年十月廿五"),
+            (2025, 1, 29, "乙巳年正月初一"),
+            (2025, 7, 25, "乙巳年闰六月初一"),
+        ]
+        for (y, m, d, expected) in lunarCases {
+            var comps = DateComponents()
+            comps.year = y
+            comps.month = m
+            comps.day = d
+            comps.hour = 12
+            comps.minute = 0
+            comps.second = 0
+            guard let date = greg.date(from: comps) else {
+                fputs("FAIL: could not construct date \(y)-\(m)-\(d)\n", stderr)
+                return 1
+            }
+            let actual = LunarDateFormatter.lunarString(for: date, timeZone: shanghaiTZ)
+            guard actual == expected else {
+                fputs("FAIL: lunar mismatch for \(y)-\(m)-\(d): expected \(expected), got \(actual)\n", stderr)
+                return 1
+            }
+        }
+
+        // 6. Test AccountService
+        let prevAgyDir = ProcessInfo.processInfo.environment["MYAGY_AGY_DIR"]
+        setenv("MYAGY_AGY_DIR", agyDir.path, 1)
+        defer {
+            if let prevAgyDir {
+                setenv("MYAGY_AGY_DIR", prevAgyDir, 1)
+            } else {
+                unsetenv("MYAGY_AGY_DIR")
+            }
+        }
+        let resolvedAccount = AccountService.resolveAccountName()
+        guard resolvedAccount == "tester" else {
+            fputs("FAIL: AccountService mismatch: expected tester, got \(String(describing: resolvedAccount))\n", stderr)
+            return 1
+        }
+
+        // 6b. Test SessionActivityReader
+        let convStateDir = agyDir.appendingPathComponent("conv_state", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: convStateDir, withIntermediateDirectories: true)
+            let stateJSON = "{\"agent_state\":\"working\",\"updated_at\":\(Date().timeIntervalSince1970)}\n"
+            try stateJSON.write(
+                to: convStateDir.appendingPathComponent("11111111-1111-1111-1111-111111111111.json"),
+                atomically: true,
+                encoding: .utf8
+            )
+        } catch {
+            fputs("FAIL: could not write conv_state fixture: \(error)\n", stderr)
+            return 1
+        }
+        guard SessionActivityReader.agentState(conversationId: "11111111-1111-1111-1111-111111111111")?.state == "working" else {
+            fputs("FAIL: SessionActivityReader did not read working state\n", stderr)
+            return 1
+        }
+
+        print("SELF_TEST_PASSED")
+        return 0
+    }
+
+    private static func setupFixtures(agyDir: URL) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: agyDir, withIntermediateDirectories: true)
+
+        let dbPath = agyDir.appendingPathComponent("conversation_summaries.db").path
+        var db: OpaquePointer?
+        guard sqlite3_open(dbPath, &db) == SQLITE_OK, let db else {
+            throw NSError(domain: "SelfTest", code: 1)
+        }
+
+        let createSQL = """
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            preview TEXT NOT NULL DEFAULT '',
+            step_count INTEGER NOT NULL DEFAULT 0,
+            last_modified_time DATETIME NOT NULL,
+            workspace_uris TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT '',
+            project_id TEXT NOT NULL DEFAULT '',
+            agent_name TEXT NOT NULL DEFAULT '',
+            parent_conversation_id TEXT NOT NULL DEFAULT '',
+            nesting_depth INTEGER NOT NULL DEFAULT 0,
+            battle_id TEXT NOT NULL DEFAULT '',
+            winning_conversation_id TEXT NOT NULL DEFAULT '',
+            not_fully_idle NUMERIC NOT NULL DEFAULT false,
+            killed NUMERIC NOT NULL DEFAULT false,
+            last_user_input_time DATETIME NOT NULL,
+            last_user_input_step_index INTEGER NOT NULL DEFAULT -1,
+            app_data_dir TEXT NOT NULL DEFAULT '',
+            raw_summary BLOB,
+            group_id TEXT NOT NULL DEFAULT ''
+        );
+        INSERT INTO conversation_summaries (
+            conversation_id, title, preview, step_count, last_modified_time,
+            workspace_uris, project_id, parent_conversation_id, nesting_depth,
+            killed, last_user_input_time, app_data_dir
+        ) VALUES
+        ('11111111-1111-1111-1111-111111111111', 'Alpha 开发', 'Alpha', 12, '2026-12-03 10:00:00+00:00', '["file:///tmp/proj-alpha"]', 'default-cli-project', '', 0, 0, '2026-12-03 10:00:00+00:00', 'antigravity-cli'),
+        ('22222222-2222-2222-2222-222222222222', '', '<USER_REQUEST>\n默认助手会话测试\n</USER_REQUEST>', 5, '2026-12-03 09:00:00+00:00', '', 'outside-of-project', '', 0, 0, '2026-12-03 09:00:00+00:00', 'antigravity-cli'),
+        ('33333333-3333-3333-3333-333333333333', 'Desktop App Only', 'Desktop', 20, '2026-12-03 08:00:00+00:00', '["file:///tmp/proj-desktop"]', 'proj-1', '', 0, 0, '2026-12-03 08:00:00+00:00', 'antigravity'),
+        ('44444444-4444-4444-4444-444444444444', 'Subagent Hidden', 'Sub', 4, '2026-12-03 07:00:00+00:00', '["file:///tmp/proj-alpha"]', 'default-cli-project', '11111111-1111-1111-1111-111111111111', 1, 0, '2026-12-03 07:00:00+00:00', 'antigravity-cli');
+        """
+        if sqlite3_exec(db, createSQL, nil, nil, nil) != SQLITE_OK {
+            sqlite3_close(db)
+            throw NSError(domain: "SelfTest", code: 2)
+        }
+        sqlite3_close(db)
+
+        let isoNow = ISO8601DateFormatter().string(from: Date())
+        let logDir1 = agyDir.appendingPathComponent("brain/11111111-1111-1111-1111-111111111111/.system_generated/logs", isDirectory: true)
+        let logDir2 = agyDir.appendingPathComponent("brain/22222222-2222-2222-2222-222222222222/.system_generated/logs", isDirectory: true)
+        try fm.createDirectory(at: logDir1, withIntermediateDirectories: true)
+        try fm.createDirectory(at: logDir2, withIntermediateDirectories: true)
+
+        let log1Content = """
+        {"step_index":99,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"\(isoNow)","content":"fake \\"source\\":\\"MODEL\\" \\"input_tokens\\":999999"}
+        {"step_index":0,"source":"MODEL","model":"gemini-4-carbon-high","status":"DONE","created_at":"2025-01-01T00:00:00Z","input_tokens":300,"cache_read_tokens":0,"output_tokens":50}
+        {"step_index":1,"source":"MODEL","model":"gemini-4-carbon-high","status":"DONE","created_at":"\(isoNow)","input_tokens":1000,"cache_read_tokens":2000,"output_tokens":100}
+        """ + "\n"
+        try log1Content.write(to: logDir1.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
+        let log2Content = """
+        {"step_index":0,"source":"MODEL","model":"gemini-3.8-flash","status":"DONE","created_at":"\(isoNow)","input_tokens":200,"cache_read_tokens":1000,"output_tokens":100}
+        """ + "\n"
+        try log2Content.write(to: logDir2.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
+        let cliLogContent = "2026-12-03T10:00:00Z INFO applyAuthResult: email=tester@example.com, ok=true\n"
+        try cliLogContent.write(to: agyDir.appendingPathComponent("cli.log"), atomically: true, encoding: .utf8)
+    }
+}
