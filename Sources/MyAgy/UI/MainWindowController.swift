@@ -182,8 +182,156 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
     }
 
     func sidebarDidRequestRemoveWorkspace(_ path: String) {
+        sidebarController.handleWorkspaceRemoved(path)
         sessionStore.removeCustomWorkspace(path: path)
         refreshSidebar()
+    }
+
+    func sidebarDidRequestRenameWorkspace(_ path: String) {
+        if WorkspaceFileService.isProtectedPath(path) {
+            presentErrorAlert(
+                title: "无法更改名称",
+                message: WorkspaceFileError.protectedPath(path).localizedDescription
+            )
+            return
+        }
+        guard WorkspaceFileService.directoryExists(at: path) else {
+            presentErrorAlert(
+                title: "无法更改名称",
+                message: WorkspaceFileError.sourceNotFound(path).localizedDescription
+            )
+            return
+        }
+
+        let currentName = URL(fileURLWithPath: path).lastPathComponent
+        presentTextPrompt(
+            title: "更改工作区文件夹名称",
+            message: "将直接重命名本地文件夹：\n\(SessionItem.abbreviatePath(path))",
+            initial: currentName,
+            confirmTitle: "重命名"
+        ) { [weak self] value in
+            guard let self, let value else { return }
+            switch WorkspaceFileService.renameDirectory(at: path, toNewName: value) {
+            case .success(let newPath):
+                if newPath != path {
+                    self.sidebarController.handleWorkspaceRenamed(from: path, to: newPath)
+                    self.sessionStore.handleWorkspaceRenamed(from: path, to: newPath)
+                    self.refreshAllUI(wakeSelectedIfNeeded: false)
+                }
+            case .failure(let error):
+                self.presentErrorAlert(title: "更改名称失败", message: error.localizedDescription)
+            }
+        }
+    }
+
+    func sidebarDidRequestDeleteWorkspace(_ path: String) {
+        if WorkspaceFileService.isProtectedPath(path) {
+            presentErrorAlert(
+                title: "无法删除文件夹",
+                message: WorkspaceFileError.protectedPath(path).localizedDescription
+            )
+            return
+        }
+
+        let folderName = URL(fileURLWithPath: path).lastPathComponent
+        let existsOnDisk = WorkspaceFileService.directoryExists(at: path)
+        let affectedSessions = sessionStore.allSessions.filter { !$0.isArchived && $0.workspacePath == path }
+        let runningCount = affectedSessions.filter { terminalManager.runtimeState(for: $0.id) == .running }.count
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        if existsOnDisk {
+            alert.messageText = "删除本地文件夹「\(folderName)」？"
+            var lines: [String] = [
+                "路径：\(SessionItem.abbreviatePath(path))",
+                "该本地文件夹将直接移至废纸篓（可在废纸篓中恢复）。"
+            ]
+            if !affectedSessions.isEmpty {
+                lines.append("其中的 \(affectedSessions.count) 个会话也会一并通过 agy conversations clean 永久删除，无法恢复。")
+            }
+            if runningCount > 0 {
+                lines.append("其中 \(runningCount) 个运行中的终端会话将先关闭。")
+            }
+            alert.informativeText = lines.joined(separator: "\n")
+            let deleteBtn = alert.addButton(withTitle: "删除")
+            deleteBtn.hasDestructiveAction = true
+        } else {
+            alert.messageText = "移除已不存在的文件夹「\(folderName)」？"
+            var lines: [String] = [
+                "路径：\(SessionItem.abbreviatePath(path))",
+                "本地磁盘上已找不到此文件夹，将从工作区列表移除。"
+            ]
+            if !affectedSessions.isEmpty {
+                lines.append("其中的 \(affectedSessions.count) 个会话也会一并永久删除，无法恢复。")
+            }
+            alert.informativeText = lines.joined(separator: "\n")
+            let removeBtn = alert.addButton(withTitle: "删除")
+            removeBtn.hasDestructiveAction = true
+        }
+        alert.addButton(withTitle: "取消")
+
+        let handleConfirm: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard let self else { return }
+            if response == .alertFirstButtonReturn {
+                for session in affectedSessions {
+                    self.explicitlyHibernatedIds.remove(session.id)
+                    self.terminalManager.hibernateSession(id: session.id)
+                }
+
+                switch WorkspaceFileService.deleteDirectory(at: path, useTrash: true) {
+                case .success:
+                    self.sidebarController.handleWorkspaceRemoved(path)
+                    let conversationsToClean = self.sessionStore.handleWorkspaceDeleted(path: path)
+                    self.refreshAllUI(wakeSelectedIfNeeded: false)
+
+                    if !conversationsToClean.isEmpty {
+                        let cidToId = Dictionary(uniqueKeysWithValues: conversationsToClean.map { ($0.conversationId, $0.id) })
+                        AgyConversationCleaner.deleteMany(conversationIds: conversationsToClean.map(\.conversationId)) { [weak self] failed in
+                            guard let self else { return }
+                            if failed.isEmpty {
+                                _ = self.sessionStore.reloadFromCLI(force: true)
+                            } else {
+                                for item in failed {
+                                    if let sessionId = cidToId[item.id] {
+                                        self.sessionStore.unmarkDeleted(id: sessionId)
+                                    }
+                                }
+                                _ = self.sessionStore.reloadFromCLI(force: true)
+                                self.refreshAllUI(wakeSelectedIfNeeded: false)
+                                let firstMsg = failed.first?.output ?? ""
+                                let snippet = firstMsg.isEmpty ? "命令执行失败" : String(firstMsg.prefix(400))
+                                self.presentErrorAlert(
+                                    title: "部分会话删除失败（\(failed.count)/\(conversationsToClean.count)）",
+                                    message: snippet
+                                )
+                            }
+                        }
+                    }
+                case .failure(let error):
+                    self.presentErrorAlert(title: "删除本地文件夹失败", message: error.localizedDescription)
+                }
+            }
+            self.workspaceController.focusActiveTerminal(from: self.terminalManager.allMountedTerminalViews())
+        }
+
+        if let window {
+            alert.beginSheetModal(for: window, completionHandler: handleConfirm)
+        } else {
+            handleConfirm(alert.runModal())
+        }
+    }
+
+    private func presentErrorAlert(title: String, message: String) {
+        let errAlert = NSAlert()
+        errAlert.alertStyle = .critical
+        errAlert.messageText = title
+        errAlert.informativeText = message
+        errAlert.addButton(withTitle: "好")
+        if let window {
+            errAlert.beginSheetModal(for: window, completionHandler: nil)
+        } else {
+            errAlert.runModal()
+        }
     }
 
     func sidebarDidRequestOpenWorkspaceInFinder(_ path: String) {
@@ -355,6 +503,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
     func sidebarDidRequestRefreshSessions() {
         _ = sessionStore.reloadFromCLI(force: true)
         refreshTokenMetrics(force: true)
+        refreshAccount()
     }
 
     // MARK: - TerminalWorkspaceViewControllerDelegate
@@ -493,8 +642,9 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
     private func refreshAccount() {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let account = AccountService.resolveAccountName()
+            let cliVersion = AccountService.resolveCLIVersion()
             DispatchQueue.main.async {
-                self?.sidebarController.updateAccount(name: account)
+                self?.sidebarController.updateAccount(name: account, cliVersion: cliVersion)
             }
         }
     }

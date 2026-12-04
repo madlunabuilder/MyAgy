@@ -371,6 +371,165 @@ enum SelfTestRunner {
         }
         archiveReloaded.unarchiveSession(id: cid2)
 
+        // 4f. Test Workspace Local Rename & Delete
+        guard WorkspaceFileService.isProtectedPath("/"),
+              WorkspaceFileService.isProtectedPath(NSHomeDirectory()),
+              !WorkspaceFileService.isProtectedPath(baseTemp.appendingPathComponent("ws-orig").path) else {
+            fputs("FAIL: WorkspaceFileService.isProtectedPath mismatch\n", stderr)
+            return 1
+        }
+        for badName in ["", "   ", ".", "..", "a/b", "a:b"] {
+            if case .success = WorkspaceFileService.validateNewFolderName(badName) {
+                fputs("FAIL: validateNewFolderName should reject '\(badName)'\n", stderr)
+                return 1
+            }
+        }
+
+        let wsDataDir = baseTemp.appendingPathComponent("ws-app-data", isDirectory: true)
+        let wsOrigURL = baseTemp.appendingPathComponent("ws-orig", isDirectory: true)
+        let wsMarkerURL = wsOrigURL.appendingPathComponent("hello.txt")
+        do {
+            try FileManager.default.createDirectory(at: wsOrigURL, withIntermediateDirectories: true)
+            try "ok".write(to: wsMarkerURL, atomically: true, encoding: .utf8)
+        } catch {
+            fputs("FAIL: could not create temp workspace folder: \(error)\n", stderr)
+            return 1
+        }
+
+        let wsStore = SessionStore(dataDirectoryOverride: wsDataDir.path, agyDirectoryOverride: agyDir.path)
+        wsStore.load()
+        wsStore.addCustomWorkspace(path: wsOrigURL.path)
+        let wsPending = wsStore.createNewAgySession(workspacePath: wsOrigURL.path)
+        wsStore.setCollapsedWorkspacePaths([wsOrigURL.path])
+
+        let renamedPath: String
+        switch WorkspaceFileService.renameDirectory(at: wsOrigURL.path, toNewName: "ws-renamed") {
+        case .success(let p):
+            renamedPath = p
+        case .failure(let err):
+            fputs("FAIL: renameDirectory failed: \(err.localizedDescription)\n", stderr)
+            return 1
+        }
+        wsStore.handleWorkspaceRenamed(from: wsOrigURL.path, to: renamedPath)
+
+        guard !FileManager.default.fileExists(atPath: wsOrigURL.path),
+              FileManager.default.fileExists(atPath: URL(fileURLWithPath: renamedPath).appendingPathComponent("hello.txt").path),
+              wsStore.workspaceGroups.contains(where: { $0.path == renamedPath }),
+              !wsStore.workspaceGroups.contains(where: { $0.path == wsOrigURL.path }),
+              wsStore.session(withId: wsPending.id)?.workspacePath == renamedPath,
+              wsStore.collapsedWorkspacePaths.contains(renamedPath),
+              !wsStore.collapsedWorkspacePaths.contains(wsOrigURL.path) else {
+            fputs("FAIL: workspace local rename state mismatch\n", stderr)
+            return 1
+        }
+
+        // Rename back (checks no alias cycle)
+        switch WorkspaceFileService.renameDirectory(at: renamedPath, toNewName: "ws-orig") {
+        case .success(let backPath):
+            wsStore.handleWorkspaceRenamed(from: renamedPath, to: backPath)
+            guard backPath == wsOrigURL.path,
+                  wsStore.workspaceGroups.contains(where: { $0.path == wsOrigURL.path }),
+                  !wsStore.workspaceGroups.contains(where: { $0.path == renamedPath }) else {
+                fputs("FAIL: workspace rename-back state mismatch\n", stderr)
+                return 1
+            }
+        case .failure(let err):
+            fputs("FAIL: renameDirectory back failed: \(err.localizedDescription)\n", stderr)
+            return 1
+        }
+
+        // Delete local folder on disk (non-trash in sandboxed temp dir) + sync store
+        switch WorkspaceFileService.deleteDirectory(at: wsOrigURL.path, useTrash: false) {
+        case .success(let existed):
+            guard existed else {
+                fputs("FAIL: deleteDirectory should report existed=true\n", stderr)
+                return 1
+            }
+        case .failure(let err):
+            fputs("FAIL: deleteDirectory failed: \(err.localizedDescription)\n", stderr)
+            return 1
+        }
+        let pendingCleaned = wsStore.handleWorkspaceDeleted(path: wsOrigURL.path)
+        guard pendingCleaned.isEmpty,
+              !FileManager.default.fileExists(atPath: wsOrigURL.path),
+              !wsStore.workspaceGroups.contains(where: { $0.path == wsOrigURL.path }),
+              !wsStore.allSessions.contains(where: { $0.id == wsPending.id }),
+              !wsStore.defaultWorkspaceSessions.contains(where: { $0.id == wsPending.id }) else {
+            fputs("FAIL: workspace delete state mismatch\n", stderr)
+            return 1
+        }
+
+        // Test DB-backed alias & delete persistence across reload
+        wsStore.handleWorkspaceRenamed(from: "/tmp/proj-alpha", to: "/tmp/proj-alpha-v2")
+        let wsReloaded1 = SessionStore(dataDirectoryOverride: wsDataDir.path, agyDirectoryOverride: agyDir.path)
+        wsReloaded1.load()
+        guard wsReloaded1.workspaceGroups.contains(where: { $0.path == "/tmp/proj-alpha-v2" && $0.sessions.contains(where: { $0.id == "11111111-1111-1111-1111-111111111111" }) }),
+              !wsReloaded1.workspaceGroups.contains(where: { $0.path == "/tmp/proj-alpha" }) else {
+            fputs("FAIL: DB-backed workspace rename alias did not persist across reload\n", stderr)
+            return 1
+        }
+
+        let dbCleaned = wsReloaded1.handleWorkspaceDeleted(path: "/tmp/proj-alpha-v2")
+        let wsReloaded2 = SessionStore(dataDirectoryOverride: wsDataDir.path, agyDirectoryOverride: agyDir.path)
+        wsReloaded2.load()
+        guard dbCleaned.map(\.conversationId) == ["11111111-1111-1111-1111-111111111111"],
+              !wsReloaded2.workspaceGroups.contains(where: { $0.path == "/tmp/proj-alpha-v2" || $0.path == "/tmp/proj-alpha" }),
+              !wsReloaded2.allSessions.contains(where: { $0.id == "11111111-1111-1111-1111-111111111111" }),
+              !wsReloaded2.defaultWorkspaceSessions.contains(where: { $0.id == "11111111-1111-1111-1111-111111111111" }) else {
+            fputs("FAIL: DB-backed workspace delete did not delete sessions across reload\n", stderr)
+            return 1
+        }
+
+        // 4g. Test CLI version formatting
+        guard AccountService.formatCLIVersionLabel("1.5.24") == "Antigravity CLI v1.5.24",
+              AccountService.formatCLIVersionLabel("v1.5.24\n") == "Antigravity CLI v1.5.24",
+              AccountService.formatCLIVersionLabel("agy 1.5.24") == "Antigravity CLI v1.5.24",
+              AccountService.formatCLIVersionLabel(nil) == "Antigravity CLI 未检测到" else {
+            fputs("FAIL: AccountService.formatCLIVersionLabel mismatch\n", stderr)
+            return 1
+        }
+
+        // 4h. Test SystemMonitorService
+        let sysMonitor = SystemMonitorService()
+        let firstSample = sysMonitor.sample()
+        Thread.sleep(forTimeInterval: 0.05)
+        let secondSample = sysMonitor.sample()
+        guard firstSample.cpuUsagePercent == nil,
+              let cpuPct = secondSample.cpuUsagePercent,
+              cpuPct >= 0.0 && cpuPct <= 100.0,
+              secondSample.memoryTotalBytes > 0,
+              secondSample.memoryUsedBytes > 0,
+              secondSample.memoryUsedBytes <= secondSample.memoryTotalBytes,
+              secondSample.memoryUsagePercent >= 0.0 && secondSample.memoryUsagePercent <= 100.0 else {
+            fputs("FAIL: SystemMonitorService live sampling out of bounds\n", stderr)
+            return 1
+        }
+        let sampleFormatted = SystemMonitorService.formatSummary(
+            SystemMetricsSnapshot(
+                cpuUsagePercent: 23.6,
+                memoryUsedBytes: UInt64(5.2 * 1_073_741_824.0),
+                memoryTotalBytes: UInt64(8 * 1_073_741_824),
+                memoryUsagePercent: 65.0,
+                temperatureCelsius: 54.4,
+                temperatureSource: "SMC TC0P"
+            )
+        )
+        let missingFormatted = SystemMonitorService.formatSummary(
+            SystemMetricsSnapshot(
+                cpuUsagePercent: nil,
+                memoryUsedBytes: 0,
+                memoryTotalBytes: 0,
+                memoryUsagePercent: 0,
+                temperatureCelsius: nil,
+                temperatureSource: nil
+            )
+        )
+        guard sampleFormatted == "CPU 24% | 内存 5.2/8GB | 54°C",
+              missingFormatted == "CPU --% | 内存 -- | --°C" else {
+            fputs("FAIL: SystemMonitorService.formatSummary mismatch: '\(sampleFormatted)' / '\(missingFormatted)'\n", stderr)
+            return 1
+        }
+
         // 4c. Test SessionItem.relativeText
         let fixedNow = Date(timeIntervalSince1970: 1_796_300_000)
         guard SessionItem.relativeText(for: fixedNow.addingTimeInterval(-10), now: fixedNow) == "刚刚",

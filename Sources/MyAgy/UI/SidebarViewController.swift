@@ -6,6 +6,8 @@ protocol SidebarViewControllerDelegate: AnyObject {
     func sidebarDidRequestNewSession(workspacePath: String?)
     func sidebarDidRequestAddWorkspace()
     func sidebarDidRequestRemoveWorkspace(_ path: String)
+    func sidebarDidRequestRenameWorkspace(_ path: String)
+    func sidebarDidRequestDeleteWorkspace(_ path: String)
     func sidebarDidRequestOpenWorkspaceInFinder(_ path: String)
     func sidebarDidRequestRenameSession(_ id: String)
     func sidebarDidRequestTogglePin(_ id: String)
@@ -45,7 +47,7 @@ final class SidebarViewController: NSViewController,
     private let accountAvatarView = NSView()
     private let accountAvatarLabel = NSTextField(labelWithString: "?")
     private let accountNameLabel = NSTextField(labelWithString: "未检测到账户")
-    private let accountSubtitleLabel = NSTextField(labelWithString: "Antigravity 账户")
+    private let accountSubtitleLabel = NSTextField(labelWithString: "Antigravity CLI")
     private let accountDivider = NSView()
     private let tokenNavButton = SidebarNavButtonView(
         symbolName: "gauge.with.dots.needle.67percent",
@@ -201,7 +203,7 @@ final class SidebarViewController: NSViewController,
     private func applyFonts() {
         accountAvatarLabel.font = AppFonts.ui(11, weight: .bold)
         accountNameLabel.font = AppFonts.ui(12.5, weight: .semibold)
-        accountSubtitleLabel.font = AppFonts.ui(10.5, weight: .regular)
+        accountSubtitleLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
         workspacesHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
         outlineEmptyLabel.font = AppFonts.ui(11.5, weight: .regular)
         defaultHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
@@ -212,20 +214,24 @@ final class SidebarViewController: NSViewController,
         archiveEmptyLabel.font = AppFonts.ui(11.5, weight: .regular)
     }
 
-    func updateAccount(name: String?) {
+    func updateAccount(name: String?, cliVersion: String? = nil) {
         let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if trimmed.isEmpty {
             accountNameLabel.stringValue = "未检测到账户"
             accountNameLabel.toolTip = "未检测到账户"
-            accountRowView.toolTip = "未检测到账户"
             accountAvatarLabel.stringValue = "?"
         } else {
             accountNameLabel.stringValue = trimmed
             accountNameLabel.toolTip = trimmed
-            accountRowView.toolTip = trimmed
             let initial = trimmed.first.map { String($0).uppercased() } ?? "A"
             accountAvatarLabel.stringValue = initial
         }
+
+        let versionLabel = AccountService.formatCLIVersionLabel(cliVersion)
+        accountSubtitleLabel.stringValue = versionLabel
+        accountSubtitleLabel.toolTip = versionLabel
+        let accountSummary = trimmed.isEmpty ? "未检测到账户" : trimmed
+        accountRowView.toolTip = "\(accountSummary)\n\(versionLabel)"
     }
 
     func updateInspectorButtons(
@@ -306,6 +312,16 @@ final class SidebarViewController: NSViewController,
             }
             delegate?.sidebarDidChangeCollapsedArchiveFolders(collapsedArchiveFolderIds)
         }
+    }
+
+    func handleWorkspaceRenamed(from oldPath: String, to newPath: String) {
+        if collapsedWorkspacePaths.remove(oldPath) != nil {
+            collapsedWorkspacePaths.insert(newPath)
+        }
+    }
+
+    func handleWorkspaceRemoved(_ path: String) {
+        collapsedWorkspacePaths.remove(path)
     }
 
     func revealDefaultWorkspace() {
@@ -1316,13 +1332,35 @@ final class SidebarViewController: NSViewController,
     }
 
     private func buildWorkspaceMenu(_ menu: NSMenu, group: WorkspaceGroup) {
-        menu.autoenablesItems = true
-        menu.addItem(withTitle: "在此工作区新建会话", action: #selector(handleCtxNewInWorkspace), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "在访达中打开目录", action: #selector(handleCtxOpenFinder), keyEquivalent: "").target = self
+        menu.autoenablesItems = false
+        let exists = WorkspaceFileService.directoryExists(at: group.path)
+        let isProtected = WorkspaceFileService.isProtectedPath(group.path)
+
+        let newSessionItem = menu.addItem(withTitle: "在此工作区新建会话", action: #selector(handleCtxNewInWorkspace), keyEquivalent: "")
+        newSessionItem.target = self
+        newSessionItem.isEnabled = exists
+
+        let finderItem = menu.addItem(withTitle: "在访达中打开目录", action: #selector(handleCtxOpenFinder), keyEquivalent: "")
+        finderItem.target = self
+        finderItem.isEnabled = exists
+
+        menu.addItem(NSMenuItem.separator())
+
+        let renameItem = menu.addItem(withTitle: "更改名称…", action: #selector(handleCtxRenameWorkspace), keyEquivalent: "")
+        renameItem.target = self
+        renameItem.isEnabled = exists && !isProtected
+
         if group.sessions.isEmpty {
-            menu.addItem(NSMenuItem.separator())
-            menu.addItem(withTitle: "移除空工作区", action: #selector(handleCtxRemoveWorkspace), keyEquivalent: "").target = self
+            let removeItem = menu.addItem(withTitle: "从列表移除", action: #selector(handleCtxRemoveWorkspace), keyEquivalent: "")
+            removeItem.target = self
+            removeItem.isEnabled = true
         }
+
+        menu.addItem(NSMenuItem.separator())
+
+        let deleteItem = menu.addItem(withTitle: "删除本地文件夹…", action: #selector(handleCtxDeleteWorkspace), keyEquivalent: "")
+        deleteItem.target = self
+        deleteItem.isEnabled = !isProtected
     }
 
     private func buildArchiveFolderMenu(_ menu: NSMenu, group: ArchiveFolderGroup) {
@@ -1483,6 +1521,18 @@ final class SidebarViewController: NSViewController,
     @objc private func handleCtxRemoveWorkspace() {
         if case .workspace(let group) = contextTarget {
             delegate?.sidebarDidRequestRemoveWorkspace(group.path)
+        }
+    }
+
+    @objc private func handleCtxRenameWorkspace() {
+        if case .workspace(let group) = contextTarget {
+            delegate?.sidebarDidRequestRenameWorkspace(group.path)
+        }
+    }
+
+    @objc private func handleCtxDeleteWorkspace() {
+        if case .workspace(let group) = contextTarget {
+            delegate?.sidebarDidRequestDeleteWorkspace(group.path)
         }
     }
 

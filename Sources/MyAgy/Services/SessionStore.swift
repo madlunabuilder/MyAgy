@@ -19,6 +19,8 @@ private struct UserPreferences: Codable {
     var archiveAssignments: [String: String] = [:]
     var customWorkspaces: [String] = []
     var workspaceOverrides: [String: String] = [:]
+    var hiddenWorkspaces: Set<String> = []
+    var workspacePathAliases: [String: String] = [:]
     var collapsedWorkspacePaths: Set<String> = []
     var collapsedArchiveFolderIds: Set<String> = []
     var defaultCardCollapsed: Bool? = nil
@@ -28,7 +30,7 @@ private struct UserPreferences: Codable {
         case theme, presetMode, terminalFontSize
         case uiFontFamily, uiFontSize, terminalFontFamily
         case customTitles, pinnedIds, deletedIds, archivedIds, archiveFolders, archiveAssignments
-        case customWorkspaces, workspaceOverrides
+        case customWorkspaces, workspaceOverrides, hiddenWorkspaces, workspacePathAliases
         case collapsedWorkspacePaths, collapsedArchiveFolderIds, defaultCardCollapsed, archiveCardCollapsed
     }
 
@@ -50,6 +52,8 @@ private struct UserPreferences: Codable {
         archiveAssignments = (try? c.decode([String: String].self, forKey: .archiveAssignments)) ?? [:]
         customWorkspaces = (try? c.decode([String].self, forKey: .customWorkspaces)) ?? []
         workspaceOverrides = (try? c.decode([String: String].self, forKey: .workspaceOverrides)) ?? [:]
+        hiddenWorkspaces = (try? c.decode(Set<String>.self, forKey: .hiddenWorkspaces)) ?? []
+        workspacePathAliases = (try? c.decode([String: String].self, forKey: .workspacePathAliases)) ?? [:]
         collapsedWorkspacePaths = (try? c.decode(Set<String>.self, forKey: .collapsedWorkspacePaths)) ?? []
         collapsedArchiveFolderIds = (try? c.decode(Set<String>.self, forKey: .collapsedArchiveFolderIds)) ?? []
         defaultCardCollapsed = try? c.decodeIfPresent(Bool.self, forKey: .defaultCardCollapsed)
@@ -306,7 +310,7 @@ final class SessionStore {
             !baseline.ids.contains(conv.id)
                 && !claimed.contains(conv.id)
                 && !preferences.deletedIds.contains(conv.id)
-                && conv.workspacePath == pending.workspacePath
+                && resolveWorkspaceAlias(conv.workspacePath) == pending.workspacePath
                 && conv.lastModifiedAt >= cutoff
         }
         return candidates.count == 1 ? candidates[0].id : nil
@@ -505,9 +509,100 @@ final class SessionStore {
         guard let normalized = AgyDataService.normalizeWorkspacePath(path) else { return }
         preferences.customWorkspaces.removeAll(where: { $0 == normalized })
         preferences.collapsedWorkspacePaths.remove(normalized)
+        preferences.hiddenWorkspaces.insert(normalized)
         savePreferences()
         rebuildGroupedSessions()
         notifyChanged()
+    }
+
+    func handleWorkspaceRenamed(from oldPath: String, to newPath: String) {
+        guard let oldNorm = AgyDataService.normalizeWorkspacePath(oldPath),
+              let newNorm = AgyDataService.normalizeWorkspacePath(newPath),
+              oldNorm != newNorm else {
+            return
+        }
+
+        for (key, value) in preferences.workspacePathAliases where value == oldNorm {
+            if key == newNorm {
+                preferences.workspacePathAliases.removeValue(forKey: key)
+            } else {
+                preferences.workspacePathAliases[key] = newNorm
+            }
+        }
+        preferences.workspacePathAliases.removeValue(forKey: newNorm)
+        preferences.workspacePathAliases[oldNorm] = newNorm
+
+        preferences.hiddenWorkspaces.remove(newNorm)
+        preferences.hiddenWorkspaces.insert(oldNorm)
+
+        preferences.customWorkspaces.removeAll(where: { $0 == oldNorm })
+        if !preferences.customWorkspaces.contains(newNorm) {
+            preferences.customWorkspaces.append(newNorm)
+        }
+
+        for (cid, rawOv) in preferences.workspaceOverrides {
+            if rawOv != "__default__",
+               AgyDataService.normalizeWorkspacePath(rawOv) == oldNorm {
+                preferences.workspaceOverrides[cid] = newNorm
+                saveSharedOverride(cid: cid, title: nil, workspaceOverride: newNorm)
+            }
+        }
+
+        if preferences.collapsedWorkspacePaths.remove(oldNorm) != nil {
+            preferences.collapsedWorkspacePaths.insert(newNorm)
+        }
+
+        for idx in pendingSessions.indices where pendingSessions[idx].workspacePath == oldNorm {
+            pendingSessions[idx].workspacePath = newNorm
+            pendingSessions[idx].originalWorkspacePath = newNorm
+        }
+
+        savePreferences()
+        rebuildGroupedSessions()
+        notifyChanged()
+    }
+
+    @discardableResult
+    func handleWorkspaceDeleted(path: String) -> [(id: String, conversationId: String)] {
+        guard let normalized = AgyDataService.normalizeWorkspacePath(path) else { return [] }
+
+        let folderSessions = allSessions.filter { !$0.isArchived && $0.workspacePath == normalized }
+        var conversationsToClean: [(id: String, conversationId: String)] = []
+        var deletedIdsSet: Set<String> = []
+
+        for session in folderSessions {
+            deletedIdsSet.insert(session.id)
+            if session.id.hasPrefix("pending-") {
+                pendingSessions.removeAll(where: { $0.id == session.id })
+                pendingBaselines.removeValue(forKey: session.id)
+                pendingRenamedIds.remove(session.id)
+                preferences.pinnedIds.remove(session.id)
+            } else {
+                preferences.deletedIds.insert(session.id)
+                let cid = session.agyConversationId ?? session.id
+                conversationsToClean.append((id: session.id, conversationId: cid))
+            }
+        }
+
+        if let selected = selectedSessionId, deletedIdsSet.contains(selected) {
+            selectedSessionId = nil
+        }
+
+        preferences.customWorkspaces.removeAll(where: { $0 == normalized })
+        preferences.collapsedWorkspacePaths.remove(normalized)
+        preferences.hiddenWorkspaces.insert(normalized)
+
+        let aliasedSources = preferences.workspacePathAliases.compactMap { ($0.value == normalized) ? $0.key : nil }
+        for source in aliasedSources {
+            preferences.hiddenWorkspaces.insert(source)
+            preferences.workspacePathAliases.removeValue(forKey: source)
+        }
+        preferences.workspacePathAliases.removeValue(forKey: normalized)
+
+        savePreferences()
+        rebuildGroupedSessions()
+        notifyChanged()
+        return conversationsToClean
     }
 
     func setCollapsedWorkspacePaths(_ paths: Set<String>) {
@@ -582,9 +677,27 @@ final class SessionStore {
     // MARK: - Private
 
     private func addCustomWorkspaceInternal(_ normalized: String) {
+        preferences.hiddenWorkspaces.remove(normalized)
+        preferences.workspacePathAliases.removeValue(forKey: normalized)
         if !preferences.customWorkspaces.contains(normalized) {
             preferences.customWorkspaces.append(normalized)
         }
+    }
+
+    private func resolveWorkspaceAlias(_ rawPath: String?) -> String? {
+        guard let rawPath, var current = AgyDataService.normalizeWorkspacePath(rawPath) else {
+            return nil
+        }
+        var visited: Set<String> = [current]
+        for _ in 0..<8 {
+            guard let next = preferences.workspacePathAliases[current],
+                  let normalizedNext = AgyDataService.normalizeWorkspacePath(next),
+                  visited.insert(normalizedNext).inserted else {
+                break
+            }
+            current = normalizedNext
+        }
+        return current
     }
 
     private func readSharedOverrides() -> [String: [String: Any]] {
@@ -656,14 +769,15 @@ final class SessionStore {
             let localTitle = preferences.customTitles[conv.id]
             let title = (localTitle?.isEmpty == false ? localTitle! : (sharedTitle?.isEmpty == false ? sharedTitle! : conv.title))
 
+            let resolvedConvWorkspace = resolveWorkspaceAlias(conv.workspacePath)
             let wsOv = preferences.workspaceOverrides[conv.id] ?? (shared?["workspace_override"] as? String)
             let isOverridden: Bool
             let effectiveWorkspace: String?
             if let wsOv, !wsOv.isEmpty {
-                effectiveWorkspace = (wsOv == "__default__") ? nil : AgyDataService.normalizeWorkspacePath(wsOv)
+                effectiveWorkspace = (wsOv == "__default__") ? nil : resolveWorkspaceAlias(wsOv)
                 isOverridden = true
             } else {
-                effectiveWorkspace = conv.workspacePath
+                effectiveWorkspace = resolvedConvWorkspace
                 isOverridden = false
             }
 
@@ -675,7 +789,7 @@ final class SessionStore {
                     agyConversationId: conv.id,
                     title: title,
                     workspacePath: effectiveWorkspace,
-                    originalWorkspacePath: conv.workspacePath,
+                    originalWorkspacePath: resolvedConvWorkspace,
                     isWorkspaceOverridden: isOverridden,
                     isPinned: isPinned,
                     stepCount: conv.stepCount,
@@ -690,15 +804,22 @@ final class SessionStore {
         let archivedSessions = sessions.filter { $0.isArchived }
 
         var workspaceSet: Set<String> = []
-        for s in sessions {
+        for s in activeSessions {
             if let ws = s.workspacePath {
                 workspaceSet.insert(ws)
             }
         }
-        for ws in trustedWorkspaces {
-            workspaceSet.insert(ws)
+        for s in archivedSessions {
+            if let ws = s.workspacePath, !preferences.hiddenWorkspaces.contains(ws) {
+                workspaceSet.insert(ws)
+            }
         }
-        for ws in preferences.customWorkspaces {
+        for ws in trustedWorkspaces {
+            if let resolved = resolveWorkspaceAlias(ws), !preferences.hiddenWorkspaces.contains(resolved) {
+                workspaceSet.insert(resolved)
+            }
+        }
+        for ws in preferences.customWorkspaces where !preferences.hiddenWorkspaces.contains(ws) {
             workspaceSet.insert(ws)
         }
 

@@ -100,6 +100,86 @@ enum AccountService {
         return nil
     }
 
+    static func formatCLIVersionLabel(_ rawVersion: String?) -> String {
+        guard let rawVersion else { return "Antigravity CLI 未检测到" }
+        let firstLine = rawVersion
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? ""
+        guard !firstLine.isEmpty else { return "Antigravity CLI 未检测到" }
+
+        let token = firstLine.split(separator: " ").last.map(String.init) ?? firstLine
+        let cleaned = token.hasPrefix("v") || token.hasPrefix("V")
+            ? String(token.dropFirst())
+            : token
+        guard !cleaned.isEmpty else { return "Antigravity CLI 未检测到" }
+        return "Antigravity CLI v\(cleaned)"
+    }
+
+    static func resolveCLIVersion() -> String? {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        let candidates = [
+            "\(home)/.local/bin/agy",
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+        ]
+        guard let agyPath = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) else {
+            return nil
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: agyPath)
+        process.arguments = ["--version"]
+
+        var env = ProcessInfo.processInfo.environment
+        let localBin = "\(home)/.local/bin"
+        let currentPath = env["PATH"] ?? ""
+        if currentPath.isEmpty {
+            env["PATH"] = "\(localBin):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        } else if !currentPath.split(separator: ":").contains(Substring(localBin)) {
+            env["PATH"] = "\(localBin):\(currentPath)"
+        }
+        process.environment = env
+
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+
+        let sem = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            sem.signal()
+        }
+
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+
+        var collectedData = Data()
+        let readGroup = DispatchGroup()
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            collectedData = pipe.fileHandleForReading.readDataToEndOfFile()
+            readGroup.leave()
+        }
+
+        let timedOut = (sem.wait(timeout: .now() + 5.0) == .timedOut)
+        if timedOut {
+            process.terminate()
+            _ = sem.wait(timeout: .now() + 1.0)
+        }
+        _ = readGroup.wait(timeout: .now() + 1.0)
+
+        guard !timedOut, process.terminationStatus == 0 else { return nil }
+        let output = String(decoding: collectedData, as: UTF8.self)
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
+        return output
+    }
+
     private static func readLogSample(atPath path: String) -> String? {
         guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
         defer { try? fh.close() }

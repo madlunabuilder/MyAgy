@@ -90,4 +90,33 @@ enum AgyConversationCleaner {
             }
         }
     }
+
+    static func deleteMany(
+        conversationIds: [String],
+        completion: @escaping (_ failed: [(id: String, output: String)]) -> Void
+    ) {
+        guard !conversationIds.isEmpty else {
+            DispatchQueue.main.async {
+                completion([])
+            }
+            return
+        }
+
+        func runNext(index: Int, failed: [(id: String, output: String)]) {
+            guard index < conversationIds.count else {
+                completion(failed)
+                return
+            }
+            let cid = conversationIds[index]
+            delete(conversationId: cid) { ok, output in
+                var nextFailed = failed
+                if !ok {
+                    nextFailed.append((id: cid, output: output))
+                }
+                runNext(index: index + 1, failed: nextFailed)
+            }
+        }
+
+        runNext(index: 0, failed: [])
+    }
 }

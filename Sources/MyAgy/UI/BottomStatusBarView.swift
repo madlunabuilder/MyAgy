@@ -3,10 +3,18 @@ import AppKit
 final class BottomStatusBarView: NSView {
     private let topBorder = NSView()
     private let infoLabel = NSTextField(labelWithString: "")
+    private let metricsLabel = NSTextField(labelWithString: "")
 
     private var currentTheme: AppTheme = ThemeID.claudeCode.theme
     private var alignmentTimer: Timer?
     private var minuteTimer: Timer?
+    private var initialMetricsTimer: Timer?
+    private var metricsTimer: Timer?
+
+    private let metricsQueue = DispatchQueue(label: "com.myagy.system-monitor", qos: .utility)
+    private let systemMonitor = SystemMonitorService()
+    private var latestMetrics: SystemMetricsSnapshot?
+    private var isSamplingMetrics = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -27,6 +35,7 @@ final class BottomStatusBarView: NSView {
         if window != nil {
             refresh()
             startMinuteAlignedTimer()
+            startMetricsTimers()
         } else {
             stopTimers()
         }
@@ -37,6 +46,7 @@ final class BottomStatusBarView: NSView {
         layer?.backgroundColor = theme.headerBackground.cgColor
         topBorder.layer?.backgroundColor = theme.borderColor.cgColor
         refresh()
+        renderMetrics()
     }
 
     func refresh() {
@@ -80,9 +90,17 @@ final class BottomStatusBarView: NSView {
 
         infoLabel.translatesAutoresizingMaskIntoConstraints = false
         infoLabel.lineBreakMode = .byTruncatingTail
+        infoLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        metricsLabel.translatesAutoresizingMaskIntoConstraints = false
+        metricsLabel.alignment = .right
+        metricsLabel.lineBreakMode = .byTruncatingHead
+        metricsLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        metricsLabel.setContentHuggingPriority(.required, for: .horizontal)
 
         addSubview(topBorder)
         addSubview(infoLabel)
+        addSubview(metricsLabel)
 
         NSLayoutConstraint.activate([
             topBorder.topAnchor.constraint(equalTo: topAnchor),
@@ -91,15 +109,109 @@ final class BottomStatusBarView: NSView {
             topBorder.heightAnchor.constraint(equalToConstant: 1),
 
             infoLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            infoLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -12),
+            infoLabel.trailingAnchor.constraint(lessThanOrEqualTo: metricsLabel.leadingAnchor, constant: -12),
             infoLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            metricsLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            metricsLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
 
         applyTheme(currentTheme)
     }
 
+    private func renderMetrics() {
+        let regularFont = AppFonts.uiMonoDigit(11, weight: .regular)
+        let semiboldFont = AppFonts.uiMonoDigit(11, weight: .semibold)
+
+        let labelAttrs: [NSAttributedString.Key: Any] = [
+            .font: regularFont,
+            .foregroundColor: currentTheme.secondaryText,
+        ]
+        let separatorAttrs: [NSAttributedString.Key: Any] = [
+            .font: regularFont,
+            .foregroundColor: currentTheme.secondaryText.withAlphaComponent(0.55),
+        ]
+        let valueAttrs: [NSAttributedString.Key: Any] = [
+            .font: semiboldFont,
+            .foregroundColor: currentTheme.primaryText,
+        ]
+        let warnValueAttrs: [NSAttributedString.Key: Any] = [
+            .font: semiboldFont,
+            .foregroundColor: currentTheme.accentColor,
+        ]
+
+        let attr = NSMutableAttributedString()
+        if let snapshot = latestMetrics {
+            let cpuValue = SystemMonitorService.formatCPU(snapshot.cpuUsagePercent)
+            let memValue = SystemMonitorService.formatMemory(
+                usedBytes: snapshot.memoryUsedBytes,
+                totalBytes: snapshot.memoryTotalBytes
+            )
+            let tempValue = SystemMonitorService.formatTemperature(snapshot.temperatureCelsius)
+
+            attr.append(NSAttributedString(string: "CPU ", attributes: labelAttrs))
+            attr.append(NSAttributedString(string: cpuValue, attributes: snapshot.hasHighCPU ? warnValueAttrs : valueAttrs))
+            attr.append(NSAttributedString(string: " | ", attributes: separatorAttrs))
+            attr.append(NSAttributedString(string: "内存 ", attributes: labelAttrs))
+            attr.append(NSAttributedString(string: memValue, attributes: snapshot.hasHighMemory ? warnValueAttrs : valueAttrs))
+            attr.append(NSAttributedString(string: " | ", attributes: separatorAttrs))
+            attr.append(NSAttributedString(string: tempValue, attributes: snapshot.hasHighTemperature ? warnValueAttrs : valueAttrs))
+
+            metricsLabel.toolTip = SystemMonitorService.formatTooltip(snapshot)
+        } else {
+            attr.append(NSAttributedString(string: "CPU --% | 内存 -- | --°C", attributes: labelAttrs))
+            metricsLabel.toolTip = "正在读取系统状态…"
+        }
+        metricsLabel.attributedStringValue = attr
+    }
+
+    private func triggerMetricsSample() {
+        guard !isSamplingMetrics else { return }
+        isSamplingMetrics = true
+
+        let monitor = systemMonitor
+        metricsQueue.async { [weak self] in
+            let snapshot = monitor.sample()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.isSamplingMetrics = false
+                self.latestMetrics = snapshot
+                self.renderMetrics()
+            }
+        }
+    }
+
+    private func startMetricsTimers() {
+        stopMetricsTimers()
+
+        // First call establishes CPU tick baseline + populates memory & temperature immediately.
+        triggerMetricsSample()
+
+        // Follow up briefly so CPU% shows a real delta right away rather than waiting 3s.
+        let initial = Timer(timeInterval: 0.35, repeats: false) { [weak self] _ in
+            self?.triggerMetricsSample()
+        }
+        initial.tolerance = 0.05
+        RunLoop.main.add(initial, forMode: .common)
+        initialMetricsTimer = initial
+
+        let repeating = Timer(timeInterval: 3.0, repeats: true) { [weak self] _ in
+            self?.triggerMetricsSample()
+        }
+        repeating.tolerance = 0.5
+        RunLoop.main.add(repeating, forMode: .common)
+        metricsTimer = repeating
+    }
+
+    private func stopMetricsTimers() {
+        initialMetricsTimer?.invalidate()
+        initialMetricsTimer = nil
+        metricsTimer?.invalidate()
+        metricsTimer = nil
+    }
+
     private func startMinuteAlignedTimer() {
-        stopTimers()
+        stopClockTimers()
 
         let now = Date()
         let secondsIntoMinute = now.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 60.0)
@@ -121,10 +233,15 @@ final class BottomStatusBarView: NSView {
         alignmentTimer = oneShot
     }
 
-    private func stopTimers() {
+    private func stopClockTimers() {
         alignmentTimer?.invalidate()
         alignmentTimer = nil
         minuteTimer?.invalidate()
         minuteTimer = nil
+    }
+
+    private func stopTimers() {
+        stopClockTimers()
+        stopMetricsTimers()
     }
 }
