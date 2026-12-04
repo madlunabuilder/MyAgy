@@ -192,6 +192,9 @@ final class SidebarViewController: NSViewController,
         reloadOutlinePreservingExpansion()
         reloadArchiveOutlinePreservingExpansion()
         defaultTableView.reloadData()
+        updateRowViewsTheme(outlineView, theme: theme)
+        updateRowViewsTheme(archiveOutlineView, theme: theme)
+        updateRowViewsTheme(defaultTableView, theme: theme)
         syncSelection()
     }
 
@@ -528,10 +531,11 @@ final class SidebarViewController: NSViewController,
         outlineView.addTableColumn(col)
         outlineView.outlineTableColumn = col
         outlineView.headerView = nil
+        outlineView.style = .plain
         outlineView.backgroundColor = .clear
         outlineView.indentationPerLevel = 10
         outlineView.intercellSpacing = NSSize(width: 0, height: 2)
-        outlineView.selectionHighlightStyle = .regular
+        outlineView.selectionHighlightStyle = .none
         outlineView.dataSource = self
         outlineView.delegate = self
 
@@ -619,10 +623,11 @@ final class SidebarViewController: NSViewController,
         col.resizingMask = .autoresizingMask
         defaultTableView.addTableColumn(col)
         defaultTableView.headerView = nil
+        defaultTableView.style = .plain
         defaultTableView.backgroundColor = .clear
         defaultTableView.rowHeight = 30
         defaultTableView.intercellSpacing = NSSize(width: 0, height: 2)
-        defaultTableView.selectionHighlightStyle = .regular
+        defaultTableView.selectionHighlightStyle = .none
         defaultTableView.dataSource = self
         defaultTableView.delegate = self
 
@@ -704,10 +709,11 @@ final class SidebarViewController: NSViewController,
         archiveOutlineView.addTableColumn(col)
         archiveOutlineView.outlineTableColumn = col
         archiveOutlineView.headerView = nil
+        archiveOutlineView.style = .plain
         archiveOutlineView.backgroundColor = .clear
         archiveOutlineView.indentationPerLevel = 10
         archiveOutlineView.intercellSpacing = NSSize(width: 0, height: 2)
-        archiveOutlineView.selectionHighlightStyle = .regular
+        archiveOutlineView.selectionHighlightStyle = .none
         archiveOutlineView.dataSource = self
         archiveOutlineView.delegate = self
         archiveOutlineView.registerForDraggedTypes([Self.archiveDragType])
@@ -831,6 +837,12 @@ final class SidebarViewController: NSViewController,
     }
 
     // MARK: - Helpers
+
+    private func updateRowViewsTheme(_ tableView: NSTableView, theme: AppTheme) {
+        tableView.enumerateAvailableRowViews { rowView, _ in
+            (rowView as? ThemedSidebarRowView)?.applyTheme(theme)
+        }
+    }
 
     private func reloadOutlinePreservingExpansion() {
         isRestoringExpansion = true
@@ -1085,6 +1097,12 @@ final class SidebarViewController: NSViewController,
         }
     }
 
+    func outlineView(_ outlineView: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {
+        let rowView = ThemedSidebarRowView()
+        rowView.applyTheme(currentTheme)
+        return rowView
+    }
+
     func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
         if outlineView === archiveOutlineView {
             if let folderNode = item as? ArchiveFolderOutlineItem {
@@ -1220,6 +1238,12 @@ final class SidebarViewController: NSViewController,
 
     func numberOfRows(in tableView: NSTableView) -> Int {
         defaultSessions.count
+    }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        let rowView = ThemedSidebarRowView()
+        rowView.applyTheme(currentTheme)
+        return rowView
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -1990,6 +2014,57 @@ private final class SessionStatusIconView: NSView {
             imageView.image = NSImage(systemSymbolName: "exclamationmark.circle.fill", accessibilityDescription: activity.label)
             imageView.contentTintColor = theme.exitedColor
         }
+    }
+}
+
+private final class ThemedSidebarRowView: NSTableRowView {
+    private var theme: AppTheme = ThemeID.claudeCode.theme
+
+    override var selectionHighlightStyle: NSTableView.SelectionHighlightStyle {
+        get { .none }
+        set { }
+    }
+
+    override var isSelected: Bool {
+        didSet {
+            if oldValue != isSelected {
+                needsDisplay = true
+            }
+        }
+    }
+
+    override var isEmphasized: Bool {
+        get { false }
+        set { }
+    }
+
+    override var interiorBackgroundStyle: NSView.BackgroundStyle {
+        .normal
+    }
+
+    func applyTheme(_ theme: AppTheme) {
+        self.theme = theme
+        needsDisplay = true
+    }
+
+    override func drawSelection(in dirtyRect: NSRect) {
+        // Handled by drawBackground(in:) so macOS never paints a system white/gray highlight.
+    }
+
+    override func drawBackground(in dirtyRect: NSRect) {
+        guard isSelected else { return }
+        let pillRect = bounds.insetBy(dx: 3, dy: 1)
+        guard pillRect.width > 2, pillRect.height > 2 else { return }
+
+        let fillPath = NSBezierPath(roundedRect: pillRect, xRadius: 6, yRadius: 6)
+        theme.sidebarSelectionBackground.setFill()
+        fillPath.fill()
+
+        let strokeRect = pillRect.insetBy(dx: 0.4, dy: 0.4)
+        let strokePath = NSBezierPath(roundedRect: strokeRect, xRadius: 5.6, yRadius: 5.6)
+        strokePath.lineWidth = 0.8
+        theme.sidebarSelectionBorder.setStroke()
+        strokePath.stroke()
     }
 }
 
