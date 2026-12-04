@@ -69,7 +69,7 @@ enum SelfTestRunner {
             return 1
         }
 
-        // 2. Test Theme Switching, Font Size, Preset Mode, Rename & Persistence
+        // 2. Test Theme Switching, Font Size, Preset Mode, Collapse Persistence & Rename
         for themeId in ThemeID.allCases {
             store.setTheme(themeId)
             guard store.currentTheme.id == themeId else {
@@ -77,20 +77,31 @@ enum SelfTestRunner {
                 return 1
             }
         }
-        store.setTheme(.tokyoNight)
-        store.setBarStyle("compact")
+        guard let legacyDecoded = try? JSONDecoder().decode(ThemeID.self, from: Data("\"Tokyo Night\"".utf8)),
+              legacyDecoded == .claudeCode else {
+            fputs("FAIL: legacy ThemeID decode fallback mismatch\n", stderr)
+            return 1
+        }
+        store.setTheme(.claudeCode)
         store.adjustFontSize(2)
         store.setUIFontFamily("Menlo")
         store.adjustUIFontSize(2)
         store.setTerminalFontFamily("Menlo")
+        store.setCollapsedWorkspacePaths(["/tmp/proj-alpha"])
+        store.setCollapsedArchiveFolderIds(["folder-1"])
+        store.setDefaultCardCollapsed(true)
+        store.setArchiveCardCollapsed(false)
         store.renameSession(id: "22222222-2222-2222-2222-222222222222", newTitle: "自定义默认名称")
         store.togglePin(id: "22222222-2222-2222-2222-222222222222")
 
         let reloaded = SessionStore(dataDirectoryOverride: dataDir.path, agyDirectoryOverride: agyDir.path)
         reloaded.load()
-        guard reloaded.currentTheme.id == .tokyoNight,
-              reloaded.barStyle == "compact",
+        guard reloaded.currentTheme.id == .claudeCode,
               reloaded.terminalFontSize == 15,
+              reloaded.collapsedWorkspacePaths == ["/tmp/proj-alpha"],
+              reloaded.collapsedArchiveFolderIds == ["folder-1"],
+              reloaded.isDefaultCardCollapsed == true,
+              reloaded.isArchiveCardCollapsed == false,
               reloaded.defaultWorkspaceSessions.first?.title == "自定义默认名称",
               reloaded.defaultWorkspaceSessions.first?.isPinned == true else {
             fputs("FAIL: preferences persistence mismatch\n", stderr)

@@ -74,6 +74,13 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         splitViewController.addSplitViewItem(inspectorItem)
         window.contentViewController = containerController
 
+        sidebarController.restoreExpansionState(
+            collapsedWorkspaces: sessionStore.collapsedWorkspacePaths,
+            collapsedArchiveFolders: sessionStore.collapsedArchiveFolderIds,
+            defaultCardCollapsed: sessionStore.isDefaultCardCollapsed,
+            archiveCardCollapsed: sessionStore.isArchiveCardCollapsed
+        )
+
         wireCallbacks()
         syncInspectorStateFromStore()
         applyCurrentAppearance()
@@ -157,7 +164,9 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         explicitlyHibernatedIds.remove(created.id)
         metricsStore.selectedSessionId = nil
         metricsStore.selectedSessionTitle = created.title
-        if workspacePath == nil {
+        if let workspacePath {
+            sidebarController.revealWorkspace(workspacePath)
+        } else {
             sidebarController.revealDefaultWorkspace()
         }
         refreshAllUI(wakeSelectedIfNeeded: true)
@@ -258,6 +267,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
     func sidebarDidRequestArchiveSession(_ id: String, folderId: String?) {
         sessionStore.archiveSession(id: id, folderId: folderId)
         sidebarController.revealArchive()
+        sidebarController.revealArchiveFolder(folderId)
         refreshAllUI(wakeSelectedIfNeeded: false)
     }
 
@@ -279,6 +289,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
                     self.sessionStore.archiveSession(id: sid, folderId: folder.id)
                 }
                 self.sidebarController.revealArchive()
+                self.sidebarController.revealArchiveFolder(folder.id)
                 self.refreshAllUI(wakeSelectedIfNeeded: false)
             }
         }
@@ -323,6 +334,22 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         } else {
             handleConfirm(alert.runModal())
         }
+    }
+
+    func sidebarDidChangeCollapsedWorkspaces(_ paths: Set<String>) {
+        sessionStore.setCollapsedWorkspacePaths(paths)
+    }
+
+    func sidebarDidChangeCollapsedArchiveFolders(_ folderIds: Set<String>) {
+        sessionStore.setCollapsedArchiveFolderIds(folderIds)
+    }
+
+    func sidebarDidChangeDefaultCardCollapsed(_ collapsed: Bool) {
+        sessionStore.setDefaultCardCollapsed(collapsed)
+    }
+
+    func sidebarDidChangeArchiveCardCollapsed(_ collapsed: Bool) {
+        sessionStore.setArchiveCardCollapsed(collapsed)
     }
 
     func sidebarDidRequestRefreshSessions() {
@@ -408,11 +435,6 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
             self.syncInspectorStateFromStore()
             self.applyCurrentAppearance()
         }
-        inspectorState.onSetBarStyle = { [weak self] style in
-            guard let self else { return }
-            self.sessionStore.setBarStyle(style)
-            self.syncInspectorStateFromStore()
-        }
         inspectorState.onSelectTheme = { [weak self] themeId in
             guard let self else { return }
             self.sessionStore.setTheme(themeId)
@@ -485,7 +507,6 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
 
     private func syncInspectorStateFromStore() {
         inspectorState.presetMode = sessionStore.presetMode
-        inspectorState.barStyle = sessionStore.barStyle
         inspectorState.selectedThemeId = sessionStore.selectedThemeId
         inspectorState.terminalFontSize = sessionStore.terminalFontSize
         inspectorState.uiFontFamily = sessionStore.uiFontFamily
@@ -498,6 +519,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         AppFonts.uiFamily = isDefaultPreset ? "" : sessionStore.uiFontFamily
         AppFonts.uiSize = isDefaultPreset ? 13 : sessionStore.uiFontSize
         let effectiveTerminalFamily = isDefaultPreset ? "" : sessionStore.terminalFontFamily
+        let effectiveTerminalSize = isDefaultPreset ? 13 : sessionStore.terminalFontSize
 
         let theme = sessionStore.currentTheme
         window?.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
@@ -508,7 +530,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         containerController.bottomBar.applyTheme(theme)
         terminalManager.updateAppearance(
             theme: theme,
-            fontSize: sessionStore.terminalFontSize,
+            fontSize: effectiveTerminalSize,
             presetMode: sessionStore.presetMode,
             fontFamily: effectiveTerminalFamily
         )

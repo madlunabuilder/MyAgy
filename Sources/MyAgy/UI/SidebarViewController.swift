@@ -16,6 +16,10 @@ protocol SidebarViewControllerDelegate: AnyObject {
     func sidebarDidRequestCreateArchiveFolder(assigningSessionId: String?)
     func sidebarDidRequestRenameArchiveFolder(_ folderId: String)
     func sidebarDidRequestDeleteArchiveFolder(_ folderId: String)
+    func sidebarDidChangeCollapsedWorkspaces(_ paths: Set<String>)
+    func sidebarDidChangeCollapsedArchiveFolders(_ folderIds: Set<String>)
+    func sidebarDidChangeDefaultCardCollapsed(_ collapsed: Bool)
+    func sidebarDidChangeArchiveCardCollapsed(_ collapsed: Bool)
     func sidebarDidRequestToggleInspector(_ tab: RightInspectorTab)
     func sidebarDidRequestRefreshSessions()
 }
@@ -28,8 +32,6 @@ final class SidebarViewController: NSViewController,
     weak var delegate: SidebarViewControllerDelegate?
 
     private static let archiveDragType = NSPasteboard.PasteboardType("com.myagy.archived-session")
-    private static let defaultCollapsedDefaultsKey = "MyAgy.defaultCardCollapsed"
-    private static let archiveCollapsedDefaultsKey = "MyAgy.archiveCardCollapsed"
     private static let headerIconConfig = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
 
     // Four framed sections
@@ -61,9 +63,9 @@ final class SidebarViewController: NSViewController,
 
     // Section 2: Workspaces + Sessions
     private let workspacesHeaderLabel = NSTextField(labelWithString: "工作区")
-    private let refreshWorkspacesButton = NSButton(frame: .zero)
-    private let addWorkspaceButton = NSButton(frame: .zero)
-    private let workspacesCollapseButton = NSButton(frame: .zero)
+    private let refreshWorkspacesButton = SidebarHeaderIconButton(frame: .zero)
+    private let addWorkspaceButton = SidebarHeaderIconButton(frame: .zero)
+    private let workspacesCollapseButton = SidebarHeaderIconButton(frame: .zero)
     private let workspacesDivider = NSView()
     private let outlineScrollView = NSScrollView()
     private let outlineView = NSOutlineView()
@@ -72,8 +74,8 @@ final class SidebarViewController: NSViewController,
     // Section 3: Default Workspace (Unbound Sessions)
     private let defaultHeaderLabel = NSTextField(labelWithString: "默认工作区")
     private let defaultHintLabel = NSTextField(labelWithString: "未绑定")
-    private let newDefaultSessionButton = NSButton(frame: .zero)
-    private let defaultCollapseButton = NSButton(frame: .zero)
+    private let newDefaultSessionButton = SidebarHeaderIconButton(frame: .zero)
+    private let defaultCollapseButton = SidebarHeaderIconButton(frame: .zero)
     private let defaultDivider = NSView()
     private let defaultScrollView = NSScrollView()
     private let defaultTableView = NSTableView()
@@ -82,8 +84,8 @@ final class SidebarViewController: NSViewController,
     // Section 4: Archive (Collapsible + Virtual Folders)
     private let archiveHeaderLabel = NSTextField(labelWithString: "归档")
     private let archiveCountLabel = NSTextField(labelWithString: "(0)")
-    private let newArchiveFolderButton = NSButton(frame: .zero)
-    private let archiveCollapseButton = NSButton(frame: .zero)
+    private let newArchiveFolderButton = SidebarHeaderIconButton(frame: .zero)
+    private let archiveCollapseButton = SidebarHeaderIconButton(frame: .zero)
     private let archiveDivider = NSView()
     private let archiveScrollView = NSScrollView()
     private let archiveOutlineView = NSOutlineView()
@@ -121,6 +123,7 @@ final class SidebarViewController: NSViewController,
     private var archiveSessionNodeCache: [String: SessionOutlineItem] = [:]
     private var collapsedArchiveFolderIds: Set<String> = []
     private var isProgrammaticSelection = false
+    private var isRestoringExpansion = false
 
     private enum ContextTarget {
         case workspace(WorkspaceGroup)
@@ -165,23 +168,23 @@ final class SidebarViewController: NSViewController,
         themeNavButton.applyTheme(theme, isActive: activeInspectorTab == .appearance)
 
         workspacesHeaderLabel.textColor = theme.primaryText
-        refreshWorkspacesButton.contentTintColor = theme.secondaryText
-        addWorkspaceButton.contentTintColor = theme.accentColor
-        workspacesCollapseButton.contentTintColor = theme.secondaryText
+        refreshWorkspacesButton.applyTheme(theme)
+        addWorkspaceButton.applyTheme(theme)
+        workspacesCollapseButton.applyTheme(theme)
         workspacesDivider.layer?.backgroundColor = theme.borderColor.cgColor
         outlineEmptyLabel.textColor = theme.secondaryText
 
         defaultHeaderLabel.textColor = theme.primaryText
         defaultHintLabel.textColor = theme.secondaryText
-        newDefaultSessionButton.contentTintColor = theme.accentColor
-        defaultCollapseButton.contentTintColor = theme.secondaryText
+        newDefaultSessionButton.applyTheme(theme)
+        defaultCollapseButton.applyTheme(theme)
         defaultDivider.layer?.backgroundColor = theme.borderColor.cgColor
         defaultEmptyLabel.textColor = theme.secondaryText
 
         archiveHeaderLabel.textColor = theme.primaryText
         archiveCountLabel.textColor = theme.secondaryText
-        newArchiveFolderButton.contentTintColor = theme.accentColor
-        archiveCollapseButton.contentTintColor = theme.secondaryText
+        newArchiveFolderButton.applyTheme(theme)
+        archiveCollapseButton.applyTheme(theme)
         archiveDivider.layer?.backgroundColor = theme.borderColor.cgColor
         archiveEmptyLabel.textColor = theme.secondaryText
 
@@ -266,15 +269,51 @@ final class SidebarViewController: NSViewController,
         syncSelection()
     }
 
+    func restoreExpansionState(
+        collapsedWorkspaces: Set<String>,
+        collapsedArchiveFolders: Set<String>,
+        defaultCardCollapsed: Bool,
+        archiveCardCollapsed: Bool
+    ) {
+        self.collapsedWorkspacePaths = collapsedWorkspaces
+        self.collapsedArchiveFolderIds = collapsedArchiveFolders
+        setDefaultCollapsed(defaultCardCollapsed, notify: false)
+        setArchiveCollapsed(archiveCardCollapsed, notify: false)
+    }
+
+    func revealWorkspace(_ path: String) {
+        if collapsedWorkspacePaths.remove(path) != nil {
+            if let node = workspaceNodeCache[path] {
+                isRestoringExpansion = true
+                outlineView.expandItem(node)
+                isRestoringExpansion = false
+            }
+            updateWorkspacesCollapseButton()
+            delegate?.sidebarDidChangeCollapsedWorkspaces(collapsedWorkspacePaths)
+        }
+    }
+
+    func revealArchiveFolder(_ folderId: String?) {
+        guard let folderId else { return }
+        if collapsedArchiveFolderIds.remove(folderId) != nil {
+            if let node = archiveFolderNodeCache[folderId] {
+                isRestoringExpansion = true
+                archiveOutlineView.expandItem(node)
+                isRestoringExpansion = false
+            }
+            delegate?.sidebarDidChangeCollapsedArchiveFolders(collapsedArchiveFolderIds)
+        }
+    }
+
     func revealDefaultWorkspace() {
         if isDefaultCollapsed {
-            setDefaultCollapsed(false)
+            setDefaultCollapsed(false, notify: true)
         }
     }
 
     func revealArchive() {
         if isArchiveCollapsed {
-            setArchiveCollapsed(false)
+            setArchiveCollapsed(false, notify: true)
         }
     }
 
@@ -359,10 +398,8 @@ final class SidebarViewController: NSViewController,
             archiveCard.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10),
         ])
 
-        let savedDefaultCollapsed = (UserDefaults.standard.object(forKey: Self.defaultCollapsedDefaultsKey) as? Bool) ?? false
-        setDefaultCollapsed(savedDefaultCollapsed, persist: false)
-        let savedArchiveCollapsed = (UserDefaults.standard.object(forKey: Self.archiveCollapsedDefaultsKey) as? Bool) ?? true
-        setArchiveCollapsed(savedArchiveCollapsed, persist: false)
+        setDefaultCollapsed(isDefaultCollapsed, notify: false)
+        setArchiveCollapsed(isArchiveCollapsed, notify: false)
     }
 
     private func setupActionsCard() {
@@ -728,10 +765,10 @@ final class SidebarViewController: NSViewController,
         ])
     }
 
-    private func setDefaultCollapsed(_ collapsed: Bool, persist: Bool = true) {
+    private func setDefaultCollapsed(_ collapsed: Bool, notify: Bool = true) {
         isDefaultCollapsed = collapsed
-        if persist {
-            UserDefaults.standard.set(collapsed, forKey: Self.defaultCollapsedDefaultsKey)
+        if notify {
+            delegate?.sidebarDidChangeDefaultCardCollapsed(collapsed)
         }
 
         if collapsed {
@@ -756,10 +793,10 @@ final class SidebarViewController: NSViewController,
         defaultEmptyLabel.isHidden = isDefaultCollapsed || !defaultSessions.isEmpty
     }
 
-    private func setArchiveCollapsed(_ collapsed: Bool, persist: Bool = true) {
+    private func setArchiveCollapsed(_ collapsed: Bool, notify: Bool = true) {
         isArchiveCollapsed = collapsed
-        if persist {
-            UserDefaults.standard.set(collapsed, forKey: Self.archiveCollapsedDefaultsKey)
+        if notify {
+            delegate?.sidebarDidChangeArchiveCardCollapsed(collapsed)
         }
 
         if collapsed {
@@ -796,6 +833,8 @@ final class SidebarViewController: NSViewController,
     // MARK: - Helpers
 
     private func reloadOutlinePreservingExpansion() {
+        isRestoringExpansion = true
+        defer { isRestoringExpansion = false }
         outlineView.reloadData()
         for node in workspaceNodes {
             if !collapsedWorkspacePaths.contains(node.group.path) {
@@ -806,6 +845,8 @@ final class SidebarViewController: NSViewController,
     }
 
     private func reloadArchiveOutlinePreservingExpansion() {
+        isRestoringExpansion = true
+        defer { isRestoringExpansion = false }
         archiveOutlineView.reloadData()
         for item in archiveRootNodes {
             if let folderNode = item as? ArchiveFolderOutlineItem,
@@ -982,11 +1023,16 @@ final class SidebarViewController: NSViewController,
             if let folderNode = item as? ArchiveFolderOutlineItem {
                 if outlineView.isItemExpanded(folderNode) {
                     collapsedArchiveFolderIds.insert(folderNode.group.folder.id)
+                    isRestoringExpansion = true
                     outlineView.collapseItem(folderNode)
+                    isRestoringExpansion = false
                 } else {
                     collapsedArchiveFolderIds.remove(folderNode.group.folder.id)
+                    isRestoringExpansion = true
                     outlineView.expandItem(folderNode)
+                    isRestoringExpansion = false
                 }
+                delegate?.sidebarDidChangeCollapsedArchiveFolders(collapsedArchiveFolderIds)
                 return false
             }
             return item is SessionOutlineItem
@@ -995,15 +1041,48 @@ final class SidebarViewController: NSViewController,
         if let groupNode = item as? WorkspaceOutlineItem {
             if outlineView.isItemExpanded(groupNode) {
                 collapsedWorkspacePaths.insert(groupNode.group.path)
+                isRestoringExpansion = true
                 outlineView.collapseItem(groupNode)
+                isRestoringExpansion = false
             } else {
                 collapsedWorkspacePaths.remove(groupNode.group.path)
+                isRestoringExpansion = true
                 outlineView.expandItem(groupNode)
+                isRestoringExpansion = false
             }
             updateWorkspacesCollapseButton()
+            delegate?.sidebarDidChangeCollapsedWorkspaces(collapsedWorkspacePaths)
             return false
         }
         return item is SessionOutlineItem
+    }
+
+    func outlineViewItemDidExpand(_ notification: Notification) {
+        guard !isRestoringExpansion else { return }
+        if let groupNode = notification.userInfo?["NSObject"] as? WorkspaceOutlineItem {
+            if collapsedWorkspacePaths.remove(groupNode.group.path) != nil {
+                updateWorkspacesCollapseButton()
+                delegate?.sidebarDidChangeCollapsedWorkspaces(collapsedWorkspacePaths)
+            }
+        } else if let folderNode = notification.userInfo?["NSObject"] as? ArchiveFolderOutlineItem {
+            if collapsedArchiveFolderIds.remove(folderNode.group.folder.id) != nil {
+                delegate?.sidebarDidChangeCollapsedArchiveFolders(collapsedArchiveFolderIds)
+            }
+        }
+    }
+
+    func outlineViewItemDidCollapse(_ notification: Notification) {
+        guard !isRestoringExpansion else { return }
+        if let groupNode = notification.userInfo?["NSObject"] as? WorkspaceOutlineItem {
+            if collapsedWorkspacePaths.insert(groupNode.group.path).inserted {
+                updateWorkspacesCollapseButton()
+                delegate?.sidebarDidChangeCollapsedWorkspaces(collapsedWorkspacePaths)
+            }
+        } else if let folderNode = notification.userInfo?["NSObject"] as? ArchiveFolderOutlineItem {
+            if collapsedArchiveFolderIds.insert(folderNode.group.folder.id).inserted {
+                delegate?.sidebarDidChangeCollapsedArchiveFolders(collapsedArchiveFolderIds)
+            }
+        }
     }
 
     func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
@@ -1335,6 +1414,7 @@ final class SidebarViewController: NSViewController,
 
     @objc private func handleToggleAllWorkspaceGroups() {
         let anyExpanded = workspaceNodes.contains { !collapsedWorkspacePaths.contains($0.group.path) }
+        isRestoringExpansion = true
         if anyExpanded {
             for node in workspaceNodes {
                 collapsedWorkspacePaths.insert(node.group.path)
@@ -1346,7 +1426,9 @@ final class SidebarViewController: NSViewController,
                 outlineView.expandItem(node)
             }
         }
+        isRestoringExpansion = false
         updateWorkspacesCollapseButton()
+        delegate?.sidebarDidChangeCollapsedWorkspaces(collapsedWorkspacePaths)
         syncSelection()
     }
 
@@ -1627,10 +1709,72 @@ private final class FramedCardView: NSView {
     }
 }
 
+private final class SidebarHeaderIconButton: NSButton {
+    private var theme: AppTheme = ThemeID.claudeCode.theme
+    private var isHovered = false
+    private var trackingAreaRef: NSTrackingArea?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 4
+        layer?.masksToBounds = true
+        isBordered = false
+        title = ""
+        imagePosition = .imageOnly
+        imageScaling = .scaleProportionallyDown
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        refreshColors()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        refreshColors()
+    }
+
+    func applyTheme(_ theme: AppTheme) {
+        self.theme = theme
+        refreshColors()
+    }
+
+    private func refreshColors() {
+        if isHovered {
+            contentTintColor = theme.primaryText
+            layer?.backgroundColor = theme.primaryText.withAlphaComponent(0.08).cgColor
+        } else {
+            contentTintColor = theme.secondaryText
+            layer?.backgroundColor = NSColor.clear.cgColor
+        }
+    }
+}
+
 private final class WorkspaceGroupCellView: NSTableCellView {
     private let folderLabel = NSTextField(labelWithString: "")
     private let countLabel = NSTextField(labelWithString: "")
-    private let addButton = NSButton(title: "+", target: nil, action: nil)
+    private let addButton = SidebarHeaderIconButton(frame: .zero)
     private var workspacePath: String = ""
     private var onAddSession: ((String) -> Void)?
 
@@ -1653,8 +1797,9 @@ private final class WorkspaceGroupCellView: NSTableCellView {
         countLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
 
         addButton.translatesAutoresizingMaskIntoConstraints = false
-        addButton.isBordered = false
-        addButton.font = AppFonts.ui(13.5, weight: .semibold)
+        let plusCfg = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .medium)
+        addButton.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "在此工作区新建 AI 会话")?
+            .withSymbolConfiguration(plusCfg)
         addButton.target = self
         addButton.action = #selector(handleAdd)
         addButton.toolTip = "在此工作区新建 AI 会话"
@@ -1671,9 +1816,10 @@ private final class WorkspaceGroupCellView: NSTableCellView {
             countLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
 
             addButton.leadingAnchor.constraint(greaterThanOrEqualTo: countLabel.trailingAnchor, constant: 4),
-            addButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            addButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -5),
             addButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            addButton.widthAnchor.constraint(equalToConstant: 20),
+            addButton.widthAnchor.constraint(equalToConstant: 18),
+            addButton.heightAnchor.constraint(equalToConstant: 18),
         ])
     }
 
@@ -1682,13 +1828,12 @@ private final class WorkspaceGroupCellView: NSTableCellView {
         self.onAddSession = onAdd
         folderLabel.font = AppFonts.ui(12, weight: .semibold)
         countLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
-        addButton.font = AppFonts.ui(13.5, weight: .semibold)
         folderLabel.stringValue = "📁 \(group.name)"
         folderLabel.textColor = theme.primaryText
         folderLabel.toolTip = group.displayPath
         countLabel.stringValue = "(\(group.sessions.count))"
         countLabel.textColor = theme.secondaryText
-        addButton.contentTintColor = theme.accentColor
+        addButton.applyTheme(theme)
     }
 
     @objc private func handleAdd() {

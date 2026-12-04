@@ -7,7 +7,6 @@ extension Notification.Name {
 private struct UserPreferences: Codable {
     var theme: ThemeID = .claudeCode
     var presetMode: String = "custom"
-    var barStyle: String = "full"
     var terminalFontSize: Int = 13
     var uiFontFamily: String = ""
     var uiFontSize: Int = 13
@@ -20,12 +19,17 @@ private struct UserPreferences: Codable {
     var archiveAssignments: [String: String] = [:]
     var customWorkspaces: [String] = []
     var workspaceOverrides: [String: String] = [:]
+    var collapsedWorkspacePaths: Set<String> = []
+    var collapsedArchiveFolderIds: Set<String> = []
+    var defaultCardCollapsed: Bool? = nil
+    var archiveCardCollapsed: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
-        case theme, presetMode, barStyle, terminalFontSize
+        case theme, presetMode, terminalFontSize
         case uiFontFamily, uiFontSize, terminalFontFamily
         case customTitles, pinnedIds, deletedIds, archivedIds, archiveFolders, archiveAssignments
         case customWorkspaces, workspaceOverrides
+        case collapsedWorkspacePaths, collapsedArchiveFolderIds, defaultCardCollapsed, archiveCardCollapsed
     }
 
     init() {}
@@ -34,7 +38,6 @@ private struct UserPreferences: Codable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         theme = (try? c.decode(ThemeID.self, forKey: .theme)) ?? .claudeCode
         presetMode = (try? c.decode(String.self, forKey: .presetMode)) ?? "custom"
-        barStyle = (try? c.decode(String.self, forKey: .barStyle)) ?? "full"
         terminalFontSize = (try? c.decode(Int.self, forKey: .terminalFontSize)) ?? 13
         uiFontFamily = (try? c.decode(String.self, forKey: .uiFontFamily)) ?? ""
         uiFontSize = max(11, min(16, (try? c.decode(Int.self, forKey: .uiFontSize)) ?? 13))
@@ -47,6 +50,10 @@ private struct UserPreferences: Codable {
         archiveAssignments = (try? c.decode([String: String].self, forKey: .archiveAssignments)) ?? [:]
         customWorkspaces = (try? c.decode([String].self, forKey: .customWorkspaces)) ?? []
         workspaceOverrides = (try? c.decode([String: String].self, forKey: .workspaceOverrides)) ?? [:]
+        collapsedWorkspacePaths = (try? c.decode(Set<String>.self, forKey: .collapsedWorkspacePaths)) ?? []
+        collapsedArchiveFolderIds = (try? c.decode(Set<String>.self, forKey: .collapsedArchiveFolderIds)) ?? []
+        defaultCardCollapsed = try? c.decodeIfPresent(Bool.self, forKey: .defaultCardCollapsed)
+        archiveCardCollapsed = try? c.decodeIfPresent(Bool.self, forKey: .archiveCardCollapsed)
     }
 }
 
@@ -75,8 +82,7 @@ final class SessionStore {
     }
 
     var currentTheme: AppTheme {
-        let effectiveId: ThemeID = (preferences.presetMode == "default") ? .basic : preferences.theme
-        return effectiveId.theme
+        preferences.theme.theme
     }
 
     var selectedThemeId: ThemeID {
@@ -87,8 +93,32 @@ final class SessionStore {
         preferences.presetMode
     }
 
-    var barStyle: String {
-        preferences.barStyle
+    var collapsedWorkspacePaths: Set<String> {
+        preferences.collapsedWorkspacePaths
+    }
+
+    var collapsedArchiveFolderIds: Set<String> {
+        preferences.collapsedArchiveFolderIds
+    }
+
+    var isDefaultCardCollapsed: Bool {
+        if let value = preferences.defaultCardCollapsed {
+            return value
+        }
+        if !isolatedMode, let legacy = UserDefaults.standard.object(forKey: "MyAgy.defaultCardCollapsed") as? Bool {
+            return legacy
+        }
+        return false
+    }
+
+    var isArchiveCardCollapsed: Bool {
+        if let value = preferences.archiveCardCollapsed {
+            return value
+        }
+        if !isolatedMode, let legacy = UserDefaults.standard.object(forKey: "MyAgy.archiveCardCollapsed") as? Bool {
+            return legacy
+        }
+        return true
     }
 
     var terminalFontSize: Int {
@@ -454,6 +484,9 @@ final class SessionStore {
             preferences.archiveAssignments.removeValue(forKey: key)
             changed = true
         }
+        if preferences.collapsedArchiveFolderIds.remove(id) != nil {
+            changed = true
+        }
         guard changed else { return }
         savePreferences()
         rebuildGroupedSessions()
@@ -471,9 +504,34 @@ final class SessionStore {
     func removeCustomWorkspace(path: String) {
         guard let normalized = AgyDataService.normalizeWorkspacePath(path) else { return }
         preferences.customWorkspaces.removeAll(where: { $0 == normalized })
+        preferences.collapsedWorkspacePaths.remove(normalized)
         savePreferences()
         rebuildGroupedSessions()
         notifyChanged()
+    }
+
+    func setCollapsedWorkspacePaths(_ paths: Set<String>) {
+        guard preferences.collapsedWorkspacePaths != paths else { return }
+        preferences.collapsedWorkspacePaths = paths
+        savePreferences()
+    }
+
+    func setCollapsedArchiveFolderIds(_ ids: Set<String>) {
+        guard preferences.collapsedArchiveFolderIds != ids else { return }
+        preferences.collapsedArchiveFolderIds = ids
+        savePreferences()
+    }
+
+    func setDefaultCardCollapsed(_ collapsed: Bool) {
+        guard preferences.defaultCardCollapsed != collapsed else { return }
+        preferences.defaultCardCollapsed = collapsed
+        savePreferences()
+    }
+
+    func setArchiveCardCollapsed(_ collapsed: Bool) {
+        guard preferences.archiveCardCollapsed != collapsed else { return }
+        preferences.archiveCardCollapsed = collapsed
+        savePreferences()
     }
 
     func setTheme(_ themeId: ThemeID) {
@@ -489,17 +547,10 @@ final class SessionStore {
         notifyChanged()
     }
 
-    func setBarStyle(_ style: String) {
-        guard ["full", "compact", "hidden"].contains(style) else { return }
-        preferences.presetMode = "custom"
-        preferences.barStyle = style
-        savePreferences()
-        notifyChanged()
-    }
-
     func adjustFontSize(_ delta: Int) {
         let next = max(9, min(28, preferences.terminalFontSize + delta))
         guard next != preferences.terminalFontSize else { return }
+        preferences.presetMode = "custom"
         preferences.terminalFontSize = next
         savePreferences()
         notifyChanged()

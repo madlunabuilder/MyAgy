@@ -3,9 +3,6 @@ import SwiftTerm
 
 enum ThemeID: String, Codable, CaseIterable {
     case claudeCode = "Claude Code"
-    case tokyoNight = "Tokyo Night"
-    case pro = "Pro"
-    case basic = "Basic"
 
     init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
@@ -13,12 +10,7 @@ enum ThemeID: String, Codable, CaseIterable {
         if let matched = ThemeID(rawValue: raw) {
             self = matched
         } else {
-            switch raw {
-            case "claudeWarm": self = .claudeCode
-            case "tokyoNight": self = .tokyoNight
-            case "paperLight": self = .basic
-            default: self = .claudeCode
-            }
+            self = .claudeCode
         }
     }
 
@@ -92,81 +84,6 @@ struct AppTheme: Equatable {
                     0xE8C4A8, 0xC98296, 0x5BA8A0, 0xADA79E,
                     0x7A756D, 0xD97757, 0x68CC7E, 0xE8BA6B,
                     0xE08363, 0xD99AAA, 0x73BFB7, 0xFAF9F5
-                )
-            )
-        case .tokyoNight:
-            return AppTheme(
-                id: .tokyoNight,
-                isDark: true,
-                sidebarBackground: hexNS(0x13141C),
-                cardBackground: hexNS(0x1C1E2D),
-                borderColor: hexNS(0x2E344E),
-                headerBackground: hexNS(0x16161E),
-                terminalBackground: hexNS(0x1A1B26),
-                terminalForeground: hexNS(0xC0CAF5),
-                primaryText: hexNS(0xC0CAF5),
-                secondaryText: hexNS(0x737DA2),
-                accentColor: hexNS(0x7AA2F7),
-                runningColor: hexNS(0x9ECE6A),
-                idleColor: hexNS(0x565F89),
-                exitedColor: hexNS(0xE0AF68),
-                caretColor: hexNS(0x7AA2F7),
-                selectionColor: hexNS(0x33467C, alpha: 0.78),
-                ansiColors: makeAnsi(
-                    0x15161E, 0xF7768E, 0x9ECE6A, 0xE0AF68,
-                    0x7AA2F7, 0xBB9AF7, 0x7DCFFF, 0xA9B1D6,
-                    0x414868, 0xF7768E, 0x9ECE6A, 0xE0AF68,
-                    0x7AA2F7, 0xBB9AF7, 0x7DCFFF, 0xC0CAF5
-                )
-            )
-        case .pro:
-            return AppTheme(
-                id: .pro,
-                isDark: true,
-                sidebarBackground: hexNS(0x111111),
-                cardBackground: hexNS(0x1C1C1E),
-                borderColor: hexNS(0x323236),
-                headerBackground: hexNS(0x141414),
-                terminalBackground: hexNS(0x000000),
-                terminalForeground: hexNS(0xF2F2F2),
-                primaryText: hexNS(0xF2F2F2),
-                secondaryText: hexNS(0x9A9AA0),
-                accentColor: hexNS(0xD97757),
-                runningColor: hexNS(0x4EBA65),
-                idleColor: hexNS(0x6E6E73),
-                exitedColor: hexNS(0xD9A45B),
-                caretColor: hexNS(0x808080),
-                selectionColor: hexNS(0x333338, alpha: 0.85),
-                ansiColors: makeAnsi(
-                    0x000000, 0x990000, 0x00A600, 0x999900,
-                    0x2066B2, 0xB200B2, 0x00A6B2, 0xBFBFBF,
-                    0x666666, 0xE50000, 0x00D900, 0xE5E500,
-                    0x3B8EEA, 0xE500E5, 0x00E5E5, 0xE5E5E5
-                )
-            )
-        case .basic:
-            return AppTheme(
-                id: .basic,
-                isDark: false,
-                sidebarBackground: hexNS(0xF2F0EC),
-                cardBackground: hexNS(0xFFFFFF),
-                borderColor: hexNS(0xDCD8D0),
-                headerBackground: hexNS(0xF7F5F0),
-                terminalBackground: hexNS(0xFFFFFF),
-                terminalForeground: hexNS(0x1D1C1A),
-                primaryText: hexNS(0x1D1C1A),
-                secondaryText: hexNS(0x6E6A63),
-                accentColor: hexNS(0xC96442),
-                runningColor: hexNS(0x2E8540),
-                idleColor: hexNS(0x9A948A),
-                exitedColor: hexNS(0xB87514),
-                caretColor: hexNS(0x7F7F7F),
-                selectionColor: hexNS(0xDCE8F8, alpha: 0.90),
-                ansiColors: makeAnsi(
-                    0x1D1C1A, 0xC63B32, 0x2E7D32, 0x9C6500,
-                    0x2563EB, 0x8E3B9E, 0x0E7490, 0x6E6A63,
-                    0x57534E, 0xDC2626, 0x16A34A, 0xB45309,
-                    0x1D4ED8, 0x9333EA, 0x0891B2, 0x1C1917
                 )
             )
         }

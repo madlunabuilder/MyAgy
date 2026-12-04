@@ -9,7 +9,6 @@ enum RightInspectorTab: Equatable {
 final class RightInspectorState: ObservableObject {
     @Published var activeTab: RightInspectorTab = .tokens
     @Published var presetMode: String = "custom"
-    @Published var barStyle: String = "full"
     @Published var selectedThemeId: ThemeID = .claudeCode
     @Published var terminalFontSize: Int = 13
     @Published var uiFontFamily: String = ""
@@ -23,7 +22,6 @@ final class RightInspectorState: ObservableObject {
 
     var onClose: (() -> Void)?
     var onSetPresetMode: ((String) -> Void)?
-    var onSetBarStyle: ((String) -> Void)?
     var onSelectTheme: ((ThemeID) -> Void)?
     var onAdjustFontSize: ((Int) -> Void)?
     var onSetUIFontFamily: ((String) -> Void)?
@@ -821,109 +819,91 @@ private struct PanelSectionCard<Content: View>: View {
     }
 }
 
-private struct ModeChoiceCard: View {
-    let icon: String
-    let title: String
-    let subtitle: String
-    let isSelected: Bool
-    let onTap: () -> Void
-    @State private var isHovered = false
+private struct CompactPresetModeControl: View {
+    let isCustomMode: Bool
+    let onSelectMode: (String) -> Void
 
     var body: some View {
-        Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    HStack(spacing: 6) {
-                        Image(systemName: icon)
-                            .font(PanelTheme.sys(size: 12.5, weight: .medium))
-                            .foregroundColor(isSelected ? PanelTheme.accent : PanelTheme.text2)
-                        Text(title)
-                            .font(PanelTheme.sys(size: 12.5, weight: .semibold))
-                            .foregroundColor(PanelTheme.text)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    Circle()
-                        .fill(isSelected ? PanelTheme.accent : Color.clear)
-                        .frame(width: 10, height: 10)
-                        .overlay(
-                            Circle()
-                                .strokeBorder(isSelected ? PanelTheme.accent : PanelTheme.border, lineWidth: 1.5)
-                        )
-                }
+        let rowPadH: CGFloat = 12
+        let rowPadV: CGFloat = 7
+        let pillRadius: CGFloat = 7
+        let borderWidth: CGFloat = 1
 
-                Text(subtitle)
-                    .font(PanelTheme.sys(size: 11))
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Text("总控模式")
+                    .font(PanelTheme.sys(size: 12, weight: .medium))
                     .foregroundColor(PanelTheme.text2)
-                    .lineLimit(1)
+
+                Spacer()
+
+                HStack(spacing: 2) {
+                    modePill(
+                        icon: "slider.horizontal.3",
+                        title: "定制配置",
+                        selected: isCustomMode,
+                        mode: "custom"
+                    )
+                    modePill(
+                        icon: "arrow.counterclockwise",
+                        title: "默认外观",
+                        selected: !isCustomMode,
+                        mode: "default"
+                    )
+                }
+                .padding(2)
+                .background(
+                    RoundedRectangle(cornerRadius: pillRadius, style: .continuous)
+                        .fill(PanelTheme.bg)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: pillRadius, style: .continuous)
+                        .strokeBorder(PanelTheme.border, lineWidth: 0.8)
+                )
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, minHeight: 62, alignment: .leading)
+            .padding(.horizontal, rowPadH)
+            .padding(.vertical, rowPadV)
             .background(
                 RoundedRectangle(cornerRadius: PanelTheme.cardRadius, style: .continuous)
-                    .fill(isHovered && !isSelected ? PanelTheme.hover : PanelTheme.surface)
+                    .fill(PanelTheme.surface)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: PanelTheme.cardRadius, style: .continuous)
-                    .strokeBorder(isSelected ? PanelTheme.accent : PanelTheme.border, lineWidth: isSelected ? 1.5 : 1)
+                    .strokeBorder(PanelTheme.border, lineWidth: borderWidth)
             )
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-    }
-}
 
-private struct BarStyleThumbnailCard: View {
-    let styleId: String
-    let label: String
-    let isSelected: Bool
-    let ns: Namespace.ID
-    let onTap: () -> Void
-
-    var body: some View {
-        Button(action: onTap) {
-            VStack(spacing: 6) {
-                ZStack(alignment: .bottomLeading) {
-                    RoundedRectangle(cornerRadius: PanelTheme.innerRadius, style: .continuous)
-                        .fill(PanelTheme.bg)
-                        .frame(height: 52)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: PanelTheme.innerRadius, style: .continuous)
-                                .strokeBorder(PanelTheme.border, lineWidth: 1)
-                        )
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 3) {
-                            RoundedRectangle(cornerRadius: 1).fill(PanelTheme.text3.opacity(0.45)).frame(width: 34, height: 3)
-                            RoundedRectangle(cornerRadius: 1).fill(PanelTheme.text3.opacity(0.25)).frame(width: 20, height: 3)
-                        }
-                        .padding(.bottom, styleId == "hidden" ? 8 : 6)
-
-                        if styleId == "full" {
-                            RoundedRectangle(cornerRadius: 1).fill(PanelTheme.accent).frame(maxWidth: .infinity, maxHeight: 2.5)
-                            RoundedRectangle(cornerRadius: 1).fill(PanelTheme.text2.opacity(0.55)).frame(width: 68, height: 2.5)
-                        } else if styleId == "compact" {
-                            RoundedRectangle(cornerRadius: 1).fill(PanelTheme.accent).frame(maxWidth: .infinity, maxHeight: 2.5)
-                        } else {
-                            RoundedRectangle(cornerRadius: 1).fill(PanelTheme.text3.opacity(0.6)).frame(width: 5, height: 9)
-                        }
-                    }
-                    .padding(8)
-
-                    if isSelected {
-                        RoundedRectangle(cornerRadius: PanelTheme.innerRadius, style: .continuous)
-                            .strokeBorder(PanelTheme.accent, lineWidth: 1.5)
-                            .frame(height: 52)
-                            .matchedGeometryEffect(id: "barStyleSel", in: ns)
-                    }
-                }
-
-                Text(label)
-                    .font(PanelTheme.sys(size: 11, weight: isSelected ? .medium : .regular))
-                    .foregroundColor(isSelected ? PanelTheme.accent : PanelTheme.text2)
+            if !isCustomMode {
+                Text("已启用默认外观 · 切回「定制配置」即可恢复下方设置")
+                    .font(PanelTheme.sys(size: 10.5))
+                    .foregroundColor(PanelTheme.text3)
+                    .padding(.leading, 4)
             }
-            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private func modePill(icon: String, title: String, selected: Bool, mode: String) -> some View {
+        let pillH: CGFloat = 22
+        let itemRadius: CGFloat = 5
+        return Button {
+            onSelectMode(mode)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(PanelTheme.sys(size: 10, weight: .medium))
+                Text(title)
+                    .font(PanelTheme.sys(size: 11, weight: selected ? .semibold : .regular))
+            }
+            .foregroundColor(selected ? PanelTheme.accent : PanelTheme.text2)
+            .padding(.horizontal, 9)
+            .frame(height: pillH)
+            .background(
+                RoundedRectangle(cornerRadius: itemRadius, style: .continuous)
+                    .fill(selected ? PanelTheme.accentSoft : Color.clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: itemRadius, style: .continuous)
+                    .strokeBorder(selected ? PanelTheme.accent.opacity(0.45) : Color.clear, lineWidth: 0.8)
+            )
         }
         .buttonStyle(.plain)
     }
@@ -1111,108 +1091,88 @@ private struct ThemePaletteRecordView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: wi)
     }
 
+    private var paletteHeaderRow: some View {
+        HStack(spacing: 6) {
+            Text("Claude Code 暖暗配色方案")
+                .font(PanelTheme.sys(size: 11.5, weight: .semibold))
+                .foregroundColor(PanelTheme.text)
+
+            Text("CLI: terminal 色板")
+                .font(PanelTheme.sys(size: 9.5, weight: .medium, design: .monospaced))
+                .foregroundColor(PanelTheme.accent)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(PanelTheme.accentSoft))
+
+            Spacer()
+
+            Button(action: copyPaletteSpec) {
+                HStack(spacing: 3) {
+                    Image(systemName: copiedPalette ? "checkmark" : "doc.on.doc")
+                        .font(PanelTheme.sys(size: 9.5, weight: .medium))
+                    Text(copiedPalette ? "已复制" : "复制色值")
+                        .font(PanelTheme.sys(size: 10, weight: .medium))
+                }
+                .foregroundColor(copiedPalette ? PanelTheme.sage : PanelTheme.text2)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(PanelTheme.bg)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .strokeBorder(PanelTheme.border, lineWidth: 0.75)
+                )
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func tokenGridSection(title: String, items: [PaletteTokenItem]) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title)
+                .font(PanelTheme.sys(size: 10, weight: .medium))
+                .foregroundColor(PanelTheme.text3)
+
+            LazyVGrid(columns: Self.gridCols, spacing: 6) {
+                ForEach(items) { item in
+                    PaletteChipCell(item: item)
+                }
+            }
+        }
+    }
+
+    private var ansiStripSection: some View {
+        let stripH: CGFloat = 8
+        let stripRadius: CGFloat = 4
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 0) {
+                ForEach(Self.ansiHexes, id: \.0) { entry in
+                    Rectangle()
+                        .fill(Color(rgbHex: entry.2))
+                        .frame(maxWidth: .infinity, minHeight: stripH, maxHeight: stripH)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: stripRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: stripRadius, style: .continuous)
+                    .strokeBorder(PanelTheme.border, lineWidth: 0.75)
+            )
+
+            Text("新开 agy 会话自动绑定 colorScheme: terminal 映射完整 16 色")
+                .font(PanelTheme.sys(size: 10))
+                .foregroundColor(PanelTheme.text3)
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Rectangle().fill(PanelTheme.separator).frame(height: 1)
-
-            if themeId == .claudeCode {
-                HStack(spacing: 6) {
-                    Text("Claude Code 暖暗配色方案")
-                        .font(PanelTheme.sys(size: 11.5, weight: .semibold))
-                        .foregroundColor(PanelTheme.text)
-
-                    Text("CLI: terminal 色板")
-                        .font(PanelTheme.sys(size: 9.5, weight: .medium, design: .monospaced))
-                        .foregroundColor(PanelTheme.accent)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(PanelTheme.accentSoft))
-
-                    Spacer()
-
-                    Button(action: copyPaletteSpec) {
-                        HStack(spacing: 3) {
-                            Image(systemName: copiedPalette ? "checkmark" : "doc.on.doc")
-                                .font(PanelTheme.sys(size: 9.5, weight: .medium))
-                            Text(copiedPalette ? "已复制" : "复制色值")
-                                .font(PanelTheme.sys(size: 10, weight: .medium))
-                        }
-                        .foregroundColor(copiedPalette ? PanelTheme.sage : PanelTheme.text2)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(PanelTheme.bg)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .strokeBorder(PanelTheme.border, lineWidth: 0.75)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("核心界面色")
-                        .font(PanelTheme.sys(size: 10, weight: .medium))
-                        .foregroundColor(PanelTheme.text3)
-
-                    LazyVGrid(columns: Self.gridCols, spacing: 6) {
-                        ForEach(Self.coreTokens) { item in
-                            PaletteChipCell(item: item)
-                        }
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("CLI 语义与语法色板")
-                        .font(PanelTheme.sys(size: 10, weight: .medium))
-                        .foregroundColor(PanelTheme.text3)
-
-                    LazyVGrid(columns: Self.gridCols, spacing: 6) {
-                        ForEach(Self.semanticTokens) { item in
-                            PaletteChipCell(item: item)
-                        }
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 0) {
-                        ForEach(Self.ansiHexes, id: \.0) { entry in
-                            Rectangle()
-                                .fill(Color(rgbHex: entry.2))
-                                .frame(maxWidth: .infinity, minHeight: 8, maxHeight: 8)
-                        }
-                    }
-                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .strokeBorder(PanelTheme.border, lineWidth: 0.75)
-                    )
-
-                    Text("新开 agy 会话自动绑定 colorScheme: terminal 映射完整 16 色")
-                        .font(PanelTheme.sys(size: 10))
-                        .foregroundColor(PanelTheme.text3)
-                }
-            } else {
-                let specText: String = {
-                    switch themeId {
-                    case .tokyoNight:
-                        return "Tokyo Night · #1A1B26 / #C0CAF5 / 强调 #7AA2F7 · CLI: terminal"
-                    case .pro:
-                        return "Pro 纯黑深色 · #000000 / #F2F2F2 / 光标 #808080 · CLI: terminal"
-                    case .basic:
-                        return "Basic 经典浅色 · #FFFFFF / #1D1C1A / 光标 #7F7F7F · CLI: light"
-                    case .claudeCode:
-                        return ""
-                    }
-                }()
-                Text(specText)
-                    .font(PanelTheme.sys(size: 10.5, design: .monospaced))
-                    .foregroundColor(PanelTheme.text2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 2)
-            }
+            paletteHeaderRow
+            tokenGridSection(title: "核心界面色", items: Self.coreTokens)
+            tokenGridSection(title: "CLI 语义与语法色板", items: Self.semanticTokens)
+            ansiStripSection
         }
         .padding(.horizontal, 10)
         .padding(.bottom, 10)
@@ -1266,6 +1226,102 @@ private struct FontSizeStepper: View {
     }
 }
 
+private struct FontSettingsSectionView: View {
+    @ObservedObject var state: RightInspectorState
+
+    private let rowHeight: CGFloat = 44
+    private let pickerWidth: CGFloat = 170
+
+    var body: some View {
+        let uiChoices = FontCatalog.uiChoices()
+        let terminalChoices = FontCatalog.terminalChoices()
+        let uiSelection = Binding<String>(
+            get: {
+                uiChoices.contains(where: { $0.id == state.uiFontFamily }) ? state.uiFontFamily : ""
+            },
+            set: { state.onSetUIFontFamily?($0) }
+        )
+        let terminalSelection = Binding<String>(
+            get: {
+                terminalChoices.contains(where: { $0.id == state.terminalFontFamily }) ? state.terminalFontFamily : ""
+            },
+            set: { state.onSetTerminalFontFamily?($0) }
+        )
+
+        PanelSectionCard(title: "字体") {
+            VStack(spacing: 0) {
+                pickerRow(title: "界面字体", choices: uiChoices, selection: uiSelection)
+                stepperRow(
+                    title: "界面字号",
+                    value: state.uiFontSize,
+                    minValue: 11,
+                    maxValue: 16,
+                    onAdjust: { state.onAdjustUIFontSize?($0) }
+                )
+
+                Rectangle()
+                    .fill(PanelTheme.separator)
+                    .frame(height: 1)
+
+                pickerRow(title: "终端字体", choices: terminalChoices, selection: terminalSelection)
+                stepperRow(
+                    title: "终端字号",
+                    value: state.terminalFontSize,
+                    minValue: 9,
+                    maxValue: 28,
+                    onAdjust: { state.onAdjustFontSize?($0) }
+                )
+            }
+        }
+    }
+
+    private func pickerRow(title: String, choices: [FontChoice], selection: Binding<String>) -> some View {
+        HStack {
+            Text(title)
+                .font(PanelTheme.sys(size: 13))
+                .foregroundColor(PanelTheme.text)
+
+            Spacer()
+
+            Picker("", selection: selection) {
+                ForEach(choices) { choice in
+                    Text(choice.label).tag(choice.id)
+                }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .frame(width: pickerWidth)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: rowHeight)
+    }
+
+    private func stepperRow(
+        title: String,
+        value: Int,
+        minValue: Int,
+        maxValue: Int,
+        onAdjust: @escaping (Int) -> Void
+    ) -> some View {
+        HStack {
+            Text(title)
+                .font(PanelTheme.sys(size: 13))
+                .foregroundColor(PanelTheme.text)
+
+            Spacer()
+
+            FontSizeStepper(
+                value: value,
+                minValue: minValue,
+                maxValue: maxValue,
+                onAdjust: onAdjust
+            )
+        }
+        .padding(.horizontal, 12)
+        .frame(height: rowHeight)
+    }
+}
+
 struct AppearanceInspectorView: View {
     @ObservedObject var state: RightInspectorState
     @Namespace private var thumbNS
@@ -1274,252 +1330,82 @@ struct AppearanceInspectorView: View {
         state.presetMode != "default"
     }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(alignment: .center, spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("外观与主题")
-                        .font(PanelTheme.sys(size: 15, weight: .semibold))
-                        .foregroundColor(PanelTheme.text)
-                    Text("修改会实时同步到内置终端与工作台界面")
-                        .font(PanelTheme.sys(size: 11))
-                        .foregroundColor(PanelTheme.text2)
-                        .lineLimit(1)
-                }
-
-                Spacer()
-
-                Button {
-                    state.onClose?()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(PanelTheme.sys(size: 10.5, weight: .semibold))
-                        .foregroundColor(PanelTheme.text2)
-                        .frame(width: 24, height: 24)
-                        .background(Circle().fill(PanelTheme.surface))
-                        .overlay(Circle().strokeBorder(PanelTheme.border, lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-                .help("收起面板")
+    private var headerBar: some View {
+        let closeSize: CGFloat = 24
+        return HStack(alignment: .center, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("外观与主题")
+                    .font(PanelTheme.sys(size: 15, weight: .semibold))
+                    .foregroundColor(PanelTheme.text)
+                Text("修改会实时同步到内置终端与工作台界面")
+                    .font(PanelTheme.sys(size: 11))
+                    .foregroundColor(PanelTheme.text2)
+                    .lineLimit(1)
             }
-            .frame(minHeight: 50)
-            .padding(.horizontal, PanelTheme.pad)
-            .padding(.top, 10)
-            .padding(.bottom, 8)
+
+            Spacer()
+
+            Button {
+                state.onClose?()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(PanelTheme.sys(size: 10.5, weight: .semibold))
+                    .foregroundColor(PanelTheme.text2)
+                    .frame(width: closeSize, height: closeSize)
+                    .background(Circle().fill(PanelTheme.surface))
+                    .overlay(Circle().strokeBorder(PanelTheme.border, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .help("收起面板")
+        }
+        .frame(minHeight: 50)
+        .padding(.horizontal, PanelTheme.pad)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
+    }
+
+    private var themeSectionCard: some View {
+        PanelSectionCard(title: "配色主题") {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    ThemeSwatchCard(
+                        themeId: .claudeCode,
+                        label: "Claude Code",
+                        cardBg: PanelTheme.bg,
+                        fg: PanelTheme.text,
+                        cursorColor: PanelTheme.accent,
+                        isSelected: state.selectedThemeId == .claudeCode,
+                        ns: thumbNS,
+                        onTap: { state.onSelectTheme?(.claudeCode) }
+                    )
+                }
+                .padding(10)
+                .animation(.spring(response: 0.25, dampingFraction: 0.85), value: state.selectedThemeId)
+
+                ThemePaletteRecordView(themeId: state.selectedThemeId)
+            }
+        }
+    }
+
+    var body: some View {
+        let disabledOpacity: Double = isCustomMode ? 1.0 : 0.38
+        VStack(spacing: 0) {
+            headerBar
 
             Rectangle().fill(PanelTheme.border).frame(height: 1)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: PanelTheme.sectionGap) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("总控模式")
-                            .font(PanelTheme.sys(size: 11, weight: .medium))
-                            .tracking(0.2)
-                            .foregroundColor(PanelTheme.text3)
-                            .padding(.leading, 4)
-
-                        HStack(spacing: 8) {
-                            ModeChoiceCard(
-                                icon: "slider.horizontal.3",
-                                title: "使用定制配置",
-                                subtitle: "应用下方自定义项",
-                                isSelected: isCustomMode,
-                                onTap: { state.onSetPresetMode?("custom") }
-                            )
-                            ModeChoiceCard(
-                                icon: "arrow.counterclockwise",
-                                title: "恢复全部默认",
-                                subtitle: "回到系统默认外观",
-                                isSelected: !isCustomMode,
-                                onTap: { state.onSetPresetMode?("default") }
-                            )
-                        }
-
-                        if !isCustomMode {
-                            Text("已使用默认外观 · 你的定制已保留，切回「使用定制配置」即可恢复")
-                                .font(PanelTheme.sys(size: 11))
-                                .foregroundColor(PanelTheme.text3)
-                                .padding(.leading, 4)
-                                .padding(.top, 2)
-                        }
-                    }
+                    CompactPresetModeControl(
+                        isCustomMode: isCustomMode,
+                        onSelectMode: { state.onSetPresetMode?($0) }
+                    )
 
                     VStack(alignment: .leading, spacing: PanelTheme.sectionGap) {
-                        PanelSectionCard(title: "终端底部状态栏") {
-                            HStack(spacing: 8) {
-                                BarStyleThumbnailCard(
-                                    styleId: "full",
-                                    label: "双行完整",
-                                    isSelected: state.barStyle == "full",
-                                    ns: thumbNS,
-                                    onTap: { state.onSetBarStyle?("full") }
-                                )
-                                BarStyleThumbnailCard(
-                                    styleId: "compact",
-                                    label: "单行精简",
-                                    isSelected: state.barStyle == "compact",
-                                    ns: thumbNS,
-                                    onTap: { state.onSetBarStyle?("compact") }
-                                )
-                                BarStyleThumbnailCard(
-                                    styleId: "hidden",
-                                    label: "隐藏关闭",
-                                    isSelected: state.barStyle == "hidden",
-                                    ns: thumbNS,
-                                    onTap: { state.onSetBarStyle?("hidden") }
-                                )
-                            }
-                            .padding(10)
-                            .animation(.spring(response: 0.25, dampingFraction: 0.85), value: state.barStyle)
-                        }
-
-                        PanelSectionCard(title: "Terminal 配色主题") {
-                            VStack(spacing: 0) {
-                                HStack(spacing: 8) {
-                                    ThemeSwatchCard(
-                                        themeId: .claudeCode,
-                                        label: "Claude Code",
-                                        cardBg: PanelTheme.bg,
-                                        fg: PanelTheme.text,
-                                        cursorColor: PanelTheme.accent,
-                                        isSelected: state.selectedThemeId == .claudeCode,
-                                        ns: thumbNS,
-                                        onTap: { state.onSelectTheme?(.claudeCode) }
-                                    )
-                                    ThemeSwatchCard(
-                                        themeId: .tokyoNight,
-                                        label: "Tokyo Night",
-                                        cardBg: Color(rgbHex: 0x1A1B26),
-                                        fg: Color(rgbHex: 0xC0CAF5),
-                                        cursorColor: Color(rgbHex: 0x7AA2F7),
-                                        isSelected: state.selectedThemeId == .tokyoNight,
-                                        ns: thumbNS,
-                                        onTap: { state.onSelectTheme?(.tokyoNight) }
-                                    )
-                                    ThemeSwatchCard(
-                                        themeId: .pro,
-                                        label: "Pro",
-                                        cardBg: Color.black,
-                                        fg: Color(white: 0.85),
-                                        cursorColor: Color(white: 0.65),
-                                        isSelected: state.selectedThemeId == .pro,
-                                        ns: thumbNS,
-                                        onTap: { state.onSelectTheme?(.pro) }
-                                    )
-                                    ThemeSwatchCard(
-                                        themeId: .basic,
-                                        label: "Basic",
-                                        cardBg: Color.white,
-                                        fg: Color.black,
-                                        cursorColor: Color.gray,
-                                        isSelected: state.selectedThemeId == .basic,
-                                        ns: thumbNS,
-                                        onTap: { state.onSelectTheme?(.basic) }
-                                    )
-                                }
-                                .padding(10)
-                                .animation(.spring(response: 0.25, dampingFraction: 0.85), value: state.selectedThemeId)
-
-                                ThemePaletteRecordView(themeId: state.selectedThemeId)
-                            }
-                        }
-
-                        PanelSectionCard(title: "字体") {
-                            let uiChoices = FontCatalog.uiChoices()
-                            let terminalChoices = FontCatalog.terminalChoices()
-                            let uiSelection = Binding<String>(
-                                get: {
-                                    uiChoices.contains(where: { $0.id == state.uiFontFamily }) ? state.uiFontFamily : ""
-                                },
-                                set: { state.onSetUIFontFamily?($0) }
-                            )
-                            let terminalSelection = Binding<String>(
-                                get: {
-                                    terminalChoices.contains(where: { $0.id == state.terminalFontFamily }) ? state.terminalFontFamily : ""
-                                },
-                                set: { state.onSetTerminalFontFamily?($0) }
-                            )
-
-                            VStack(spacing: 0) {
-                                HStack {
-                                    Text("界面字体")
-                                        .font(PanelTheme.sys(size: 13))
-                                        .foregroundColor(PanelTheme.text)
-
-                                    Spacer()
-
-                                    Picker("", selection: uiSelection) {
-                                        ForEach(uiChoices) { choice in
-                                            Text(choice.label).tag(choice.id)
-                                        }
-                                    }
-                                    .pickerStyle(.menu)
-                                    .labelsHidden()
-                                    .frame(width: 170)
-                                }
-                                .padding(.horizontal, 12)
-                                .frame(height: 44)
-
-                                HStack {
-                                    Text("界面字号")
-                                        .font(PanelTheme.sys(size: 13))
-                                        .foregroundColor(PanelTheme.text)
-
-                                    Spacer()
-
-                                    FontSizeStepper(
-                                        value: state.uiFontSize,
-                                        minValue: 11,
-                                        maxValue: 16,
-                                        onAdjust: { state.onAdjustUIFontSize?($0) }
-                                    )
-                                }
-                                .padding(.horizontal, 12)
-                                .frame(height: 44)
-
-                                Rectangle()
-                                    .fill(PanelTheme.separator)
-                                    .frame(height: 1)
-
-                                HStack {
-                                    Text("终端字体")
-                                        .font(PanelTheme.sys(size: 13))
-                                        .foregroundColor(PanelTheme.text)
-
-                                    Spacer()
-
-                                    Picker("", selection: terminalSelection) {
-                                        ForEach(terminalChoices) { choice in
-                                            Text(choice.label).tag(choice.id)
-                                        }
-                                    }
-                                    .pickerStyle(.menu)
-                                    .labelsHidden()
-                                    .frame(width: 170)
-                                }
-                                .padding(.horizontal, 12)
-                                .frame(height: 44)
-
-                                HStack {
-                                    Text("终端字号")
-                                        .font(PanelTheme.sys(size: 13))
-                                        .foregroundColor(PanelTheme.text)
-
-                                    Spacer()
-
-                                    FontSizeStepper(
-                                        value: state.terminalFontSize,
-                                        minValue: 9,
-                                        maxValue: 28,
-                                        onAdjust: { state.onAdjustFontSize?($0) }
-                                    )
-                                }
-                                .padding(.horizontal, 12)
-                                .frame(height: 44)
-                            }
-                        }
+                        themeSectionCard
+                        FontSettingsSectionView(state: state)
                     }
-                    .opacity(isCustomMode ? 1.0 : 0.38)
+                    .opacity(disabledOpacity)
                     .allowsHitTesting(isCustomMode)
                 }
                 .padding(.horizontal, PanelTheme.pad)

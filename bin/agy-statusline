@@ -894,12 +894,6 @@ def main():
             )
 
     if embedded:
-        myagy_prefs_path = os.environ.get("MYAGY_PREFS_PATH") or ""
-        myagy_prefs = load_json_file(myagy_prefs_path) if myagy_prefs_path else {}
-        bar_style = str(myagy_prefs.get("barStyle") or "full").lower()
-        if bar_style == "hidden":
-            print("")
-            return
         print(truncate_ansi(line1, limit))
         return
 
@@ -925,15 +919,9 @@ if __name__ == "__main__":
     except Exception:
         embedded = os.environ.get("MYAGY_EMBEDDED") == "1"
         if embedded:
-            myagy_prefs_path = os.environ.get("MYAGY_PREFS_PATH") or ""
-            myagy_prefs = load_json_file(myagy_prefs_path) if myagy_prefs_path else {}
-            style = str(myagy_prefs.get("barStyle") or "full").lower()
-            if style == "hidden":
-                print("")
-            else:
-                limit = max(40, resolve_terminal_width({}) - 1)
-                l1 = f"{GREEN}{B}● READY  {R} {MUTED}│ 余量: —{R}"
-                print(truncate_ansi(l1, limit))
+            limit = max(40, resolve_terminal_width({}) - 1)
+            l1 = f"{GREEN}{B}● READY  {R} {MUTED}│ 余量: —{R}"
+            print(truncate_ansi(l1, limit))
         else:
             style = str(load_json_file(PREFS_PATH).get("bar_style") or "full").lower()
             if style == "hidden":
