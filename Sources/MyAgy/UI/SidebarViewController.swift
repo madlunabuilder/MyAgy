@@ -1035,7 +1035,10 @@ private final class WorkspaceGroupCellView: NSTableCellView {
     }
 }
 
-private final class SessionStatusDotView: NSView {
+private final class SessionStatusIconView: NSView {
+    private let imageView = NSImageView()
+    private let spinnerLayer = CAShapeLayer()
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         setup()
@@ -1048,51 +1051,95 @@ private final class SessionStatusDotView: NSView {
 
     private func setup() {
         wantsLayer = true
-        layer?.cornerRadius = 4
-        layer?.masksToBounds = true
+
+        imageView.translatesAutoresizingMaskIntoConstraints = false
+        imageView.imageScaling = .scaleProportionallyUpOrDown
+        addSubview(imageView)
+
+        NSLayoutConstraint.activate([
+            imageView.topAnchor.constraint(equalTo: topAnchor),
+            imageView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            imageView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            imageView.trailingAnchor.constraint(equalTo: trailingAnchor),
+        ])
+
+        spinnerLayer.fillColor = nil
+        spinnerLayer.lineWidth = 2.0
+        spinnerLayer.lineCap = .round
+        spinnerLayer.strokeStart = 0.0
+        spinnerLayer.strokeEnd = 0.72
+        spinnerLayer.isHidden = true
+        layer?.addSublayer(spinnerLayer)
+        updateSpinnerGeometry()
+    }
+
+    override func layout() {
+        super.layout()
+        updateSpinnerGeometry()
+    }
+
+    private func updateSpinnerGeometry() {
+        let rect = bounds.isEmpty ? CGRect(x: 0, y: 0, width: 12, height: 12) : bounds
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        spinnerLayer.frame = rect
+        let r: CGFloat = 4.5
+        let circleRect = CGRect(
+            x: rect.midX - r,
+            y: rect.midY - r,
+            width: r * 2.0,
+            height: r * 2.0
+        )
+        spinnerLayer.path = CGPath(ellipseIn: circleRect, transform: nil)
+        CATransaction.commit()
     }
 
     func configure(activity: SessionActivity, theme: AppTheme) {
         toolTip = activity.label
         switch activity {
         case .generating:
-            layer?.backgroundColor = theme.accentColor.cgColor
-            layer?.borderWidth = 0
-            layer?.borderColor = nil
-            if layer?.animation(forKey: "pulse") == nil {
-                let anim = CABasicAnimation(keyPath: "opacity")
-                anim.fromValue = 1.0
-                anim.toValue = 0.3
+            imageView.isHidden = true
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            spinnerLayer.isHidden = false
+            spinnerLayer.strokeColor = theme.accentColor.cgColor
+            CATransaction.commit()
+            updateSpinnerGeometry()
+            if spinnerLayer.animation(forKey: "spin") == nil {
+                let anim = CABasicAnimation(keyPath: "transform.rotation.z")
+                anim.fromValue = 0.0
+                anim.toValue = -Double.pi * 2.0
                 anim.duration = 0.9
-                anim.autoreverses = true
                 anim.repeatCount = .infinity
-                anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                layer?.add(anim, forKey: "pulse")
+                anim.timingFunction = CAMediaTimingFunction(name: .linear)
+                anim.isRemovedOnCompletion = false
+                spinnerLayer.add(anim, forKey: "spin")
             }
         case .ready:
-            layer?.removeAnimation(forKey: "pulse")
-            layer?.opacity = 1.0
-            layer?.backgroundColor = theme.runningColor.cgColor
-            layer?.borderWidth = 0
-            layer?.borderColor = nil
+            spinnerLayer.removeAnimation(forKey: "spin")
+            spinnerLayer.isHidden = true
+            imageView.isHidden = false
+            imageView.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: activity.label)
+            imageView.contentTintColor = theme.runningColor
         case .hibernated:
-            layer?.removeAnimation(forKey: "pulse")
-            layer?.opacity = 1.0
-            layer?.backgroundColor = NSColor.clear.cgColor
-            layer?.borderWidth = 1.5
-            layer?.borderColor = theme.idleColor.cgColor
+            spinnerLayer.removeAnimation(forKey: "spin")
+            spinnerLayer.isHidden = true
+            imageView.isHidden = false
+            imageView.image = NSImage(systemSymbolName: "moon.zzz.fill", accessibilityDescription: activity.label)
+                ?? NSImage(systemSymbolName: "moon.fill", accessibilityDescription: activity.label)
+            imageView.contentTintColor = theme.idleColor
         case .exited:
-            layer?.removeAnimation(forKey: "pulse")
-            layer?.opacity = 1.0
-            layer?.backgroundColor = theme.exitedColor.cgColor
-            layer?.borderWidth = 0
-            layer?.borderColor = nil
+            spinnerLayer.removeAnimation(forKey: "spin")
+            spinnerLayer.isHidden = true
+            imageView.isHidden = false
+            imageView.image = NSImage(systemSymbolName: "exclamationmark.circle.fill", accessibilityDescription: activity.label)
+            imageView.contentTintColor = theme.exitedColor
         }
     }
 }
 
 private final class SessionItemCellView: NSTableCellView {
-    private let dotView = SessionStatusDotView()
+    private let iconView = SessionStatusIconView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let timeLabel = NSTextField(labelWithString: "")
 
@@ -1107,7 +1154,7 @@ private final class SessionItemCellView: NSTableCellView {
     }
 
     private func setup() {
-        dotView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.translatesAutoresizingMaskIntoConstraints = false
 
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.font = AppFonts.ui(12.5, weight: .medium)
@@ -1120,17 +1167,17 @@ private final class SessionItemCellView: NSTableCellView {
         timeLabel.setContentHuggingPriority(.required, for: .horizontal)
         timeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        addSubview(dotView)
+        addSubview(iconView)
         addSubview(titleLabel)
         addSubview(timeLabel)
 
         NSLayoutConstraint.activate([
-            dotView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            dotView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            dotView.widthAnchor.constraint(equalToConstant: 8),
-            dotView.heightAnchor.constraint(equalToConstant: 8),
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 12),
+            iconView.heightAnchor.constraint(equalToConstant: 12),
 
-            titleLabel.leadingAnchor.constraint(equalTo: dotView.trailingAnchor, constant: 7),
+            titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 6),
             titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
             titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: timeLabel.leadingAnchor, constant: -6),
 
@@ -1140,7 +1187,7 @@ private final class SessionItemCellView: NSTableCellView {
     }
 
     func configure(session: SessionItem, activity: SessionActivity, theme: AppTheme) {
-        dotView.configure(activity: activity, theme: theme)
+        iconView.configure(activity: activity, theme: theme)
 
         titleLabel.font = AppFonts.ui(12.5, weight: .medium)
         let pinPrefix = session.isPinned ? "📌 " : ""

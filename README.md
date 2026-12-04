@@ -6,6 +6,8 @@
 
 > **前置条件**：MyAgy 直接承载 `agy` 终端，请先在 Mac 上安装 Antigravity CLI（`agy`）。系统要求 macOS 14+，安装包为 **Intel + Apple Silicon 通用版（Universal）**，两种芯片均可原生运行。
 
+版本更新内容请查看 [CHANGELOG.md](CHANGELOG.md)。
+
 1. 前往 [Releases 最新版本](https://github.com/madlunabuilder/MyAgy/releases/latest) 下载 `MyAgy-*.dmg`。
 2. 双击打开 DMG，将 `MyAgy.app` 拖入 `Applications`（应用程序）文件夹。
 3. **首次打开提示处理**：由于应用未使用 Apple Developer ID 公证（ad-hoc 签名），macOS Gatekeeper 会在首次启动时拦截，可任选以下方式放行：

@@ -220,7 +220,15 @@ enum SelfTestRunner {
             return 1
         }
 
-        manager.hibernateSession(id: targetSession.id)
+        manager.rekeySession(from: targetSession.id, to: "rekeyed-test")
+        guard manager.runtimeState(for: "rekeyed-test") == .running,
+              manager.runtimeState(for: targetSession.id) == .hibernated else {
+            fputs("FAIL: rekeySession did not transfer running state\n", stderr)
+            manager.terminateAll()
+            return 1
+        }
+
+        manager.hibernateSession(id: "rekeyed-test")
         let reapDeadline = Date().addingTimeInterval(2.0)
         var reaped = false
         while Date() < reapDeadline {
@@ -254,6 +262,30 @@ enum SelfTestRunner {
         delStore2.unmarkDeleted(id: "22222222-2222-2222-2222-222222222222")
         guard delStore2.defaultWorkspaceSessions.count == 1 else {
             fputs("FAIL: unmarkDeleted did not restore session\n", stderr)
+            return 1
+        }
+
+        // 4d. Test Pending Session Adoption & Heuristic Safety
+        let adoptStore = SessionStore(dataDirectoryOverride: dataDir.path, agyDirectoryOverride: agyDir.path)
+        adoptStore.load()
+        let pending = adoptStore.createNewAgySession(workspacePath: "/tmp/proj-alpha")
+        adoptStore.renameSession(id: pending.id, newTitle: "我的新会话")
+        adoptStore.togglePin(id: pending.id)
+        let adopted = adoptStore.adoptPendingSession(
+            pendingId: pending.id,
+            conversationId: "11111111-1111-1111-1111-111111111111"
+        )
+        guard adopted,
+              !adoptStore.allSessions.contains(where: { $0.id.hasPrefix("pending-") }),
+              adoptStore.allSessions.count == 2,
+              adoptStore.selectedSessionId == "11111111-1111-1111-1111-111111111111",
+              adoptStore.session(withId: "11111111-1111-1111-1111-111111111111")?.title == "我的新会话",
+              adoptStore.session(withId: "11111111-1111-1111-1111-111111111111")?.isPinned == true else {
+            fputs("FAIL: pending session adoption mismatch\n", stderr)
+            return 1
+        }
+        guard adoptStore.heuristicConversationId(forPending: "pending-not-exist", excluding: []) == nil else {
+            fputs("FAIL: heuristicConversationId should return nil for unknown pending id\n", stderr)
             return 1
         }
 
@@ -329,6 +361,25 @@ enum SelfTestRunner {
         }
         guard SessionActivityReader.agentState(conversationId: "11111111-1111-1111-1111-111111111111")?.state == "working" else {
             fputs("FAIL: SessionActivityReader did not read working state\n", stderr)
+            return 1
+        }
+
+        // 6c. Test PendingSessionMapReader
+        let pendingMapDir = agyDir.appendingPathComponent("pending_map", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: pendingMapDir, withIntermediateDirectories: true)
+            let mapJSON = "{\"conversation_id\":\"conv-abc\",\"updated_at\":\(Date().timeIntervalSince1970)}\n"
+            try mapJSON.write(
+                to: pendingMapDir.appendingPathComponent("pending-test-1.json"),
+                atomically: true,
+                encoding: .utf8
+            )
+        } catch {
+            fputs("FAIL: could not write pending_map fixture: \(error)\n", stderr)
+            return 1
+        }
+        guard PendingSessionMapReader.conversationId(forPendingId: "pending-test-1") == "conv-abc" else {
+            fputs("FAIL: PendingSessionMapReader mismatch\n", stderr)
             return 1
         }
 

@@ -42,7 +42,8 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
             backing: .buffered,
             defer: false
         )
-        window.title = "MyAgy · CLI 工作台"
+        window.title = "MyAgy"
+        window.titleVisibility = .hidden
         window.minSize = NSSize(width: 820, height: 520)
         window.appearance = NSAppearance(named: initialTheme.isDark ? .darkAqua : .aqua)
         window.backgroundColor = initialTheme.terminalBackground
@@ -376,6 +377,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
             guard let self else { return }
             self.pollTickCount += 1
             _ = self.sessionStore.reloadFromCLI(force: false)
+            self.reconcilePendingSessions()
             self.metricsStore.updateLiveSpeedOnly()
             let sig = self.sidebarSignature()
             if sig != self.lastSidebarSignature {
@@ -466,6 +468,42 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         refreshWorkspace(wakeSelectedIfNeeded: wakeSelectedIfNeeded)
     }
 
+    private func reconcilePendingSessions() {
+        var changed = false
+        for pid in sessionStore.pendingSessionIds {
+            let mapped = PendingSessionMapReader.conversationId(forPendingId: pid)
+            var cid: String? = nil
+            if let mapped, sessionStore.isDiscoveredConversation(mapped) {
+                cid = mapped
+            } else if mapped == nil, terminalManager.runtimeState(for: pid) != .hibernated {
+                cid = sessionStore.heuristicConversationId(forPending: pid, excluding: [])
+            }
+            guard let cid else { continue }
+
+            terminalManager.rekeySession(from: pid, to: cid)
+            let wasExplicitlyHibernated = (explicitlyHibernatedIds.remove(pid) != nil)
+            if wasExplicitlyHibernated {
+                explicitlyHibernatedIds.insert(cid)
+            }
+            if sessionStore.adoptPendingSession(pendingId: pid, conversationId: cid) {
+                changed = true
+                if sessionStore.selectedSessionId == cid, let item = sessionStore.session(withId: cid) {
+                    metricsStore.selectedSessionId = cid
+                    metricsStore.selectedSessionTitle = item.title
+                }
+            } else {
+                terminalManager.rekeySession(from: cid, to: pid)
+                if wasExplicitlyHibernated {
+                    explicitlyHibernatedIds.remove(cid)
+                    explicitlyHibernatedIds.insert(pid)
+                }
+            }
+        }
+        if changed {
+            refreshAllUI(wakeSelectedIfNeeded: false)
+        }
+    }
+
     private func activity(for id: String) -> SessionActivity {
         switch terminalManager.runtimeState(for: id) {
         case .hibernated:
@@ -518,7 +556,6 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
                 allMountedViews: terminalManager.allMountedTerminalViews(),
                 totalDiscoveredCount: totalCount
             )
-            window?.title = "MyAgy · CLI 工作台"
             return
         }
 
@@ -535,7 +572,6 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
             allMountedViews: terminalManager.allMountedTerminalViews(),
             totalDiscoveredCount: totalCount
         )
-        window?.title = "MyAgy · \(session.title)"
     }
 
     private func hibernateSession(id: String) {

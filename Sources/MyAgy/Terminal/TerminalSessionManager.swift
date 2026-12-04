@@ -6,7 +6,7 @@ import SwiftTerm
 
 final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
     private struct ManagedTerminal {
-        let sessionId: String
+        var sessionId: String
         let terminalView: LocalProcessTerminalView
         let pidFilePath: String
         var state: SessionRuntimeState
@@ -105,6 +105,16 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
         guard terminals[id] != nil else { return }
         cleanupEntry(for: id, terminateProcess: true)
         onStateChange?(id, .hibernated)
+    }
+
+    func rekeySession(from oldId: String, to newId: String) {
+        guard oldId != newId,
+              terminals[newId] == nil,
+              var entry = terminals.removeValue(forKey: oldId) else {
+            return
+        }
+        entry.sessionId = newId
+        terminals[newId] = entry
     }
 
     @discardableResult

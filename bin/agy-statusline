@@ -38,6 +38,7 @@ CACHE_PATH = os.path.join(CACHE_DIR, "speed_cache.json")
 PREFS_PATH = os.path.join(CACHE_DIR, "ui_prefs.json")
 LIVE_STATE_PATH = os.path.join(CACHE_DIR, "live_state.json")
 CONV_STATE_DIR = os.path.join(CACHE_DIR, "conv_state")
+PENDING_MAP_DIR = os.path.join(CACHE_DIR, "pending_map")
 OVERRIDES_PATH = os.path.join(CACHE_DIR, "conv_overrides.json")
 GEOM_PATH = os.path.join(CACHE_DIR, "window_geometry.json")
 CLI_DIR = os.path.expanduser("~/.gemini/antigravity-cli")
@@ -882,6 +883,15 @@ def main():
                 "updated_at": time.time(),
             },
         )
+        sid = os.environ.get("MYAGY_SESSION_ID") or ""
+        if re.fullmatch(r"pending-[A-Za-z0-9-]{1,80}", sid):
+            save_json_file(
+                os.path.join(PENDING_MAP_DIR, f"{sid}.json"),
+                {
+                    "conversation_id": conversation_id,
+                    "updated_at": time.time(),
+                },
+            )
 
     if embedded:
         myagy_prefs_path = os.environ.get("MYAGY_PREFS_PATH") or ""

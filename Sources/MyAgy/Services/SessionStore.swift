@@ -54,6 +54,8 @@ final class SessionStore {
     private var discoveredConversations: [DiscoveredConversation] = []
     private var trustedWorkspaces: [String] = []
     private var pendingSessions: [SessionItem] = []
+    private var pendingRenamedIds: Set<String> = []
+    private var pendingBaselines: [String: (ids: Set<String>, createdAt: Date)] = [:]
 
     private(set) var workspaceGroups: [WorkspaceGroup] = []
     private(set) var defaultWorkspaceSessions: [SessionItem] = []
@@ -94,6 +96,10 @@ final class SessionStore {
 
     var allSessions: [SessionItem] {
         workspaceGroups.flatMap { $0.sessions } + defaultWorkspaceSessions
+    }
+
+    var pendingSessionIds: [String] {
+        pendingSessions.map(\.id)
     }
 
     var onChange: (() -> Void)?
@@ -210,6 +216,7 @@ final class SessionStore {
             relativeTimeText: "刚刚"
         )
         pendingSessions.insert(item, at: 0)
+        pendingBaselines[item.id] = (Set(discoveredConversations.map(\.id)), Date())
         selectedSessionId = item.id
         rebuildGroupedSessions()
         savePreferences()
@@ -220,6 +227,8 @@ final class SessionStore {
     func removePendingSession(id: String) {
         let before = pendingSessions.count
         pendingSessions.removeAll(where: { $0.id == id })
+        pendingBaselines.removeValue(forKey: id)
+        pendingRenamedIds.remove(id)
         if pendingSessions.count != before {
             if selectedSessionId == id {
                 selectedSessionId = nil
@@ -229,11 +238,65 @@ final class SessionStore {
         }
     }
 
+    func isDiscoveredConversation(_ id: String) -> Bool {
+        discoveredConversations.contains(where: { $0.id == id }) && !preferences.deletedIds.contains(id)
+    }
+
+    func heuristicConversationId(forPending pendingId: String, excluding claimed: Set<String>) -> String? {
+        guard let pending = pendingSessions.first(where: { $0.id == pendingId }),
+              let baseline = pendingBaselines[pendingId] else {
+            return nil
+        }
+        let sameWorkspacePendingCount = pendingSessions.filter { $0.workspacePath == pending.workspacePath }.count
+        guard sameWorkspacePendingCount == 1 else { return nil }
+
+        let cutoff = baseline.createdAt.addingTimeInterval(-5.0)
+        let candidates = discoveredConversations.filter { conv in
+            !baseline.ids.contains(conv.id)
+                && !claimed.contains(conv.id)
+                && !preferences.deletedIds.contains(conv.id)
+                && conv.workspacePath == pending.workspacePath
+                && conv.lastModifiedAt >= cutoff
+        }
+        return candidates.count == 1 ? candidates[0].id : nil
+    }
+
+    @discardableResult
+    func adoptPendingSession(pendingId: String, conversationId: String) -> Bool {
+        guard let idx = pendingSessions.firstIndex(where: { $0.id == pendingId }),
+              isDiscoveredConversation(conversationId) else {
+            return false
+        }
+        let pending = pendingSessions[idx]
+
+        if pendingRenamedIds.contains(pendingId) {
+            preferences.customTitles[conversationId] = pending.title
+            saveSharedOverride(cid: conversationId, title: pending.title, workspaceOverride: nil)
+        }
+        if preferences.pinnedIds.remove(pendingId) != nil {
+            preferences.pinnedIds.insert(conversationId)
+        }
+
+        pendingSessions.remove(at: idx)
+        pendingBaselines.removeValue(forKey: pendingId)
+        pendingRenamedIds.remove(pendingId)
+
+        if selectedSessionId == pendingId {
+            selectedSessionId = conversationId
+        }
+
+        savePreferences()
+        rebuildGroupedSessions()
+        notifyChanged()
+        return true
+    }
+
     func renameSession(id: String, newTitle: String) {
         let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         if let idx = pendingSessions.firstIndex(where: { $0.id == id }) {
             if !trimmed.isEmpty {
                 pendingSessions[idx].title = trimmed
+                pendingRenamedIds.insert(id)
             }
         } else {
             if trimmed.isEmpty {
