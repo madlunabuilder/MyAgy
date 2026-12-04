@@ -2,6 +2,12 @@
 
 本项目所有重要变更都会记录在此文件中。
 
+## [未发布]
+
+### 其他
+- 发版改为按架构分别提供 Apple Silicon 版和 Intel 版 DMG（文件名带 `-apple-silicon` / `-intel` 后缀），不再提供通用版。
+- 新增 `AGENTS.md` 双机开发规则：Intel MacBook Air 负责开发和 Intel 版打包，Mac mini M4 负责开发和 Apple Silicon 版打包。
+
 ## [0.2.4] - 2026-12-04
 
 ### 新增

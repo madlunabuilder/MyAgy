@@ -12,7 +12,13 @@ if [ ! -f "$PLIST" ]; then
 fi
 
 VER="$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$PLIST")"
-DMG_PATH="$ROOT_DIR/dist/MyAgy-${VER}.dmg"
+ARCHS="$(lipo -archs "$APP_DIR/Contents/MacOS/MyAgy")"
+case "$ARCHS" in
+  x86_64) ARCH_SUFFIX="-intel" ;;
+  arm64) ARCH_SUFFIX="-apple-silicon" ;;
+  *) ARCH_SUFFIX="" ;;
+esac
+DMG_PATH="$ROOT_DIR/dist/MyAgy-${VER}${ARCH_SUFFIX}.dmg"
 STAGING_DIR="/tmp/myagy-dmg-staging"
 
 cleanup() {
