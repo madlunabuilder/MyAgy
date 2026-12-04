@@ -252,6 +252,76 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         toggleInspector(tab)
     }
 
+    func sidebarDidRequestArchiveSession(_ id: String, folderId: String?) {
+        sessionStore.archiveSession(id: id, folderId: folderId)
+        sidebarController.revealArchive()
+        refreshAllUI(wakeSelectedIfNeeded: false)
+    }
+
+    func sidebarDidRequestUnarchiveSession(_ id: String) {
+        sessionStore.unarchiveSession(id: id)
+        refreshAllUI(wakeSelectedIfNeeded: false)
+    }
+
+    func sidebarDidRequestCreateArchiveFolder(assigningSessionId: String?) {
+        presentTextPrompt(
+            title: "新建归档文件夹",
+            message: "输入虚拟文件夹名称：",
+            initial: "新建文件夹",
+            confirmTitle: "创建"
+        ) { [weak self] value in
+            guard let self, let value else { return }
+            if let folder = self.sessionStore.createArchiveFolder(name: value) {
+                if let sid = assigningSessionId {
+                    self.sessionStore.archiveSession(id: sid, folderId: folder.id)
+                }
+                self.sidebarController.revealArchive()
+                self.refreshAllUI(wakeSelectedIfNeeded: false)
+            }
+        }
+    }
+
+    func sidebarDidRequestRenameArchiveFolder(_ folderId: String) {
+        guard let folder = sessionStore.archiveFolders.first(where: { $0.id == folderId }) else { return }
+        presentTextPrompt(
+            title: "重命名归档文件夹",
+            message: "输入新的文件夹名称：",
+            initial: folder.name,
+            confirmTitle: "保存"
+        ) { [weak self] value in
+            guard let self, let value else { return }
+            self.sessionStore.renameArchiveFolder(id: folderId, name: value)
+            self.refreshAllUI(wakeSelectedIfNeeded: false)
+        }
+    }
+
+    func sidebarDidRequestDeleteArchiveFolder(_ folderId: String) {
+        guard let group = sessionStore.archiveFolderGroups.first(where: { $0.folder.id == folderId }) else { return }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "删除文件夹「\(group.folder.name)」？"
+        alert.informativeText = "其中的 \(group.sessions.count) 个会话会移回「未分类」，不会删除会话。"
+        let deleteBtn = alert.addButton(withTitle: "删除")
+        deleteBtn.hasDestructiveAction = true
+        alert.addButton(withTitle: "取消")
+
+        let handleConfirm: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard let self else { return }
+            if response == .alertFirstButtonReturn {
+                self.sessionStore.deleteArchiveFolder(id: folderId)
+                self.refreshAllUI(wakeSelectedIfNeeded: false)
+            }
+            self.workspaceController.focusActiveTerminal(from: self.terminalManager.allMountedTerminalViews())
+        }
+
+        if let window {
+            alert.beginSheetModal(for: window, completionHandler: handleConfirm)
+        } else {
+            handleConfirm(alert.runModal())
+        }
+    }
+
     func sidebarDidRequestRefreshSessions() {
         _ = sessionStore.reloadFromCLI(force: true)
         refreshTokenMetrics(force: true)
@@ -539,6 +609,8 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         sidebarController.reloadSessions(
             workspaceGroups: sessionStore.workspaceGroups,
             defaultSessions: sessionStore.defaultWorkspaceSessions,
+            archiveFolders: sessionStore.archiveFolderGroups,
+            unfiledArchivedSessions: sessionStore.unfiledArchivedSessions,
             selectedSessionId: sessionStore.selectedSessionId,
             activityProvider: { [weak self] id in
                 self?.activity(for: id) ?? .hibernated
@@ -591,32 +663,30 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         refreshAllUI(wakeSelectedIfNeeded: false)
     }
 
-    private func presentRenameAlert(for sessionId: String) {
-        guard let session = sessionStore.session(withId: sessionId) else { return }
-
+    private func presentTextPrompt(
+        title: String,
+        message: String,
+        initial: String,
+        confirmTitle: String,
+        completion: @escaping (String?) -> Void
+    ) {
         let alert = NSAlert()
-        alert.messageText = "重命名会话"
-        alert.informativeText = "输入新的显示名称（清空可恢复原始标题）："
-        alert.addButton(withTitle: "保存")
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: confirmTitle)
         alert.addButton(withTitle: "取消")
 
         let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
-        input.stringValue = session.title
+        input.stringValue = initial
         alert.accessoryView = input
         alert.window.initialFirstResponder = input
 
         let handleResult: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard let self else { return }
             if response == .alertFirstButtonReturn {
-                self.sessionStore.renameSession(id: sessionId, newTitle: input.stringValue)
-                if let updated = self.sessionStore.session(withId: sessionId),
-                   self.sessionStore.selectedSessionId == sessionId {
-                    self.metricsStore.selectedSessionTitle = updated.title
-                    if self.activeInspectorTab == .tokens {
-                        self.refreshTokenMetrics(force: false)
-                    }
-                }
-                self.refreshAllUI(wakeSelectedIfNeeded: false)
+                completion(input.stringValue)
+            } else {
+                completion(nil)
             }
             self.workspaceController.focusActiveTerminal(from: self.terminalManager.allMountedTerminalViews())
         }
@@ -627,6 +697,28 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         } else {
             let res = alert.runModal()
             handleResult(res)
+        }
+    }
+
+    private func presentRenameAlert(for sessionId: String) {
+        guard let session = sessionStore.session(withId: sessionId) else { return }
+
+        presentTextPrompt(
+            title: "重命名会话",
+            message: "输入新的显示名称（清空可恢复原始标题）：",
+            initial: session.title,
+            confirmTitle: "保存"
+        ) { [weak self] value in
+            guard let self, let value else { return }
+            self.sessionStore.renameSession(id: sessionId, newTitle: value)
+            if let updated = self.sessionStore.session(withId: sessionId),
+               self.sessionStore.selectedSessionId == sessionId {
+                self.metricsStore.selectedSessionTitle = updated.title
+                if self.activeInspectorTab == .tokens {
+                    self.refreshTokenMetrics(force: false)
+                }
+            }
+            self.refreshAllUI(wakeSelectedIfNeeded: false)
         }
     }
 

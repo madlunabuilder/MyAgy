@@ -11,6 +11,11 @@ protocol SidebarViewControllerDelegate: AnyObject {
     func sidebarDidRequestTogglePin(_ id: String)
     func sidebarDidRequestHibernateSession(_ id: String)
     func sidebarDidRequestDeleteSession(_ id: String)
+    func sidebarDidRequestArchiveSession(_ id: String, folderId: String?)
+    func sidebarDidRequestUnarchiveSession(_ id: String)
+    func sidebarDidRequestCreateArchiveFolder(assigningSessionId: String?)
+    func sidebarDidRequestRenameArchiveFolder(_ folderId: String)
+    func sidebarDidRequestDeleteArchiveFolder(_ folderId: String)
     func sidebarDidRequestToggleInspector(_ tab: RightInspectorTab)
     func sidebarDidRequestRefreshSessions()
 }
@@ -22,10 +27,14 @@ final class SidebarViewController: NSViewController,
 {
     weak var delegate: SidebarViewControllerDelegate?
 
-    // Three framed sections
+    private static let archiveDragType = NSPasteboard.PasteboardType("com.myagy.archived-session")
+    private static let archiveCollapsedDefaultsKey = "MyAgy.archiveCardCollapsed"
+
+    // Four framed sections
     private let actionsCard = FramedCardView()
     private let workspacesCard = FramedCardView()
     private let defaultWorkspaceCard = FramedCardView()
+    private let archiveCard = FramedCardView()
 
     // Section 1: Account + Token & Theme buttons (open right inspector panel)
     private let accountRowView = NSView()
@@ -66,14 +75,32 @@ final class SidebarViewController: NSViewController,
     private let defaultTableView = NSTableView()
     private let defaultEmptyLabel = NSTextField(labelWithString: "暂无未绑定目录的会话")
 
+    // Section 4: Archive (Collapsible + Virtual Folders)
+    private let archiveHeaderLabel = NSTextField(labelWithString: "归档")
+    private let archiveCountLabel = NSTextField(labelWithString: "(0)")
+    private let newArchiveFolderButton = NSButton(title: "+ 文件夹", target: nil, action: nil)
+    private let archiveCollapseButton = NSButton(frame: .zero)
+    private let archiveDivider = NSView()
+    private let archiveScrollView = NSScrollView()
+    private let archiveOutlineView = NSOutlineView()
+    private let archiveEmptyLabel = NSTextField(labelWithString: "暂无归档会话\n右键会话选择「归档」")
+
     private let outlineContextMenu = NSMenu()
     private let defaultContextMenu = NSMenu()
+    private let archiveContextMenu = NSMenu()
+
+    // Collapse constraints
+    private var isArchiveCollapsed: Bool = true
+    private var archiveCollapsedConstraint: NSLayoutConstraint!
+    private var archiveExpandedConstraints: [NSLayoutConstraint] = []
 
     // Data & Caches
     private var currentTheme: AppTheme = ThemeID.claudeCode.theme
     private var activeInspectorTab: RightInspectorTab? = nil
     private var workspaceGroups: [WorkspaceGroup] = []
     private var defaultSessions: [SessionItem] = []
+    private var archiveFolderGroups: [ArchiveFolderGroup] = []
+    private var unfiledArchivedSessions: [SessionItem] = []
     private var selectedSessionId: String?
     private var activityProvider: (String) -> SessionActivity = { _ in .hibernated }
 
@@ -81,11 +108,18 @@ final class SidebarViewController: NSViewController,
     private var workspaceNodeCache: [String: WorkspaceOutlineItem] = [:]
     private var sessionNodeCache: [String: SessionOutlineItem] = [:]
     private var collapsedWorkspacePaths: Set<String> = []
+
+    private var archiveRootNodes: [NSObject] = []
+    private var archiveFolderNodeCache: [String: ArchiveFolderOutlineItem] = [:]
+    private var archiveSessionNodeCache: [String: SessionOutlineItem] = [:]
+    private var collapsedArchiveFolderIds: Set<String> = []
     private var isProgrammaticSelection = false
 
     private enum ContextTarget {
         case workspace(WorkspaceGroup)
         case session(SessionItem)
+        case archiveFolder(ArchiveFolderGroup)
+        case archiveBackground
     }
     private var contextTarget: ContextTarget?
 
@@ -111,6 +145,7 @@ final class SidebarViewController: NSViewController,
         actionsCard.applyTheme(theme)
         workspacesCard.applyTheme(theme)
         defaultWorkspaceCard.applyTheme(theme)
+        archiveCard.applyTheme(theme)
 
         accountAvatarView.layer?.backgroundColor = theme.accentColor.cgColor
         accountAvatarLabel.textColor = .white
@@ -134,8 +169,16 @@ final class SidebarViewController: NSViewController,
         defaultDivider.layer?.backgroundColor = theme.borderColor.cgColor
         defaultEmptyLabel.textColor = theme.secondaryText
 
+        archiveHeaderLabel.textColor = theme.primaryText
+        archiveCountLabel.textColor = theme.secondaryText
+        newArchiveFolderButton.contentTintColor = theme.accentColor
+        archiveCollapseButton.contentTintColor = theme.secondaryText
+        archiveDivider.layer?.backgroundColor = theme.borderColor.cgColor
+        archiveEmptyLabel.textColor = theme.secondaryText
+
         defaultTableView.rowHeight = (30 * AppFonts.scale).rounded()
         reloadOutlinePreservingExpansion()
+        reloadArchiveOutlinePreservingExpansion()
         defaultTableView.reloadData()
         syncSelection()
     }
@@ -152,6 +195,10 @@ final class SidebarViewController: NSViewController,
         defaultHintLabel.font = AppFonts.ui(10.5, weight: .regular)
         newDefaultSessionButton.font = AppFonts.ui(11.5, weight: .medium)
         defaultEmptyLabel.font = AppFonts.ui(11.5, weight: .regular)
+        archiveHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
+        archiveCountLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
+        newArchiveFolderButton.font = AppFonts.ui(11.5, weight: .medium)
+        archiveEmptyLabel.font = AppFonts.ui(11.5, weight: .regular)
     }
 
     func updateAccount(name: String?) {
@@ -186,11 +233,15 @@ final class SidebarViewController: NSViewController,
     func reloadSessions(
         workspaceGroups: [WorkspaceGroup],
         defaultSessions: [SessionItem],
+        archiveFolders: [ArchiveFolderGroup],
+        unfiledArchivedSessions: [SessionItem],
         selectedSessionId: String?,
         activityProvider: @escaping (String) -> SessionActivity
     ) {
         self.workspaceGroups = workspaceGroups
         self.defaultSessions = defaultSessions
+        self.archiveFolderGroups = archiveFolders
+        self.unfiledArchivedSessions = unfiledArchivedSessions
         self.selectedSessionId = selectedSessionId
         self.activityProvider = activityProvider
 
@@ -201,7 +252,19 @@ final class SidebarViewController: NSViewController,
         defaultTableView.reloadData()
         defaultEmptyLabel.isHidden = !defaultSessions.isEmpty
 
+        rebuildArchiveOutlineNodes()
+        reloadArchiveOutlinePreservingExpansion()
+        let archivedCount = archiveFolders.reduce(0) { $0 + $1.sessions.count } + unfiledArchivedSessions.count
+        archiveCountLabel.stringValue = "(\(archivedCount))"
+        updateArchiveEmptyState()
+
         syncSelection()
+    }
+
+    func revealArchive() {
+        if isArchiveCollapsed {
+            setArchiveCollapsed(false)
+        }
     }
 
     // MARK: - Layout Setup
@@ -210,13 +273,25 @@ final class SidebarViewController: NSViewController,
         setupActionsCard()
         setupWorkspacesCard()
         setupDefaultWorkspaceCard()
+        setupArchiveCard()
 
         view.addSubview(actionsCard)
         view.addSubview(workspacesCard)
         view.addSubview(defaultWorkspaceCard)
+        view.addSubview(archiveCard)
 
         let heightRatio = workspacesCard.heightAnchor.constraint(equalTo: defaultWorkspaceCard.heightAnchor, multiplier: 1.38)
         heightRatio.priority = .defaultHigh
+
+        archiveCollapsedConstraint = archiveCard.heightAnchor.constraint(equalToConstant: 31)
+
+        let archiveMinH = archiveCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 80)
+        archiveMinH.priority = NSLayoutConstraint.Priority(999)
+        let archiveEqualDefaultH = archiveCard.heightAnchor.constraint(equalTo: defaultWorkspaceCard.heightAnchor)
+        archiveEqualDefaultH.priority = .defaultHigh
+        let archiveScrollBottom = archiveScrollView.bottomAnchor.constraint(equalTo: archiveCard.bottomAnchor, constant: -4)
+
+        archiveExpandedConstraints = [archiveMinH, archiveEqualDefaultH, archiveScrollBottom]
 
         NSLayoutConstraint.activate([
             actionsCard.topAnchor.constraint(equalTo: view.topAnchor, constant: 10),
@@ -226,15 +301,22 @@ final class SidebarViewController: NSViewController,
             workspacesCard.topAnchor.constraint(equalTo: actionsCard.bottomAnchor, constant: 10),
             workspacesCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
             workspacesCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
-            workspacesCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 150),
+            workspacesCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 110),
 
             defaultWorkspaceCard.topAnchor.constraint(equalTo: workspacesCard.bottomAnchor, constant: 10),
             defaultWorkspaceCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
             defaultWorkspaceCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
-            defaultWorkspaceCard.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10),
-            defaultWorkspaceCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 120),
+            defaultWorkspaceCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 80),
             heightRatio,
+
+            archiveCard.topAnchor.constraint(equalTo: defaultWorkspaceCard.bottomAnchor, constant: 10),
+            archiveCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
+            archiveCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
+            archiveCard.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10),
         ])
+
+        let savedCollapsed = (UserDefaults.standard.object(forKey: Self.archiveCollapsedDefaultsKey) as? Bool) ?? true
+        setArchiveCollapsed(savedCollapsed, persist: false)
     }
 
     private func setupActionsCard() {
@@ -488,6 +570,129 @@ final class SidebarViewController: NSViewController,
         ])
     }
 
+    private func setupArchiveCard() {
+        archiveHeaderLabel.translatesAutoresizingMaskIntoConstraints = false
+        archiveHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
+        let headerClick = NSClickGestureRecognizer(target: self, action: #selector(handleToggleArchiveCollapse))
+        archiveHeaderLabel.addGestureRecognizer(headerClick)
+
+        archiveCountLabel.translatesAutoresizingMaskIntoConstraints = false
+        archiveCountLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
+
+        newArchiveFolderButton.translatesAutoresizingMaskIntoConstraints = false
+        newArchiveFolderButton.isBordered = false
+        newArchiveFolderButton.font = AppFonts.ui(11.5, weight: .medium)
+        newArchiveFolderButton.target = self
+        newArchiveFolderButton.action = #selector(handleNewArchiveFolder)
+        newArchiveFolderButton.toolTip = "在归档区域新建虚拟文件夹"
+
+        archiveCollapseButton.translatesAutoresizingMaskIntoConstraints = false
+        archiveCollapseButton.isBordered = false
+        archiveCollapseButton.imageScaling = .scaleProportionallyDown
+        archiveCollapseButton.target = self
+        archiveCollapseButton.action = #selector(handleToggleArchiveCollapse)
+
+        archiveDivider.translatesAutoresizingMaskIntoConstraints = false
+        archiveDivider.wantsLayer = true
+
+        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("ArchiveOutlineCol"))
+        col.resizingMask = .autoresizingMask
+        archiveOutlineView.addTableColumn(col)
+        archiveOutlineView.outlineTableColumn = col
+        archiveOutlineView.headerView = nil
+        archiveOutlineView.backgroundColor = .clear
+        archiveOutlineView.indentationPerLevel = 10
+        archiveOutlineView.intercellSpacing = NSSize(width: 0, height: 2)
+        archiveOutlineView.selectionHighlightStyle = .regular
+        archiveOutlineView.dataSource = self
+        archiveOutlineView.delegate = self
+        archiveOutlineView.registerForDraggedTypes([Self.archiveDragType])
+        archiveOutlineView.setDraggingSourceOperationMask(.move, forLocal: true)
+
+        archiveContextMenu.delegate = self
+        archiveOutlineView.menu = archiveContextMenu
+
+        archiveScrollView.translatesAutoresizingMaskIntoConstraints = false
+        archiveScrollView.drawsBackground = false
+        archiveScrollView.hasVerticalScroller = true
+        archiveScrollView.autohidesScrollers = true
+        archiveScrollView.documentView = archiveOutlineView
+
+        archiveEmptyLabel.translatesAutoresizingMaskIntoConstraints = false
+        archiveEmptyLabel.font = AppFonts.ui(11.5, weight: .regular)
+        archiveEmptyLabel.alignment = .center
+        archiveEmptyLabel.lineBreakMode = .byWordWrapping
+        archiveEmptyLabel.maximumNumberOfLines = 2
+
+        archiveCard.addSubview(archiveHeaderLabel)
+        archiveCard.addSubview(archiveCountLabel)
+        archiveCard.addSubview(newArchiveFolderButton)
+        archiveCard.addSubview(archiveCollapseButton)
+        archiveCard.addSubview(archiveDivider)
+        archiveCard.addSubview(archiveScrollView)
+        archiveCard.addSubview(archiveEmptyLabel)
+
+        NSLayoutConstraint.activate([
+            archiveHeaderLabel.topAnchor.constraint(equalTo: archiveCard.topAnchor, constant: 7),
+            archiveHeaderLabel.leadingAnchor.constraint(equalTo: archiveCard.leadingAnchor, constant: 11),
+
+            archiveCountLabel.centerYAnchor.constraint(equalTo: archiveHeaderLabel.centerYAnchor),
+            archiveCountLabel.leadingAnchor.constraint(equalTo: archiveHeaderLabel.trailingAnchor, constant: 5),
+
+            archiveCollapseButton.centerYAnchor.constraint(equalTo: archiveHeaderLabel.centerYAnchor),
+            archiveCollapseButton.trailingAnchor.constraint(equalTo: archiveCard.trailingAnchor, constant: -8),
+            archiveCollapseButton.widthAnchor.constraint(equalToConstant: 16),
+            archiveCollapseButton.heightAnchor.constraint(equalToConstant: 16),
+
+            newArchiveFolderButton.centerYAnchor.constraint(equalTo: archiveHeaderLabel.centerYAnchor),
+            newArchiveFolderButton.trailingAnchor.constraint(equalTo: archiveCollapseButton.leadingAnchor, constant: -4),
+
+            archiveDivider.topAnchor.constraint(equalTo: archiveHeaderLabel.bottomAnchor, constant: 7),
+            archiveDivider.leadingAnchor.constraint(equalTo: archiveCard.leadingAnchor),
+            archiveDivider.trailingAnchor.constraint(equalTo: archiveCard.trailingAnchor),
+            archiveDivider.heightAnchor.constraint(equalToConstant: 1),
+
+            archiveScrollView.topAnchor.constraint(equalTo: archiveDivider.bottomAnchor, constant: 3),
+            archiveScrollView.leadingAnchor.constraint(equalTo: archiveCard.leadingAnchor, constant: 3),
+            archiveScrollView.trailingAnchor.constraint(equalTo: archiveCard.trailingAnchor, constant: -3),
+
+            archiveEmptyLabel.centerXAnchor.constraint(equalTo: archiveScrollView.centerXAnchor),
+            archiveEmptyLabel.centerYAnchor.constraint(equalTo: archiveScrollView.centerYAnchor),
+            archiveEmptyLabel.leadingAnchor.constraint(greaterThanOrEqualTo: archiveCard.leadingAnchor, constant: 14),
+            archiveEmptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: archiveCard.trailingAnchor, constant: -14),
+        ])
+    }
+
+    private func setArchiveCollapsed(_ collapsed: Bool, persist: Bool = true) {
+        isArchiveCollapsed = collapsed
+        if persist {
+            UserDefaults.standard.set(collapsed, forKey: Self.archiveCollapsedDefaultsKey)
+        }
+
+        if collapsed {
+            NSLayoutConstraint.deactivate(archiveExpandedConstraints)
+            archiveCollapsedConstraint.isActive = true
+        } else {
+            archiveCollapsedConstraint.isActive = false
+            NSLayoutConstraint.activate(archiveExpandedConstraints)
+        }
+
+        archiveDivider.isHidden = collapsed
+        archiveScrollView.isHidden = collapsed
+        updateArchiveEmptyState()
+
+        let symbolName = collapsed ? "chevron.right" : "chevron.down"
+        archiveCollapseButton.image = NSImage(
+            systemSymbolName: symbolName,
+            accessibilityDescription: collapsed ? "展开归档" : "收起归档"
+        )
+        archiveCollapseButton.toolTip = collapsed ? "展开归档区域" : "收起归档区域"
+    }
+
+    private func updateArchiveEmptyState() {
+        archiveEmptyLabel.isHidden = isArchiveCollapsed || !archiveRootNodes.isEmpty
+    }
+
     // MARK: - Helpers
 
     private func reloadOutlinePreservingExpansion() {
@@ -495,6 +700,16 @@ final class SidebarViewController: NSViewController,
         for node in workspaceNodes {
             if !collapsedWorkspacePaths.contains(node.group.path) {
                 outlineView.expandItem(node)
+            }
+        }
+    }
+
+    private func reloadArchiveOutlinePreservingExpansion() {
+        archiveOutlineView.reloadData()
+        for item in archiveRootNodes {
+            if let folderNode = item as? ArchiveFolderOutlineItem,
+               !collapsedArchiveFolderIds.contains(folderNode.group.folder.id) {
+                archiveOutlineView.expandItem(folderNode)
             }
         }
     }
@@ -528,6 +743,43 @@ final class SidebarViewController: NSViewController,
         workspaceNodes = nextNodes
     }
 
+    private func rebuildArchiveOutlineNodes() {
+        var nextRoots: [NSObject] = []
+        var activeFolderIds: Set<String> = []
+        var activeSessionIds: Set<String> = []
+
+        for group in archiveFolderGroups {
+            activeFolderIds.insert(group.folder.id)
+            let node = archiveFolderNodeCache[group.folder.id] ?? ArchiveFolderOutlineItem(group: group)
+            node.group = group
+            node.childNodes = group.sessions.map { session in
+                activeSessionIds.insert(session.id)
+                let child = archiveSessionNodeCache[session.id] ?? SessionOutlineItem(session: session)
+                child.session = session
+                archiveSessionNodeCache[session.id] = child
+                return child
+            }
+            archiveFolderNodeCache[group.folder.id] = node
+            nextRoots.append(node)
+        }
+
+        for session in unfiledArchivedSessions {
+            activeSessionIds.insert(session.id)
+            let node = archiveSessionNodeCache[session.id] ?? SessionOutlineItem(session: session)
+            node.session = session
+            archiveSessionNodeCache[session.id] = node
+            nextRoots.append(node)
+        }
+
+        for key in archiveFolderNodeCache.keys where !activeFolderIds.contains(key) {
+            archiveFolderNodeCache.removeValue(forKey: key)
+        }
+        for key in archiveSessionNodeCache.keys where !activeSessionIds.contains(key) {
+            archiveSessionNodeCache.removeValue(forKey: key)
+        }
+        archiveRootNodes = nextRoots
+    }
+
     private func syncSelection() {
         isProgrammaticSelection = true
         defer { isProgrammaticSelection = false }
@@ -538,11 +790,24 @@ final class SidebarViewController: NSViewController,
             if row >= 0 {
                 outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
                 outlineView.scrollRowToVisible(row)
+                archiveOutlineView.deselectAll(nil)
                 defaultTableView.deselectAll(nil)
                 return
             }
         }
         outlineView.deselectAll(nil)
+
+        if let selectedSessionId,
+           let node = archiveSessionNodeCache[selectedSessionId] {
+            let row = archiveOutlineView.row(forItem: node)
+            if row >= 0 {
+                archiveOutlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                archiveOutlineView.scrollRowToVisible(row)
+                defaultTableView.deselectAll(nil)
+                return
+            }
+        }
+        archiveOutlineView.deselectAll(nil)
 
         if let selectedSessionId,
            let row = defaultSessions.firstIndex(where: { $0.id == selectedSessionId }) {
@@ -553,9 +818,19 @@ final class SidebarViewController: NSViewController,
         }
     }
 
-    // MARK: - NSOutlineViewDataSource & Delegate (Section 2)
+    // MARK: - NSOutlineViewDataSource & Delegate (Section 2 & Section 4)
 
     func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
+        if outlineView === archiveOutlineView {
+            if item == nil {
+                return archiveRootNodes.count
+            }
+            if let folderNode = item as? ArchiveFolderOutlineItem {
+                return folderNode.childNodes.count
+            }
+            return 0
+        }
+
         if item == nil {
             return workspaceNodes.count
         }
@@ -566,6 +841,16 @@ final class SidebarViewController: NSViewController,
     }
 
     func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
+        if outlineView === archiveOutlineView {
+            if item == nil {
+                return archiveRootNodes[index]
+            }
+            if let folderNode = item as? ArchiveFolderOutlineItem {
+                return folderNode.childNodes[index]
+            }
+            fatalError("Unexpected archive outline parent")
+        }
+
         if item == nil {
             return workspaceNodes[index]
         }
@@ -576,15 +861,36 @@ final class SidebarViewController: NSViewController,
     }
 
     func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
-        item is WorkspaceOutlineItem
+        if outlineView === archiveOutlineView {
+            return item is ArchiveFolderOutlineItem
+        }
+        return item is WorkspaceOutlineItem
     }
 
     func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
+        if outlineView === archiveOutlineView {
+            let base: CGFloat = (item is ArchiveFolderOutlineItem) ? 28 : 30
+            return (base * AppFonts.scale).rounded()
+        }
         let base: CGFloat = (item is WorkspaceOutlineItem) ? 28 : 30
         return (base * AppFonts.scale).rounded()
     }
 
     func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool {
+        if outlineView === archiveOutlineView {
+            if let folderNode = item as? ArchiveFolderOutlineItem {
+                if outlineView.isItemExpanded(folderNode) {
+                    collapsedArchiveFolderIds.insert(folderNode.group.folder.id)
+                    outlineView.collapseItem(folderNode)
+                } else {
+                    collapsedArchiveFolderIds.remove(folderNode.group.folder.id)
+                    outlineView.expandItem(folderNode)
+                }
+                return false
+            }
+            return item is SessionOutlineItem
+        }
+
         if let groupNode = item as? WorkspaceOutlineItem {
             if outlineView.isItemExpanded(groupNode) {
                 collapsedWorkspacePaths.insert(groupNode.group.path)
@@ -599,6 +905,34 @@ final class SidebarViewController: NSViewController,
     }
 
     func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
+        if outlineView === archiveOutlineView {
+            if let folderNode = item as? ArchiveFolderOutlineItem {
+                let identifier = NSUserInterfaceItemIdentifier("ArchiveFolderCell")
+                let cell = (outlineView.makeView(withIdentifier: identifier, owner: self) as? ArchiveFolderCellView) ?? {
+                    let v = ArchiveFolderCellView()
+                    v.identifier = identifier
+                    return v
+                }()
+                cell.configure(group: folderNode.group, theme: currentTheme)
+                return cell
+            }
+
+            if let sessionNode = item as? SessionOutlineItem {
+                let session = sessionNode.session
+                let identifier = NSUserInterfaceItemIdentifier("ArchiveSessionCell")
+                let cell = (outlineView.makeView(withIdentifier: identifier, owner: self) as? SessionItemCellView) ?? {
+                    let v = SessionItemCellView()
+                    v.identifier = identifier
+                    return v
+                }()
+                let activity = activityProvider(session.id)
+                cell.configure(session: session, activity: activity, theme: currentTheme, origin: session.displayPath)
+                return cell
+            }
+
+            return nil
+        }
+
         if let groupNode = item as? WorkspaceOutlineItem {
             let identifier = NSUserInterfaceItemIdentifier("WorkspaceGroupCell")
             let cell = (outlineView.makeView(withIdentifier: identifier, owner: self) as? WorkspaceGroupCellView) ?? {
@@ -628,13 +962,74 @@ final class SidebarViewController: NSViewController,
         return nil
     }
 
+    func outlineView(_ outlineView: NSOutlineView, pasteboardWriterForItem item: Any) -> NSPasteboardWriting? {
+        guard outlineView === archiveOutlineView,
+              let sessionNode = item as? SessionOutlineItem else {
+            return nil
+        }
+        let pbItem = NSPasteboardItem()
+        pbItem.setString(sessionNode.session.id, forType: Self.archiveDragType)
+        return pbItem
+    }
+
+    func outlineView(
+        _ outlineView: NSOutlineView,
+        validateDrop info: NSDraggingInfo,
+        proposedItem item: Any?,
+        proposedChildIndex index: Int
+    ) -> NSDragOperation {
+        guard outlineView === archiveOutlineView,
+              let sid = info.draggingPasteboard.string(forType: Self.archiveDragType),
+              !sid.isEmpty else {
+            return []
+        }
+
+        if let folderNode = item as? ArchiveFolderOutlineItem {
+            outlineView.setDropItem(folderNode, dropChildIndex: NSOutlineViewDropOnItemIndex)
+            return .move
+        }
+        if let sessionNode = item as? SessionOutlineItem {
+            let parent = outlineView.parent(forItem: sessionNode)
+            outlineView.setDropItem(parent, dropChildIndex: NSOutlineViewDropOnItemIndex)
+            return .move
+        }
+        if item == nil {
+            outlineView.setDropItem(nil, dropChildIndex: NSOutlineViewDropOnItemIndex)
+            return .move
+        }
+        return []
+    }
+
+    func outlineView(
+        _ outlineView: NSOutlineView,
+        acceptDrop info: NSDraggingInfo,
+        item: Any?,
+        childIndex index: Int
+    ) -> Bool {
+        guard outlineView === archiveOutlineView,
+              let sid = info.draggingPasteboard.string(forType: Self.archiveDragType),
+              !sid.isEmpty else {
+            return false
+        }
+        let folderId = (item as? ArchiveFolderOutlineItem)?.group.folder.id
+        delegate?.sidebarDidRequestArchiveSession(sid, folderId: folderId)
+        return true
+    }
+
     func outlineViewSelectionDidChange(_ notification: Notification) {
         guard !isProgrammaticSelection else { return }
-        let row = outlineView.selectedRow
-        guard row >= 0, let sessionNode = outlineView.item(atRow: row) as? SessionOutlineItem else { return }
+        guard let sourceOutline = notification.object as? NSOutlineView else { return }
+        let row = sourceOutline.selectedRow
+        guard row >= 0, let sessionNode = sourceOutline.item(atRow: row) as? SessionOutlineItem else { return }
 
         isProgrammaticSelection = true
-        defaultTableView.deselectAll(nil)
+        if sourceOutline === outlineView {
+            archiveOutlineView.deselectAll(nil)
+            defaultTableView.deselectAll(nil)
+        } else if sourceOutline === archiveOutlineView {
+            outlineView.deselectAll(nil)
+            defaultTableView.deselectAll(nil)
+        }
         isProgrammaticSelection = false
 
         delegate?.sidebarDidSelectSession(sessionNode.session.id)
@@ -667,6 +1062,7 @@ final class SidebarViewController: NSViewController,
 
         isProgrammaticSelection = true
         outlineView.deselectAll(nil)
+        archiveOutlineView.deselectAll(nil)
         isProgrammaticSelection = false
 
         delegate?.sidebarDidSelectSession(defaultSessions[row].id)
@@ -694,6 +1090,23 @@ final class SidebarViewController: NSViewController,
             let session = defaultSessions[row]
             contextTarget = .session(session)
             buildSessionMenu(menu, session: session)
+        } else if menu === archiveContextMenu {
+            let row = archiveOutlineView.clickedRow
+            if row < 0 {
+                contextTarget = .archiveBackground
+                menu.autoenablesItems = true
+                let newItem = menu.addItem(withTitle: "新建文件夹…", action: #selector(handleCtxNewArchiveFolder), keyEquivalent: "")
+                newItem.target = self
+                return
+            }
+            guard let item = archiveOutlineView.item(atRow: row) else { return }
+            if let folderNode = item as? ArchiveFolderOutlineItem {
+                contextTarget = .archiveFolder(folderNode.group)
+                buildArchiveFolderMenu(menu, group: folderNode.group)
+            } else if let sessionNode = item as? SessionOutlineItem {
+                contextTarget = .session(sessionNode.session)
+                buildSessionMenu(menu, session: sessionNode.session)
+            }
         }
     }
 
@@ -705,6 +1118,14 @@ final class SidebarViewController: NSViewController,
             menu.addItem(NSMenuItem.separator())
             menu.addItem(withTitle: "移除空工作区", action: #selector(handleCtxRemoveWorkspace), keyEquivalent: "").target = self
         }
+    }
+
+    private func buildArchiveFolderMenu(_ menu: NSMenu, group: ArchiveFolderGroup) {
+        menu.autoenablesItems = true
+        menu.addItem(withTitle: "重命名文件夹…", action: #selector(handleCtxRenameArchiveFolder), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "删除文件夹…", action: #selector(handleCtxDeleteArchiveFolder), keyEquivalent: "").target = self
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(withTitle: "新建文件夹…", action: #selector(handleCtxNewArchiveFolder), keyEquivalent: "").target = self
     }
 
     private func buildSessionMenu(_ menu: NSMenu, session: SessionItem) {
@@ -726,6 +1147,70 @@ final class SidebarViewController: NSViewController,
             hibernateItem.isEnabled = false
         }
 
+        if !session.isArchived {
+            if archiveFolderGroups.isEmpty {
+                let archiveItem = menu.addItem(withTitle: "归档", action: #selector(handleCtxArchiveToFolder(_:)), keyEquivalent: "")
+                archiveItem.target = self
+                archiveItem.representedObject = ""
+            } else {
+                let archiveItem = menu.addItem(withTitle: "归档", action: nil, keyEquivalent: "")
+                let sub = NSMenu()
+                sub.autoenablesItems = false
+
+                let unfiledItem = sub.addItem(withTitle: "未分类", action: #selector(handleCtxArchiveToFolder(_:)), keyEquivalent: "")
+                unfiledItem.target = self
+                unfiledItem.representedObject = ""
+
+                sub.addItem(NSMenuItem.separator())
+
+                for group in archiveFolderGroups {
+                    let fItem = sub.addItem(withTitle: group.folder.name, action: #selector(handleCtxArchiveToFolder(_:)), keyEquivalent: "")
+                    fItem.target = self
+                    fItem.representedObject = group.folder.id
+                }
+
+                sub.addItem(NSMenuItem.separator())
+
+                let newFolderItem = sub.addItem(withTitle: "新建文件夹…", action: #selector(handleCtxNewArchiveFolderForSession), keyEquivalent: "")
+                newFolderItem.target = self
+
+                archiveItem.submenu = sub
+            }
+        } else {
+            let currentFolderId = archiveFolderGroups.first(where: { group in
+                group.sessions.contains(where: { $0.id == session.id })
+            })?.folder.id
+
+            let moveItem = menu.addItem(withTitle: "移动到", action: nil, keyEquivalent: "")
+            let sub = NSMenu()
+            sub.autoenablesItems = false
+
+            let unfiledItem = sub.addItem(withTitle: "未分类", action: #selector(handleCtxArchiveToFolder(_:)), keyEquivalent: "")
+            unfiledItem.target = self
+            unfiledItem.representedObject = ""
+            unfiledItem.state = (currentFolderId == nil) ? .on : .off
+            unfiledItem.isEnabled = (currentFolderId != nil)
+
+            for group in archiveFolderGroups {
+                let isCurrent = (currentFolderId == group.folder.id)
+                let fItem = sub.addItem(withTitle: group.folder.name, action: #selector(handleCtxArchiveToFolder(_:)), keyEquivalent: "")
+                fItem.target = self
+                fItem.representedObject = group.folder.id
+                fItem.state = isCurrent ? .on : .off
+                fItem.isEnabled = !isCurrent
+            }
+
+            sub.addItem(NSMenuItem.separator())
+
+            let newFolderItem = sub.addItem(withTitle: "新建文件夹…", action: #selector(handleCtxNewArchiveFolderForSession), keyEquivalent: "")
+            newFolderItem.target = self
+
+            moveItem.submenu = sub
+
+            let unarchiveItem = menu.addItem(withTitle: "取消归档", action: #selector(handleCtxUnarchiveSession), keyEquivalent: "")
+            unarchiveItem.target = self
+        }
+
         menu.addItem(NSMenuItem.separator())
 
         let deleteItem = menu.addItem(withTitle: "删除…", action: #selector(handleCtxDeleteSession), keyEquivalent: "")
@@ -744,6 +1229,14 @@ final class SidebarViewController: NSViewController,
 
     @objc private func handleNewDefaultSession() {
         delegate?.sidebarDidRequestNewSession(workspacePath: nil)
+    }
+
+    @objc private func handleToggleArchiveCollapse() {
+        setArchiveCollapsed(!isArchiveCollapsed)
+    }
+
+    @objc private func handleNewArchiveFolder() {
+        delegate?.sidebarDidRequestCreateArchiveFolder(assigningSessionId: nil)
     }
 
     @objc private func handleCtxNewInWorkspace() {
@@ -785,6 +1278,42 @@ final class SidebarViewController: NSViewController,
     @objc private func handleCtxDeleteSession() {
         if case .session(let session) = contextTarget {
             delegate?.sidebarDidRequestDeleteSession(session.id)
+        }
+    }
+
+    @objc private func handleCtxArchiveToFolder(_ sender: NSMenuItem) {
+        if case .session(let session) = contextTarget {
+            let raw = (sender.representedObject as? String) ?? ""
+            let folderId: String? = raw.isEmpty ? nil : raw
+            delegate?.sidebarDidRequestArchiveSession(session.id, folderId: folderId)
+        }
+    }
+
+    @objc private func handleCtxUnarchiveSession() {
+        if case .session(let session) = contextTarget {
+            delegate?.sidebarDidRequestUnarchiveSession(session.id)
+        }
+    }
+
+    @objc private func handleCtxNewArchiveFolder() {
+        delegate?.sidebarDidRequestCreateArchiveFolder(assigningSessionId: nil)
+    }
+
+    @objc private func handleCtxNewArchiveFolderForSession() {
+        if case .session(let session) = contextTarget {
+            delegate?.sidebarDidRequestCreateArchiveFolder(assigningSessionId: session.id)
+        }
+    }
+
+    @objc private func handleCtxRenameArchiveFolder() {
+        if case .archiveFolder(let group) = contextTarget {
+            delegate?.sidebarDidRequestRenameArchiveFolder(group.folder.id)
+        }
+    }
+
+    @objc private func handleCtxDeleteArchiveFolder() {
+        if case .archiveFolder(let group) = contextTarget {
+            delegate?.sidebarDidRequestDeleteArchiveFolder(group.folder.id)
         }
     }
 }
@@ -937,6 +1466,15 @@ private final class WorkspaceOutlineItem: NSObject {
     }
 }
 
+private final class ArchiveFolderOutlineItem: NSObject {
+    var group: ArchiveFolderGroup
+    var childNodes: [SessionOutlineItem] = []
+
+    init(group: ArchiveFolderGroup) {
+        self.group = group
+    }
+}
+
 private final class SessionOutlineItem: NSObject {
     var session: SessionItem
 
@@ -1032,6 +1570,55 @@ private final class WorkspaceGroupCellView: NSTableCellView {
 
     @objc private func handleAdd() {
         onAddSession?(workspacePath)
+    }
+}
+
+private final class ArchiveFolderCellView: NSTableCellView {
+    private let folderLabel = NSTextField(labelWithString: "")
+    private let countLabel = NSTextField(labelWithString: "")
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setup()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setup()
+    }
+
+    private func setup() {
+        folderLabel.translatesAutoresizingMaskIntoConstraints = false
+        folderLabel.font = AppFonts.ui(12, weight: .semibold)
+        folderLabel.lineBreakMode = .byTruncatingTail
+        folderLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        countLabel.translatesAutoresizingMaskIntoConstraints = false
+        countLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
+        countLabel.setContentHuggingPriority(.required, for: .horizontal)
+        countLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        addSubview(folderLabel)
+        addSubview(countLabel)
+
+        NSLayoutConstraint.activate([
+            folderLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            folderLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            countLabel.leadingAnchor.constraint(equalTo: folderLabel.trailingAnchor, constant: 5),
+            countLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -6),
+            countLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    func configure(group: ArchiveFolderGroup, theme: AppTheme) {
+        folderLabel.font = AppFonts.ui(12, weight: .semibold)
+        countLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
+        folderLabel.stringValue = "🗂 \(group.folder.name)"
+        folderLabel.textColor = theme.primaryText
+        folderLabel.toolTip = group.folder.name
+        countLabel.stringValue = "(\(group.sessions.count))"
+        countLabel.textColor = theme.secondaryText
     }
 }
 
@@ -1186,14 +1773,18 @@ private final class SessionItemCellView: NSTableCellView {
         ])
     }
 
-    func configure(session: SessionItem, activity: SessionActivity, theme: AppTheme) {
+    func configure(session: SessionItem, activity: SessionActivity, theme: AppTheme, origin: String? = nil) {
         iconView.configure(activity: activity, theme: theme)
 
         titleLabel.font = AppFonts.ui(12.5, weight: .medium)
         let pinPrefix = session.isPinned ? "📌 " : ""
         titleLabel.stringValue = pinPrefix + session.title
         titleLabel.textColor = theme.primaryText
-        titleLabel.toolTip = session.title
+        if let origin, !origin.isEmpty {
+            titleLabel.toolTip = "\(session.title)\n来自：\(origin)"
+        } else {
+            titleLabel.toolTip = session.title
+        }
 
         timeLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
         timeLabel.stringValue = SessionItem.relativeText(for: session.lastModifiedAt)

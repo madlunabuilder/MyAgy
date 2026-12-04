@@ -15,13 +15,17 @@ private struct UserPreferences: Codable {
     var customTitles: [String: String] = [:]
     var pinnedIds: Set<String> = []
     var deletedIds: Set<String> = []
+    var archivedIds: Set<String> = []
+    var archiveFolders: [ArchiveFolder] = []
+    var archiveAssignments: [String: String] = [:]
     var customWorkspaces: [String] = []
     var workspaceOverrides: [String: String] = [:]
 
     enum CodingKeys: String, CodingKey {
         case theme, presetMode, barStyle, terminalFontSize
         case uiFontFamily, uiFontSize, terminalFontFamily
-        case customTitles, pinnedIds, deletedIds, customWorkspaces, workspaceOverrides
+        case customTitles, pinnedIds, deletedIds, archivedIds, archiveFolders, archiveAssignments
+        case customWorkspaces, workspaceOverrides
     }
 
     init() {}
@@ -38,6 +42,9 @@ private struct UserPreferences: Codable {
         customTitles = (try? c.decode([String: String].self, forKey: .customTitles)) ?? [:]
         pinnedIds = (try? c.decode(Set<String>.self, forKey: .pinnedIds)) ?? []
         deletedIds = (try? c.decode(Set<String>.self, forKey: .deletedIds)) ?? []
+        archivedIds = (try? c.decode(Set<String>.self, forKey: .archivedIds)) ?? []
+        archiveFolders = (try? c.decode([ArchiveFolder].self, forKey: .archiveFolders)) ?? []
+        archiveAssignments = (try? c.decode([String: String].self, forKey: .archiveAssignments)) ?? [:]
         customWorkspaces = (try? c.decode([String].self, forKey: .customWorkspaces)) ?? []
         workspaceOverrides = (try? c.decode([String: String].self, forKey: .workspaceOverrides)) ?? [:]
     }
@@ -59,7 +66,13 @@ final class SessionStore {
 
     private(set) var workspaceGroups: [WorkspaceGroup] = []
     private(set) var defaultWorkspaceSessions: [SessionItem] = []
+    private(set) var archiveFolderGroups: [ArchiveFolderGroup] = []
+    private(set) var unfiledArchivedSessions: [SessionItem] = []
     private(set) var selectedSessionId: String?
+
+    var archiveFolders: [ArchiveFolder] {
+        preferences.archiveFolders
+    }
 
     var currentTheme: AppTheme {
         let effectiveId: ThemeID = (preferences.presetMode == "default") ? .basic : preferences.theme
@@ -95,7 +108,10 @@ final class SessionStore {
     }
 
     var allSessions: [SessionItem] {
-        workspaceGroups.flatMap { $0.sessions } + defaultWorkspaceSessions
+        workspaceGroups.flatMap { $0.sessions }
+            + defaultWorkspaceSessions
+            + archiveFolderGroups.flatMap { $0.sessions }
+            + unfiledArchivedSessions
     }
 
     var pendingSessionIds: [String] {
@@ -229,6 +245,11 @@ final class SessionStore {
         pendingSessions.removeAll(where: { $0.id == id })
         pendingBaselines.removeValue(forKey: id)
         pendingRenamedIds.remove(id)
+        let removedArchive = preferences.archivedIds.remove(id) != nil
+        let removedAssign = preferences.archiveAssignments.removeValue(forKey: id) != nil
+        if removedArchive || removedAssign {
+            savePreferences()
+        }
         if pendingSessions.count != before {
             if selectedSessionId == id {
                 selectedSessionId = nil
@@ -275,6 +296,12 @@ final class SessionStore {
         }
         if preferences.pinnedIds.remove(pendingId) != nil {
             preferences.pinnedIds.insert(conversationId)
+        }
+        if preferences.archivedIds.remove(pendingId) != nil {
+            preferences.archivedIds.insert(conversationId)
+        }
+        if let assignedFolderId = preferences.archiveAssignments.removeValue(forKey: pendingId) {
+            preferences.archiveAssignments[conversationId] = assignedFolderId
         }
 
         pendingSessions.remove(at: idx)
@@ -350,6 +377,84 @@ final class SessionStore {
 
     func unmarkDeleted(id: String) {
         preferences.deletedIds.remove(id)
+        savePreferences()
+        rebuildGroupedSessions()
+        notifyChanged()
+    }
+
+    func archiveSession(id: String, folderId: String?) {
+        let resolvedFolderId: String?
+        if let folderId, preferences.archiveFolders.contains(where: { $0.id == folderId }) {
+            resolvedFolderId = folderId
+        } else {
+            resolvedFolderId = nil
+        }
+
+        let alreadyArchived = preferences.archivedIds.contains(id)
+        let existingFolderId = preferences.archiveAssignments[id]
+        if alreadyArchived && existingFolderId == resolvedFolderId {
+            return
+        }
+
+        preferences.archivedIds.insert(id)
+        if let resolvedFolderId {
+            preferences.archiveAssignments[id] = resolvedFolderId
+        } else {
+            preferences.archiveAssignments.removeValue(forKey: id)
+        }
+        savePreferences()
+        rebuildGroupedSessions()
+        notifyChanged()
+    }
+
+    func unarchiveSession(id: String) {
+        let removedArchive = preferences.archivedIds.remove(id) != nil
+        let removedAssign = preferences.archiveAssignments.removeValue(forKey: id) != nil
+        guard removedArchive || removedAssign else { return }
+        savePreferences()
+        rebuildGroupedSessions()
+        notifyChanged()
+    }
+
+    @discardableResult
+    func createArchiveFolder(name: String) -> ArchiveFolder? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let folder = ArchiveFolder(
+            id: UUID().uuidString,
+            name: trimmed,
+            createdAt: Date().timeIntervalSince1970
+        )
+        preferences.archiveFolders.append(folder)
+        savePreferences()
+        rebuildGroupedSessions()
+        notifyChanged()
+        return folder
+    }
+
+    func renameArchiveFolder(id: String, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let idx = preferences.archiveFolders.firstIndex(where: { $0.id == id }),
+              preferences.archiveFolders[idx].name != trimmed else {
+            return
+        }
+        preferences.archiveFolders[idx].name = trimmed
+        savePreferences()
+        rebuildGroupedSessions()
+        notifyChanged()
+    }
+
+    func deleteArchiveFolder(id: String) {
+        let beforeCount = preferences.archiveFolders.count
+        preferences.archiveFolders.removeAll(where: { $0.id == id })
+        var changed = (preferences.archiveFolders.count != beforeCount)
+        let keysToRemove = preferences.archiveAssignments.compactMap { ($0.value == id) ? $0.key : nil }
+        for key in keysToRemove {
+            preferences.archiveAssignments.removeValue(forKey: key)
+            changed = true
+        }
+        guard changed else { return }
         savePreferences()
         rebuildGroupedSessions()
         notifyChanged()
@@ -487,6 +592,7 @@ final class SessionStore {
         var sessions: [SessionItem] = pendingSessions.map { item in
             var copy = item
             copy.isPinned = preferences.pinnedIds.contains(item.id)
+            copy.isArchived = preferences.archivedIds.contains(item.id)
             return copy
         }
 
@@ -511,6 +617,7 @@ final class SessionStore {
             }
 
             let isPinned = preferences.pinnedIds.contains(conv.id)
+            let isArchived = preferences.archivedIds.contains(conv.id)
             sessions.append(
                 SessionItem(
                     id: conv.id,
@@ -522,10 +629,14 @@ final class SessionStore {
                     isPinned: isPinned,
                     stepCount: conv.stepCount,
                     lastModifiedAt: conv.lastModifiedAt,
-                    relativeTimeText: conv.relativeTimeText
+                    relativeTimeText: conv.relativeTimeText,
+                    isArchived: isArchived
                 )
             )
         }
+
+        let activeSessions = sessions.filter { !$0.isArchived }
+        let archivedSessions = sessions.filter { $0.isArchived }
 
         var workspaceSet: Set<String> = []
         for s in sessions {
@@ -542,7 +653,7 @@ final class SessionStore {
 
         var groups: [WorkspaceGroup] = workspaceSet.map { path in
             let folderName = URL(fileURLWithPath: path).lastPathComponent
-            let groupSessions = sortSessions(sessions.filter { $0.workspacePath == path })
+            let groupSessions = sortSessions(activeSessions.filter { $0.workspacePath == path })
             return WorkspaceGroup(
                 path: path,
                 name: folderName.isEmpty ? path : folderName,
@@ -563,8 +674,24 @@ final class SessionStore {
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
 
+        let validFolderIds = Set(preferences.archiveFolders.map(\.id))
+        let folderGroups: [ArchiveFolderGroup] = preferences.archiveFolders.map { folder in
+            let folderSessions = sortSessions(
+                archivedSessions.filter { preferences.archiveAssignments[$0.id] == folder.id }
+            )
+            return ArchiveFolderGroup(folder: folder, sessions: folderSessions)
+        }
+        let unfiledSessions = sortSessions(
+            archivedSessions.filter { session in
+                guard let fid = preferences.archiveAssignments[session.id] else { return true }
+                return !validFolderIds.contains(fid)
+            }
+        )
+
         self.workspaceGroups = groups
-        self.defaultWorkspaceSessions = sortSessions(sessions.filter { $0.workspacePath == nil })
+        self.defaultWorkspaceSessions = sortSessions(activeSessions.filter { $0.workspacePath == nil })
+        self.archiveFolderGroups = folderGroups
+        self.unfiledArchivedSessions = unfiledSessions
 
         if let selected = selectedSessionId,
            !allSessions.contains(where: { $0.id == selected }) {

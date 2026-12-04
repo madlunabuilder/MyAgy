@@ -65,6 +65,7 @@ struct SessionItem: Identifiable, Equatable {
     var stepCount: Int
     var lastModifiedAt: Date
     var relativeTimeText: String
+    var isArchived: Bool = false
 
     var effectiveWorkingDirectory: String {
         workspacePath ?? FileManager.default.homeDirectoryForCurrentUser.path
@@ -129,4 +130,17 @@ struct WorkspaceGroup: Identifiable, Equatable {
     var sessions: [SessionItem]
 
     var id: String { path }
+}
+
+struct ArchiveFolder: Codable, Equatable, Identifiable {
+    var id: String
+    var name: String
+    var createdAt: Double
+}
+
+struct ArchiveFolderGroup: Equatable, Identifiable {
+    var folder: ArchiveFolder
+    var sessions: [SessionItem]
+
+    var id: String { folder.id }
 }

@@ -289,6 +289,77 @@ enum SelfTestRunner {
             return 1
         }
 
+        // 4e. Archive
+        let archiveStore = SessionStore(dataDirectoryOverride: dataDir.path, agyDirectoryOverride: agyDir.path)
+        archiveStore.load()
+        let cid2 = "22222222-2222-2222-2222-222222222222"
+
+        archiveStore.archiveSession(id: cid2, folderId: nil)
+        guard archiveStore.defaultWorkspaceSessions.isEmpty,
+              archiveStore.unfiledArchivedSessions.map(\.id) == [cid2],
+              archiveStore.session(withId: cid2)?.isArchived == true,
+              archiveStore.allSessions.count == 2 else {
+            fputs("FAIL: archiveSession to unfiled mismatch\n", stderr)
+            return 1
+        }
+
+        guard let folderA = archiveStore.createArchiveFolder(name: "  项目A  "),
+              folderA.name == "项目A",
+              archiveStore.createArchiveFolder(name: "   ") == nil else {
+            fputs("FAIL: createArchiveFolder validation mismatch\n", stderr)
+            return 1
+        }
+
+        archiveStore.archiveSession(id: cid2, folderId: folderA.id)
+        guard archiveStore.unfiledArchivedSessions.isEmpty,
+              archiveStore.archiveFolderGroups.count == 1,
+              archiveStore.archiveFolderGroups[0].sessions.map(\.id) == [cid2] else {
+            fputs("FAIL: archiveSession to folder mismatch\n", stderr)
+            return 1
+        }
+
+        let archiveReloaded = SessionStore(dataDirectoryOverride: dataDir.path, agyDirectoryOverride: agyDir.path)
+        archiveReloaded.load()
+        guard archiveReloaded.archiveFolderGroups.count == 1,
+              archiveReloaded.archiveFolderGroups[0].folder.id == folderA.id,
+              archiveReloaded.archiveFolderGroups[0].folder.name == "项目A",
+              archiveReloaded.archiveFolderGroups[0].sessions.map(\.id) == [cid2],
+              archiveReloaded.unfiledArchivedSessions.isEmpty else {
+            fputs("FAIL: archive folder and assignment did not persist across reload\n", stderr)
+            return 1
+        }
+
+        archiveReloaded.renameArchiveFolder(id: folderA.id, name: "项目B")
+        guard archiveReloaded.archiveFolderGroups.first?.folder.name == "项目B" else {
+            fputs("FAIL: renameArchiveFolder did not update folder name\n", stderr)
+            return 1
+        }
+
+        archiveReloaded.deleteArchiveFolder(id: folderA.id)
+        guard archiveReloaded.archiveFolderGroups.isEmpty,
+              archiveReloaded.unfiledArchivedSessions.map(\.id) == [cid2] else {
+            fputs("FAIL: deleteArchiveFolder did not move sessions to unfiled\n", stderr)
+            return 1
+        }
+
+        archiveReloaded.unarchiveSession(id: cid2)
+        guard archiveReloaded.defaultWorkspaceSessions.count == 1,
+              archiveReloaded.unfiledArchivedSessions.isEmpty,
+              archiveReloaded.session(withId: cid2)?.isArchived == false else {
+            fputs("FAIL: unarchiveSession did not restore session to defaultWorkspaceSessions\n", stderr)
+            return 1
+        }
+
+        let pendingArc = archiveReloaded.createNewAgySession(workspacePath: nil)
+        archiveReloaded.archiveSession(id: pendingArc.id, folderId: nil)
+        let adoptedArc = archiveReloaded.adoptPendingSession(pendingId: pendingArc.id, conversationId: cid2)
+        guard adoptedArc,
+              archiveReloaded.session(withId: cid2)?.isArchived == true else {
+            fputs("FAIL: adoptPendingSession did not migrate archive state\n", stderr)
+            return 1
+        }
+        archiveReloaded.unarchiveSession(id: cid2)
+
         // 4c. Test SessionItem.relativeText
         let fixedNow = Date(timeIntervalSince1970: 1_796_300_000)
         guard SessionItem.relativeText(for: fixedNow.addingTimeInterval(-10), now: fixedNow) == "刚刚",
