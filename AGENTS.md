@@ -28,6 +28,12 @@
 4. `git commit -m "vX.Y.Z：<中文摘要>" -m "详见 CHANGELOG.md"`，然后 `git tag -a vX.Y.Z -m "MyAgy X.Y.Z"`。
 5. 不编译 Release 版，不打包，不推送。
 
+### 「临时提交」（功能没做完，但要换电脑继续）
+1. `git add -A`，检查 `git status -s`，不能包含 `.build/`、`dist/`、`.DS_Store`。
+2. `git commit -m "wip：<中文说明进度>"`。不改版本号，不写 CHANGELOG，不打 tag。
+3. 接着按「推送」的步骤推到 GitHub，方便另一台电脑「拉取」后继续开发。
+4. 等功能做完再「本地提交」时，正常升版本号、写 CHANGELOG，中间的 wip 提交保留在历史里就行，不需要合并。
+
 ### 「推送」（把代码同步给另一台电脑）
 1. `git fetch origin --tags`；如果远端有新提交，先 `git pull --rebase`，遇到冲突就停下来告诉用户。
 2. `git push --follow-tags`。只推送代码和 tag，不打包，不发 Release。
@@ -51,12 +57,19 @@
 - 系统要求 macOS 14+，并且需要已安装 Antigravity CLI（`agy`）。
 - 首次打开（应用未公证）：右键点击「打开」；或在「系统设置 → 隐私与安全性」里点「仍要打开」；或在终端执行 `xattr -dr com.apple.quarantine /Applications/MyAgy.app`。
 
-## 三、其他约定
-- 两台机器都可能改代码：开始新功能前先「拉取」，避免代码冲突和版本号撞车。
+## 三、分支与双机同步
+- 两台电脑都**直接在 `main` 分支上工作**，不开其他分支（同一个人，两台电脑轮流用）。
+- **换电脑的标准流程**：离开当前电脑前，先「本地提交」（或「临时提交」）再「推送」；到另一台电脑开始工作前，先「拉取」。
+- 同步一律用 `git pull --rebase`，保持提交历史是一条直线，不产生 merge 提交。rebase 遇到冲突就停下来，告诉用户冲突在哪些文件，不要自己选择保留哪一边。
+- 防止版本号撞车：「本地提交」之前先运行 `git fetch origin --tags`；如果远端已经有这个版本的 tag，或者远端 main 有本地没有的提交，先「拉取」，再和用户确认版本号。
+- 不要使用 `git push --force`、`git reset --hard`、`git stash`，也不要删除 tag，除非用户明确要求。
+
+## 四、其他约定
 - 编译或自检失败时，不要为了绕过失败而擅自改业务逻辑，停下来向用户汇报。
 - 在沙盒中执行 `git` 写操作、`hdiutil`、`gh` 时，可能需要越过沙盒权限。
 
-## 四、M4 首次配置（只需做一次）
+## 五、M4 首次配置（只需做一次）
 1. 安装命令行工具：`xcode-select --install`
 2. 安装 GitHub CLI 并登录：`gh auth login`（选择 SSH，账号 madlunabuilder）
 3. 克隆仓库：`git clone git@github.com:madlunabuilder/MyAgy.git`，之后在仓库目录里工作。
+4. 设置拉取默认用 rebase：`git config --global pull.rebase true`；并确认提交身份和 Air 一致：`git config --global user.name "madluna"`、`git config --global user.email "360188960+madlunabuilder@users.noreply.github.com"`。
