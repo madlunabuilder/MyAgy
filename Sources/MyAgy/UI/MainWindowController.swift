@@ -157,6 +157,9 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         explicitlyHibernatedIds.remove(created.id)
         metricsStore.selectedSessionId = nil
         metricsStore.selectedSessionTitle = created.title
+        if workspacePath == nil {
+            sidebarController.revealDefaultWorkspace()
+        }
         refreshAllUI(wakeSelectedIfNeeded: true)
     }
 

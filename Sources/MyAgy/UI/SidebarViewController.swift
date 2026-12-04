@@ -28,7 +28,9 @@ final class SidebarViewController: NSViewController,
     weak var delegate: SidebarViewControllerDelegate?
 
     private static let archiveDragType = NSPasteboard.PasteboardType("com.myagy.archived-session")
+    private static let defaultCollapsedDefaultsKey = "MyAgy.defaultCardCollapsed"
     private static let archiveCollapsedDefaultsKey = "MyAgy.archiveCardCollapsed"
+    private static let headerIconConfig = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
 
     // Four framed sections
     private let actionsCard = FramedCardView()
@@ -58,18 +60,20 @@ final class SidebarViewController: NSViewController,
     )
 
     // Section 2: Workspaces + Sessions
-    private let workspacesHeaderLabel = NSTextField(labelWithString: "工作区域")
-    private let refreshWorkspacesButton = NSButton(title: "↻", target: nil, action: nil)
-    private let addWorkspaceButton = NSButton(title: "+ 目录", target: nil, action: nil)
+    private let workspacesHeaderLabel = NSTextField(labelWithString: "工作区")
+    private let refreshWorkspacesButton = NSButton(frame: .zero)
+    private let addWorkspaceButton = NSButton(frame: .zero)
+    private let workspacesCollapseButton = NSButton(frame: .zero)
     private let workspacesDivider = NSView()
     private let outlineScrollView = NSScrollView()
     private let outlineView = NSOutlineView()
-    private let outlineEmptyLabel = NSTextField(labelWithString: "暂无工作区域，点击右上角「+ 目录」添加")
+    private let outlineEmptyLabel = NSTextField(labelWithString: "暂无工作区，点击右上角文件夹图标添加")
 
     // Section 3: Default Workspace (Unbound Sessions)
     private let defaultHeaderLabel = NSTextField(labelWithString: "默认工作区")
     private let defaultHintLabel = NSTextField(labelWithString: "未绑定")
-    private let newDefaultSessionButton = NSButton(title: "+ 新建", target: nil, action: nil)
+    private let newDefaultSessionButton = NSButton(frame: .zero)
+    private let defaultCollapseButton = NSButton(frame: .zero)
     private let defaultDivider = NSView()
     private let defaultScrollView = NSScrollView()
     private let defaultTableView = NSTableView()
@@ -78,7 +82,7 @@ final class SidebarViewController: NSViewController,
     // Section 4: Archive (Collapsible + Virtual Folders)
     private let archiveHeaderLabel = NSTextField(labelWithString: "归档")
     private let archiveCountLabel = NSTextField(labelWithString: "(0)")
-    private let newArchiveFolderButton = NSButton(title: "+ 文件夹", target: nil, action: nil)
+    private let newArchiveFolderButton = NSButton(frame: .zero)
     private let archiveCollapseButton = NSButton(frame: .zero)
     private let archiveDivider = NSView()
     private let archiveScrollView = NSScrollView()
@@ -90,6 +94,9 @@ final class SidebarViewController: NSViewController,
     private let archiveContextMenu = NSMenu()
 
     // Collapse constraints
+    private var isDefaultCollapsed: Bool = false
+    private var defaultCollapsedConstraint: NSLayoutConstraint!
+    private var defaultExpandedConstraints: [NSLayoutConstraint] = []
     private var isArchiveCollapsed: Bool = true
     private var archiveCollapsedConstraint: NSLayoutConstraint!
     private var archiveExpandedConstraints: [NSLayoutConstraint] = []
@@ -160,12 +167,14 @@ final class SidebarViewController: NSViewController,
         workspacesHeaderLabel.textColor = theme.primaryText
         refreshWorkspacesButton.contentTintColor = theme.secondaryText
         addWorkspaceButton.contentTintColor = theme.accentColor
+        workspacesCollapseButton.contentTintColor = theme.secondaryText
         workspacesDivider.layer?.backgroundColor = theme.borderColor.cgColor
         outlineEmptyLabel.textColor = theme.secondaryText
 
         defaultHeaderLabel.textColor = theme.primaryText
         defaultHintLabel.textColor = theme.secondaryText
         newDefaultSessionButton.contentTintColor = theme.accentColor
+        defaultCollapseButton.contentTintColor = theme.secondaryText
         defaultDivider.layer?.backgroundColor = theme.borderColor.cgColor
         defaultEmptyLabel.textColor = theme.secondaryText
 
@@ -188,16 +197,12 @@ final class SidebarViewController: NSViewController,
         accountNameLabel.font = AppFonts.ui(12.5, weight: .semibold)
         accountSubtitleLabel.font = AppFonts.ui(10.5, weight: .regular)
         workspacesHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
-        refreshWorkspacesButton.font = AppFonts.ui(12.5, weight: .medium)
-        addWorkspaceButton.font = AppFonts.ui(11.5, weight: .medium)
         outlineEmptyLabel.font = AppFonts.ui(11.5, weight: .regular)
         defaultHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
         defaultHintLabel.font = AppFonts.ui(10.5, weight: .regular)
-        newDefaultSessionButton.font = AppFonts.ui(11.5, weight: .medium)
         defaultEmptyLabel.font = AppFonts.ui(11.5, weight: .regular)
         archiveHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
         archiveCountLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
-        newArchiveFolderButton.font = AppFonts.ui(11.5, weight: .medium)
         archiveEmptyLabel.font = AppFonts.ui(11.5, weight: .regular)
     }
 
@@ -250,7 +255,7 @@ final class SidebarViewController: NSViewController,
         outlineEmptyLabel.isHidden = !workspaceNodes.isEmpty
 
         defaultTableView.reloadData()
-        defaultEmptyLabel.isHidden = !defaultSessions.isEmpty
+        updateDefaultEmptyState()
 
         rebuildArchiveOutlineNodes()
         reloadArchiveOutlinePreservingExpansion()
@@ -261,6 +266,12 @@ final class SidebarViewController: NSViewController,
         syncSelection()
     }
 
+    func revealDefaultWorkspace() {
+        if isDefaultCollapsed {
+            setDefaultCollapsed(false)
+        }
+    }
+
     func revealArchive() {
         if isArchiveCollapsed {
             setArchiveCollapsed(false)
@@ -268,6 +279,32 @@ final class SidebarViewController: NSViewController,
     }
 
     // MARK: - Layout Setup
+
+    private func makeHeaderSymbol(_ name: String, accessibilityDescription: String) -> NSImage? {
+        NSImage(systemSymbolName: name, accessibilityDescription: accessibilityDescription)?
+            .withSymbolConfiguration(Self.headerIconConfig)
+    }
+
+    private func configureHeaderIconButton(
+        _ button: NSButton,
+        symbol: String,
+        tooltip: String,
+        action: Selector
+    ) {
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.isBordered = false
+        button.title = ""
+        button.imagePosition = .imageOnly
+        button.imageScaling = .scaleProportionallyDown
+        button.image = makeHeaderSymbol(symbol, accessibilityDescription: tooltip)
+        button.target = self
+        button.action = action
+        button.toolTip = tooltip
+        NSLayoutConstraint.activate([
+            button.widthAnchor.constraint(equalToConstant: 18),
+            button.heightAnchor.constraint(equalToConstant: 18),
+        ])
+    }
 
     private func setupLayout() {
         setupActionsCard()
@@ -280,18 +317,27 @@ final class SidebarViewController: NSViewController,
         view.addSubview(defaultWorkspaceCard)
         view.addSubview(archiveCard)
 
-        let heightRatio = workspacesCard.heightAnchor.constraint(equalTo: defaultWorkspaceCard.heightAnchor, multiplier: 1.38)
-        heightRatio.priority = .defaultHigh
+        defaultCollapsedConstraint = defaultWorkspaceCard.heightAnchor.constraint(equalToConstant: 31)
+        let defaultMinH = defaultWorkspaceCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 80)
+        defaultMinH.priority = NSLayoutConstraint.Priority(999)
+        let defaultHeightRatio = defaultWorkspaceCard.heightAnchor.constraint(
+            equalTo: workspacesCard.heightAnchor,
+            multiplier: 1.0 / 1.38
+        )
+        defaultHeightRatio.priority = .defaultHigh
+        let defaultScrollBottom = defaultScrollView.bottomAnchor.constraint(equalTo: defaultWorkspaceCard.bottomAnchor, constant: -4)
+        defaultExpandedConstraints = [defaultMinH, defaultHeightRatio, defaultScrollBottom]
 
         archiveCollapsedConstraint = archiveCard.heightAnchor.constraint(equalToConstant: 31)
-
         let archiveMinH = archiveCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 80)
         archiveMinH.priority = NSLayoutConstraint.Priority(999)
-        let archiveEqualDefaultH = archiveCard.heightAnchor.constraint(equalTo: defaultWorkspaceCard.heightAnchor)
-        archiveEqualDefaultH.priority = .defaultHigh
+        let archiveHeightRatio = archiveCard.heightAnchor.constraint(
+            equalTo: workspacesCard.heightAnchor,
+            multiplier: 1.0 / 1.38
+        )
+        archiveHeightRatio.priority = .defaultHigh
         let archiveScrollBottom = archiveScrollView.bottomAnchor.constraint(equalTo: archiveCard.bottomAnchor, constant: -4)
-
-        archiveExpandedConstraints = [archiveMinH, archiveEqualDefaultH, archiveScrollBottom]
+        archiveExpandedConstraints = [archiveMinH, archiveHeightRatio, archiveScrollBottom]
 
         NSLayoutConstraint.activate([
             actionsCard.topAnchor.constraint(equalTo: view.topAnchor, constant: 10),
@@ -306,8 +352,6 @@ final class SidebarViewController: NSViewController,
             defaultWorkspaceCard.topAnchor.constraint(equalTo: workspacesCard.bottomAnchor, constant: 10),
             defaultWorkspaceCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
             defaultWorkspaceCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
-            defaultWorkspaceCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 80),
-            heightRatio,
 
             archiveCard.topAnchor.constraint(equalTo: defaultWorkspaceCard.bottomAnchor, constant: 10),
             archiveCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
@@ -315,8 +359,10 @@ final class SidebarViewController: NSViewController,
             archiveCard.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10),
         ])
 
-        let savedCollapsed = (UserDefaults.standard.object(forKey: Self.archiveCollapsedDefaultsKey) as? Bool) ?? true
-        setArchiveCollapsed(savedCollapsed, persist: false)
+        let savedDefaultCollapsed = (UserDefaults.standard.object(forKey: Self.defaultCollapsedDefaultsKey) as? Bool) ?? false
+        setDefaultCollapsed(savedDefaultCollapsed, persist: false)
+        let savedArchiveCollapsed = (UserDefaults.standard.object(forKey: Self.archiveCollapsedDefaultsKey) as? Bool) ?? true
+        setArchiveCollapsed(savedArchiveCollapsed, persist: false)
     }
 
     private func setupActionsCard() {
@@ -418,19 +464,24 @@ final class SidebarViewController: NSViewController,
         workspacesHeaderLabel.translatesAutoresizingMaskIntoConstraints = false
         workspacesHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
 
-        refreshWorkspacesButton.translatesAutoresizingMaskIntoConstraints = false
-        refreshWorkspacesButton.isBordered = false
-        refreshWorkspacesButton.font = AppFonts.ui(12.5, weight: .medium)
-        refreshWorkspacesButton.target = self
-        refreshWorkspacesButton.action = #selector(handleRefreshSessions)
-        refreshWorkspacesButton.toolTip = "重新扫描工作区与会话 (⌘R)"
-
-        addWorkspaceButton.translatesAutoresizingMaskIntoConstraints = false
-        addWorkspaceButton.isBordered = false
-        addWorkspaceButton.font = AppFonts.ui(11.5, weight: .medium)
-        addWorkspaceButton.target = self
-        addWorkspaceButton.action = #selector(handleAddWorkspace)
-        addWorkspaceButton.toolTip = "添加项目工作区目录 (⇧⌘O)"
+        configureHeaderIconButton(
+            refreshWorkspacesButton,
+            symbol: "arrow.clockwise",
+            tooltip: "重新扫描工作区与会话 (⌘R)",
+            action: #selector(handleRefreshSessions)
+        )
+        configureHeaderIconButton(
+            addWorkspaceButton,
+            symbol: "folder.badge.plus",
+            tooltip: "添加工作区目录 (⇧⌘O)",
+            action: #selector(handleAddWorkspace)
+        )
+        configureHeaderIconButton(
+            workspacesCollapseButton,
+            symbol: "chevron.down",
+            tooltip: "折叠全部工作区",
+            action: #selector(handleToggleAllWorkspaceGroups)
+        )
 
         workspacesDivider.translatesAutoresizingMaskIntoConstraints = false
         workspacesDivider.wantsLayer = true
@@ -465,6 +516,7 @@ final class SidebarViewController: NSViewController,
         workspacesCard.addSubview(workspacesHeaderLabel)
         workspacesCard.addSubview(refreshWorkspacesButton)
         workspacesCard.addSubview(addWorkspaceButton)
+        workspacesCard.addSubview(workspacesCollapseButton)
         workspacesCard.addSubview(workspacesDivider)
         workspacesCard.addSubview(outlineScrollView)
         workspacesCard.addSubview(outlineEmptyLabel)
@@ -473,12 +525,14 @@ final class SidebarViewController: NSViewController,
             workspacesHeaderLabel.topAnchor.constraint(equalTo: workspacesCard.topAnchor, constant: 7),
             workspacesHeaderLabel.leadingAnchor.constraint(equalTo: workspacesCard.leadingAnchor, constant: 11),
 
+            workspacesCollapseButton.centerYAnchor.constraint(equalTo: workspacesHeaderLabel.centerYAnchor),
+            workspacesCollapseButton.trailingAnchor.constraint(equalTo: workspacesCard.trailingAnchor, constant: -8),
+
             addWorkspaceButton.centerYAnchor.constraint(equalTo: workspacesHeaderLabel.centerYAnchor),
-            addWorkspaceButton.trailingAnchor.constraint(equalTo: workspacesCard.trailingAnchor, constant: -8),
+            addWorkspaceButton.trailingAnchor.constraint(equalTo: workspacesCollapseButton.leadingAnchor, constant: -4),
 
             refreshWorkspacesButton.centerYAnchor.constraint(equalTo: workspacesHeaderLabel.centerYAnchor),
             refreshWorkspacesButton.trailingAnchor.constraint(equalTo: addWorkspaceButton.leadingAnchor, constant: -4),
-            refreshWorkspacesButton.widthAnchor.constraint(equalToConstant: 20),
 
             workspacesDivider.topAnchor.constraint(equalTo: workspacesHeaderLabel.bottomAnchor, constant: 7),
             workspacesDivider.leadingAnchor.constraint(equalTo: workspacesCard.leadingAnchor),
@@ -495,21 +549,31 @@ final class SidebarViewController: NSViewController,
             outlineEmptyLabel.leadingAnchor.constraint(greaterThanOrEqualTo: workspacesCard.leadingAnchor, constant: 14),
             outlineEmptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: workspacesCard.trailingAnchor, constant: -14),
         ])
+
+        updateWorkspacesCollapseButton()
     }
 
     private func setupDefaultWorkspaceCard() {
         defaultHeaderLabel.translatesAutoresizingMaskIntoConstraints = false
         defaultHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
+        let defaultHeaderClick = NSClickGestureRecognizer(target: self, action: #selector(handleToggleDefaultCollapse))
+        defaultHeaderLabel.addGestureRecognizer(defaultHeaderClick)
 
         defaultHintLabel.translatesAutoresizingMaskIntoConstraints = false
         defaultHintLabel.font = AppFonts.ui(10.5, weight: .regular)
 
-        newDefaultSessionButton.translatesAutoresizingMaskIntoConstraints = false
-        newDefaultSessionButton.isBordered = false
-        newDefaultSessionButton.font = AppFonts.ui(11.5, weight: .medium)
-        newDefaultSessionButton.target = self
-        newDefaultSessionButton.action = #selector(handleNewDefaultSession)
-        newDefaultSessionButton.toolTip = "在默认工作区新建未绑定目录的 AI 会话"
+        configureHeaderIconButton(
+            newDefaultSessionButton,
+            symbol: "plus",
+            tooltip: "在默认工作区新建会话",
+            action: #selector(handleNewDefaultSession)
+        )
+        configureHeaderIconButton(
+            defaultCollapseButton,
+            symbol: "chevron.down",
+            tooltip: "收起默认工作区",
+            action: #selector(handleToggleDefaultCollapse)
+        )
 
         defaultDivider.translatesAutoresizingMaskIntoConstraints = false
         defaultDivider.wantsLayer = true
@@ -541,6 +605,7 @@ final class SidebarViewController: NSViewController,
         defaultWorkspaceCard.addSubview(defaultHeaderLabel)
         defaultWorkspaceCard.addSubview(defaultHintLabel)
         defaultWorkspaceCard.addSubview(newDefaultSessionButton)
+        defaultWorkspaceCard.addSubview(defaultCollapseButton)
         defaultWorkspaceCard.addSubview(defaultDivider)
         defaultWorkspaceCard.addSubview(defaultScrollView)
         defaultWorkspaceCard.addSubview(defaultEmptyLabel)
@@ -552,8 +617,11 @@ final class SidebarViewController: NSViewController,
             defaultHintLabel.centerYAnchor.constraint(equalTo: defaultHeaderLabel.centerYAnchor),
             defaultHintLabel.leadingAnchor.constraint(equalTo: defaultHeaderLabel.trailingAnchor, constant: 6),
 
+            defaultCollapseButton.centerYAnchor.constraint(equalTo: defaultHeaderLabel.centerYAnchor),
+            defaultCollapseButton.trailingAnchor.constraint(equalTo: defaultWorkspaceCard.trailingAnchor, constant: -8),
+
             newDefaultSessionButton.centerYAnchor.constraint(equalTo: defaultHeaderLabel.centerYAnchor),
-            newDefaultSessionButton.trailingAnchor.constraint(equalTo: defaultWorkspaceCard.trailingAnchor, constant: -8),
+            newDefaultSessionButton.trailingAnchor.constraint(equalTo: defaultCollapseButton.leadingAnchor, constant: -4),
 
             defaultDivider.topAnchor.constraint(equalTo: defaultHeaderLabel.bottomAnchor, constant: 7),
             defaultDivider.leadingAnchor.constraint(equalTo: defaultWorkspaceCard.leadingAnchor),
@@ -563,7 +631,6 @@ final class SidebarViewController: NSViewController,
             defaultScrollView.topAnchor.constraint(equalTo: defaultDivider.bottomAnchor, constant: 3),
             defaultScrollView.leadingAnchor.constraint(equalTo: defaultWorkspaceCard.leadingAnchor, constant: 3),
             defaultScrollView.trailingAnchor.constraint(equalTo: defaultWorkspaceCard.trailingAnchor, constant: -3),
-            defaultScrollView.bottomAnchor.constraint(equalTo: defaultWorkspaceCard.bottomAnchor, constant: -4),
 
             defaultEmptyLabel.centerXAnchor.constraint(equalTo: defaultScrollView.centerXAnchor),
             defaultEmptyLabel.centerYAnchor.constraint(equalTo: defaultScrollView.centerYAnchor),
@@ -579,18 +646,18 @@ final class SidebarViewController: NSViewController,
         archiveCountLabel.translatesAutoresizingMaskIntoConstraints = false
         archiveCountLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
 
-        newArchiveFolderButton.translatesAutoresizingMaskIntoConstraints = false
-        newArchiveFolderButton.isBordered = false
-        newArchiveFolderButton.font = AppFonts.ui(11.5, weight: .medium)
-        newArchiveFolderButton.target = self
-        newArchiveFolderButton.action = #selector(handleNewArchiveFolder)
-        newArchiveFolderButton.toolTip = "在归档区域新建虚拟文件夹"
-
-        archiveCollapseButton.translatesAutoresizingMaskIntoConstraints = false
-        archiveCollapseButton.isBordered = false
-        archiveCollapseButton.imageScaling = .scaleProportionallyDown
-        archiveCollapseButton.target = self
-        archiveCollapseButton.action = #selector(handleToggleArchiveCollapse)
+        configureHeaderIconButton(
+            newArchiveFolderButton,
+            symbol: "folder.badge.plus",
+            tooltip: "新建归档文件夹",
+            action: #selector(handleNewArchiveFolder)
+        )
+        configureHeaderIconButton(
+            archiveCollapseButton,
+            symbol: "chevron.right",
+            tooltip: "展开归档区域",
+            action: #selector(handleToggleArchiveCollapse)
+        )
 
         archiveDivider.translatesAutoresizingMaskIntoConstraints = false
         archiveDivider.wantsLayer = true
@@ -641,8 +708,6 @@ final class SidebarViewController: NSViewController,
 
             archiveCollapseButton.centerYAnchor.constraint(equalTo: archiveHeaderLabel.centerYAnchor),
             archiveCollapseButton.trailingAnchor.constraint(equalTo: archiveCard.trailingAnchor, constant: -8),
-            archiveCollapseButton.widthAnchor.constraint(equalToConstant: 16),
-            archiveCollapseButton.heightAnchor.constraint(equalToConstant: 16),
 
             newArchiveFolderButton.centerYAnchor.constraint(equalTo: archiveHeaderLabel.centerYAnchor),
             newArchiveFolderButton.trailingAnchor.constraint(equalTo: archiveCollapseButton.leadingAnchor, constant: -4),
@@ -661,6 +726,34 @@ final class SidebarViewController: NSViewController,
             archiveEmptyLabel.leadingAnchor.constraint(greaterThanOrEqualTo: archiveCard.leadingAnchor, constant: 14),
             archiveEmptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: archiveCard.trailingAnchor, constant: -14),
         ])
+    }
+
+    private func setDefaultCollapsed(_ collapsed: Bool, persist: Bool = true) {
+        isDefaultCollapsed = collapsed
+        if persist {
+            UserDefaults.standard.set(collapsed, forKey: Self.defaultCollapsedDefaultsKey)
+        }
+
+        if collapsed {
+            NSLayoutConstraint.deactivate(defaultExpandedConstraints)
+            defaultCollapsedConstraint.isActive = true
+        } else {
+            defaultCollapsedConstraint.isActive = false
+            NSLayoutConstraint.activate(defaultExpandedConstraints)
+        }
+
+        defaultDivider.isHidden = collapsed
+        defaultScrollView.isHidden = collapsed
+        updateDefaultEmptyState()
+
+        let symbolName = collapsed ? "chevron.right" : "chevron.down"
+        let tip = collapsed ? "展开默认工作区" : "收起默认工作区"
+        defaultCollapseButton.image = makeHeaderSymbol(symbolName, accessibilityDescription: tip)
+        defaultCollapseButton.toolTip = tip
+    }
+
+    private func updateDefaultEmptyState() {
+        defaultEmptyLabel.isHidden = isDefaultCollapsed || !defaultSessions.isEmpty
     }
 
     private func setArchiveCollapsed(_ collapsed: Bool, persist: Bool = true) {
@@ -682,15 +775,22 @@ final class SidebarViewController: NSViewController,
         updateArchiveEmptyState()
 
         let symbolName = collapsed ? "chevron.right" : "chevron.down"
-        archiveCollapseButton.image = NSImage(
-            systemSymbolName: symbolName,
-            accessibilityDescription: collapsed ? "展开归档" : "收起归档"
-        )
-        archiveCollapseButton.toolTip = collapsed ? "展开归档区域" : "收起归档区域"
+        let tip = collapsed ? "展开归档区域" : "收起归档区域"
+        archiveCollapseButton.image = makeHeaderSymbol(symbolName, accessibilityDescription: tip)
+        archiveCollapseButton.toolTip = tip
     }
 
     private func updateArchiveEmptyState() {
         archiveEmptyLabel.isHidden = isArchiveCollapsed || !archiveRootNodes.isEmpty
+    }
+
+    private func updateWorkspacesCollapseButton() {
+        let allCollapsed = !workspaceNodes.isEmpty
+            && workspaceNodes.allSatisfy { collapsedWorkspacePaths.contains($0.group.path) }
+        let symbolName = allCollapsed ? "chevron.right" : "chevron.down"
+        let tip = allCollapsed ? "展开全部工作区" : "折叠全部工作区"
+        workspacesCollapseButton.image = makeHeaderSymbol(symbolName, accessibilityDescription: tip)
+        workspacesCollapseButton.toolTip = tip
     }
 
     // MARK: - Helpers
@@ -702,6 +802,7 @@ final class SidebarViewController: NSViewController,
                 outlineView.expandItem(node)
             }
         }
+        updateWorkspacesCollapseButton()
     }
 
     private func reloadArchiveOutlinePreservingExpansion() {
@@ -899,6 +1000,7 @@ final class SidebarViewController: NSViewController,
                 collapsedWorkspacePaths.remove(groupNode.group.path)
                 outlineView.expandItem(groupNode)
             }
+            updateWorkspacesCollapseButton()
             return false
         }
         return item is SessionOutlineItem
@@ -1229,6 +1331,27 @@ final class SidebarViewController: NSViewController,
 
     @objc private func handleNewDefaultSession() {
         delegate?.sidebarDidRequestNewSession(workspacePath: nil)
+    }
+
+    @objc private func handleToggleAllWorkspaceGroups() {
+        let anyExpanded = workspaceNodes.contains { !collapsedWorkspacePaths.contains($0.group.path) }
+        if anyExpanded {
+            for node in workspaceNodes {
+                collapsedWorkspacePaths.insert(node.group.path)
+                outlineView.collapseItem(node)
+            }
+        } else {
+            collapsedWorkspacePaths.removeAll()
+            for node in workspaceNodes {
+                outlineView.expandItem(node)
+            }
+        }
+        updateWorkspacesCollapseButton()
+        syncSelection()
+    }
+
+    @objc private func handleToggleDefaultCollapse() {
+        setDefaultCollapsed(!isDefaultCollapsed)
     }
 
     @objc private func handleToggleArchiveCollapse() {
