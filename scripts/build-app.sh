@@ -21,6 +21,29 @@ if [ -d /tmp/swift-module-cache ]; then
   )
 fi
 
+# CommandLineTools 兼容：无完整 Xcode 时缺少 metal 编译器与 SwiftUIMacros 插件
+if ! xcrun --find metal >/dev/null 2>&1; then
+  if swift build --help 2>&1 | grep -q -- '--build-system'; then
+    BUILD_ARGS+=(--build-system native)
+  fi
+fi
+
+if [ -z "${SDKROOT:-}" ]; then
+  DEV_DIR="$(xcode-select -p 2>/dev/null || true)"
+  if [ "$DEV_DIR" = "/Library/Developer/CommandLineTools" ]; then
+    DEFAULT_SDK_VER="$(xcrun --show-sdk-version 2>/dev/null || true)"
+    case "$DEFAULT_SDK_VER" in
+      27.*)
+        if [ ! -e "$DEV_DIR/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ] \
+          && [ -d "$DEV_DIR/SDKs/MacOSX26.sdk" ]; then
+          export SDKROOT="$DEV_DIR/SDKs/MacOSX26.sdk"
+          BUILD_ARGS+=(-Xswiftc -sdk -Xswiftc "$SDKROOT")
+        fi
+        ;;
+    esac
+  fi
+fi
+
 if [ "${UNIVERSAL:-0}" = "1" ]; then
   swift build "${BUILD_ARGS[@]}" --triple arm64-apple-macosx14.0
   swift build "${BUILD_ARGS[@]}" --triple x86_64-apple-macosx14.0
