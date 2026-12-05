@@ -92,6 +92,105 @@ enum WelcomeGreetingFormatter {
     }
 }
 
+enum WorkspaceSessionStatusKind: Equatable {
+    case ready
+    case working
+    case toolUse
+    case reviewing
+    case error
+    case exited
+}
+
+struct WorkspaceSessionStatusBadgeModel: Equatable {
+    let kind: WorkspaceSessionStatusKind
+    let symbol: String
+    let label: String
+    let tooltip: String
+
+    var displayText: String {
+        "\(symbol) \(label)"
+    }
+}
+
+enum WorkspaceSessionStatusFormatter {
+    static func resolve(
+        runtimeState: SessionRuntimeState,
+        rawAgentState: String?,
+        agentStateUpdatedAt: Double?,
+        now: Date = Date()
+    ) -> WorkspaceSessionStatusBadgeModel? {
+        switch runtimeState {
+        case .hibernated:
+            return nil
+        case .exited(let code):
+            let tip = code.map { "会话进程已退出（退出码 \($0)）" } ?? "会话进程已退出"
+            return WorkspaceSessionStatusBadgeModel(
+                kind: .exited,
+                symbol: "◌",
+                label: "EXITED",
+                tooltip: tip
+            )
+        case .running:
+            if let raw = rawAgentState?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !raw.isEmpty {
+                let isFresh: Bool
+                if let updatedAt = agentStateUpdatedAt {
+                    isFresh = (now.timeIntervalSince1970 - updatedAt) <= 90.0
+                } else {
+                    isFresh = true
+                }
+                if isFresh {
+                    switch raw {
+                    case "working", "thinking":
+                        return WorkspaceSessionStatusBadgeModel(
+                            kind: .working,
+                            symbol: "◆",
+                            label: "WORKING",
+                            tooltip: "AI 正在生成或思考"
+                        )
+                    case "tool_use":
+                        return WorkspaceSessionStatusBadgeModel(
+                            kind: .toolUse,
+                            symbol: "⚙",
+                            label: "TOOL",
+                            tooltip: "AI 正在调用工具"
+                        )
+                    case "reviewing":
+                        return WorkspaceSessionStatusBadgeModel(
+                            kind: .reviewing,
+                            symbol: "◈",
+                            label: "REVIEW",
+                            tooltip: "AI 正在审查结果"
+                        )
+                    case "error":
+                        return WorkspaceSessionStatusBadgeModel(
+                            kind: .error,
+                            symbol: "✖",
+                            label: "ERROR",
+                            tooltip: "会话最近发生错误"
+                        )
+                    case "idle", "ready":
+                        return WorkspaceSessionStatusBadgeModel(
+                            kind: .ready,
+                            symbol: "●",
+                            label: "READY",
+                            tooltip: "就绪 · 等待输入"
+                        )
+                    default:
+                        break
+                    }
+                }
+            }
+            return WorkspaceSessionStatusBadgeModel(
+                kind: .ready,
+                symbol: "●",
+                label: "READY",
+                tooltip: "就绪 · 等待输入"
+            )
+        }
+    }
+}
+
 protocol TerminalWorkspaceViewControllerDelegate: AnyObject {
     func workspaceDidRequestToggleHibernateCurrentSession()
     func workspaceDidRequestNewSession()
@@ -105,8 +204,14 @@ final class TerminalWorkspaceViewController: NSViewController {
 
     private let headerView = NSView()
     private let titleLabel = NSTextField(labelWithString: "")
+    private let sessionStatusBadge = WorkspaceSessionStatusBadgeView()
     private let todoCapsuleButton = WorkspaceTodoCapsuleButton()
     private let headerBottomLine = NSView()
+
+    private var badgeTrailingToTodoConstraint: NSLayoutConstraint!
+    private var badgeTrailingToHeaderConstraint: NSLayoutConstraint!
+    private var titleTrailingToTodoConstraint: NSLayoutConstraint!
+    private var titleTrailingToHeaderConstraint: NSLayoutConstraint!
 
     private let terminalContainer = NSView()
     private let todoFloatingCard = WorkspaceTodoFloatingCardView()
@@ -120,6 +225,8 @@ final class TerminalWorkspaceViewController: NSViewController {
 
     private var currentTheme: AppTheme = ThemeID.claudeCode.theme
     private var currentSession: SessionItem?
+    private var currentStatusBadge: WorkspaceSessionStatusBadgeModel?
+    private var lastRenderedStatusSignature: String = ""
     private var totalDiscoveredCount: Int = 0
     private var greetingAccountName: String?
     private var isGreetingAccountPrivate: Bool = false
@@ -235,6 +342,7 @@ final class TerminalWorkspaceViewController: NSViewController {
 
         titleLabel.font = AppFonts.ui(13.5, weight: .semibold)
         titleLabel.textColor = theme.primaryText
+        renderSessionStatusBadge(force: true)
         welcomeBadgeView.applyTheme(theme)
         welcomeNewSessionButton.applyTheme(theme)
         applyPlaceholderTypography(for: theme)
@@ -259,6 +367,7 @@ final class TerminalWorkspaceViewController: NSViewController {
         isFloatingTodoCollapsed = isCollapsed
 
         todoCapsuleButton.isHidden = !hasWorkspace
+        updateHeaderTrailingConstraints()
         if hasWorkspace {
             todoCapsuleButton.update(
                 count: items.count,
@@ -326,13 +435,52 @@ final class TerminalWorkspaceViewController: NSViewController {
         placeholderHint.isHidden = false
     }
 
+    func updateSessionStatus(_ status: WorkspaceSessionStatusBadgeModel?) {
+        currentStatusBadge = status
+        renderSessionStatusBadge(force: false)
+    }
+
+    private func renderSessionStatusBadge(force: Bool) {
+        let stateKey: String
+        if let status = currentStatusBadge {
+            stateKey = "\(status.kind)|\(status.displayText)|\(status.tooltip)"
+        } else {
+            stateKey = "hidden"
+        }
+        let sig = "\(stateKey)|\(currentTheme.id.rawValue)|\(AppFonts.uiFamily)|\(AppFonts.uiSize)"
+        if !force && sig == lastRenderedStatusSignature {
+            return
+        }
+        lastRenderedStatusSignature = sig
+
+        if let status = currentStatusBadge {
+            sessionStatusBadge.isHidden = false
+            sessionStatusBadge.render(model: status, theme: currentTheme)
+        } else {
+            sessionStatusBadge.isHidden = true
+        }
+        updateHeaderTrailingConstraints()
+    }
+
+    private func updateHeaderTrailingConstraints() {
+        guard badgeTrailingToTodoConstraint != nil else { return }
+        let showBadge = !sessionStatusBadge.isHidden
+        let showTodo = !todoCapsuleButton.isHidden
+
+        badgeTrailingToTodoConstraint.isActive = showBadge && showTodo
+        badgeTrailingToHeaderConstraint.isActive = showBadge && !showTodo
+        titleTrailingToTodoConstraint.isActive = !showBadge && showTodo
+        titleTrailingToHeaderConstraint.isActive = !showBadge && !showTodo
+    }
+
     func showSession(
         _ session: SessionItem?,
         terminalView: LocalProcessTerminalView?,
         runtimeState: SessionRuntimeState,
         allMountedViews: [LocalProcessTerminalView],
         totalDiscoveredCount: Int,
-        isPrivate: Bool = false
+        isPrivate: Bool = false,
+        statusBadge: WorkspaceSessionStatusBadgeModel? = nil
     ) {
         self.currentSession = session
         self.totalDiscoveredCount = totalDiscoveredCount
@@ -345,6 +493,7 @@ final class TerminalWorkspaceViewController: NSViewController {
         guard let session else {
             titleLabel.stringValue = ""
             titleLabel.toolTip = nil
+            updateSessionStatus(nil)
 
             renderWelcomeGreeting()
             placeholderView.isHidden = false
@@ -353,6 +502,7 @@ final class TerminalWorkspaceViewController: NSViewController {
 
         titleLabel.stringValue = isPrivate ? SessionStore.privacyMask : session.title
         titleLabel.toolTip = isPrivate ? SessionStore.privacyMask : session.effectiveWorkingDirectory
+        updateSessionStatus(statusBadge)
 
         if let terminalView {
             if terminalView.superview !== terminalContainer {
@@ -425,10 +575,18 @@ final class TerminalWorkspaceViewController: NSViewController {
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.font = AppFonts.ui(13.5, weight: .semibold)
         titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        sessionStatusBadge.translatesAutoresizingMaskIntoConstraints = false
+        sessionStatusBadge.isHidden = true
+        sessionStatusBadge.setContentHuggingPriority(.required, for: .horizontal)
+        sessionStatusBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         todoCapsuleButton.translatesAutoresizingMaskIntoConstraints = false
         todoCapsuleButton.isHidden = true
+        todoCapsuleButton.setContentHuggingPriority(.required, for: .horizontal)
+        todoCapsuleButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         todoCapsuleButton.onTap = { [weak self] in
             guard let self else { return }
             if self.floatingTodoItems.isEmpty {
@@ -442,10 +600,28 @@ final class TerminalWorkspaceViewController: NSViewController {
         headerBottomLine.wantsLayer = true
 
         headerView.addSubview(titleLabel)
+        headerView.addSubview(sessionStatusBadge)
         headerView.addSubview(todoCapsuleButton)
         headerView.addSubview(headerBottomLine)
 
         view.addSubview(headerView)
+
+        badgeTrailingToTodoConstraint = sessionStatusBadge.trailingAnchor.constraint(
+            lessThanOrEqualTo: todoCapsuleButton.leadingAnchor,
+            constant: -10
+        )
+        badgeTrailingToHeaderConstraint = sessionStatusBadge.trailingAnchor.constraint(
+            lessThanOrEqualTo: headerView.trailingAnchor,
+            constant: -12
+        )
+        titleTrailingToTodoConstraint = titleLabel.trailingAnchor.constraint(
+            lessThanOrEqualTo: todoCapsuleButton.leadingAnchor,
+            constant: -10
+        )
+        titleTrailingToHeaderConstraint = titleLabel.trailingAnchor.constraint(
+            lessThanOrEqualTo: headerView.trailingAnchor,
+            constant: -12
+        )
 
         NSLayoutConstraint.activate([
             headerView.topAnchor.constraint(equalTo: view.topAnchor),
@@ -454,8 +630,10 @@ final class TerminalWorkspaceViewController: NSViewController {
             headerView.heightAnchor.constraint(equalToConstant: 38),
 
             titleLabel.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 14),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: todoCapsuleButton.leadingAnchor, constant: -10),
             titleLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+
+            sessionStatusBadge.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 8),
+            sessionStatusBadge.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
 
             todoCapsuleButton.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -12),
             todoCapsuleButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
@@ -465,6 +643,7 @@ final class TerminalWorkspaceViewController: NSViewController {
             headerBottomLine.bottomAnchor.constraint(equalTo: headerView.bottomAnchor),
             headerBottomLine.heightAnchor.constraint(equalToConstant: 1),
         ])
+        updateHeaderTrailingConstraints()
     }
 
     private func setupTerminalContainer() {
@@ -574,6 +753,68 @@ final class TerminalWorkspaceViewController: NSViewController {
 
     @objc private func handlePlaceholderAction() {
         delegate?.workspaceDidRequestToggleHibernateCurrentSession()
+    }
+}
+
+private final class WorkspaceSessionStatusBadgeView: NSView {
+    private let label = NSTextField(labelWithString: "")
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        layer?.borderWidth = 0.8
+
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.alignment = .center
+        label.lineBreakMode = .byClipping
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
+        addSubview(label)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 20),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -7),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func render(model: WorkspaceSessionStatusBadgeModel, theme: AppTheme) {
+        label.font = AppFonts.uiMonoDigit(10, weight: .semibold)
+        label.stringValue = model.displayText
+        toolTip = model.tooltip
+
+        let tint: NSColor
+        switch model.kind {
+        case .ready:
+            tint = theme.runningColor
+        case .working:
+            tint = theme.accentColor
+        case .toolUse:
+            tint = theme.isDark
+                ? NSColor(calibratedRed: 0.36, green: 0.75, blue: 0.72, alpha: 1.0)
+                : NSColor(calibratedRed: 0.07, green: 0.43, blue: 0.51, alpha: 1.0)
+        case .reviewing:
+            tint = theme.isDark
+                ? NSColor(calibratedRed: 0.47, green: 0.67, blue: 0.94, alpha: 1.0)
+                : NSColor(calibratedRed: 0.16, green: 0.32, blue: 0.75, alpha: 1.0)
+        case .error:
+            tint = theme.isDark
+                ? NSColor(calibratedRed: 0.90, green: 0.33, blue: 0.29, alpha: 1.0)
+                : NSColor(calibratedRed: 0.78, green: 0.23, blue: 0.20, alpha: 1.0)
+        case .exited:
+            tint = theme.secondaryText
+        }
+
+        label.textColor = tint
+        layer?.backgroundColor = tint.withAlphaComponent(theme.isDark ? 0.14 : 0.12).cgColor
+        layer?.borderColor = tint.withAlphaComponent(theme.isDark ? 0.34 : 0.30).cgColor
     }
 }
 

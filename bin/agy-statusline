@@ -33,7 +33,7 @@ ANSI_RE = re.compile(r"\033\[[0-9;]*m")
 AUTH_LOG_RE = re.compile(
     r"applyAuthResult:\s*email=([^\s,]+)|OAuth:\s*authenticated successfully as\s+([^\s,]+)|(Logging out current user)"
 )
-CACHE_DIR = os.path.expanduser("~/.cache/agy-statusline")
+CACHE_DIR = os.environ.get("AGY_STATUSLINE_CACHE_DIR") or os.path.expanduser("~/.cache/agy-statusline")
 CACHE_PATH = os.path.join(CACHE_DIR, "speed_cache.json")
 PREFS_PATH = os.path.join(CACHE_DIR, "ui_prefs.json")
 LIVE_STATE_PATH = os.path.join(CACHE_DIR, "live_state.json")
@@ -41,7 +41,27 @@ CONV_STATE_DIR = os.path.join(CACHE_DIR, "conv_state")
 PENDING_MAP_DIR = os.path.join(CACHE_DIR, "pending_map")
 OVERRIDES_PATH = os.path.join(CACHE_DIR, "conv_overrides.json")
 GEOM_PATH = os.path.join(CACHE_DIR, "window_geometry.json")
-CLI_DIR = os.path.expanduser("~/.gemini/antigravity-cli")
+CLI_DIR = os.environ.get("MYAGY_AGY_DIR") or os.path.expanduser("~/.gemini/antigravity-cli")
+
+EFFORT_LABELS = {
+    "low": "Low",
+    "medium": "Medium",
+    "med": "Medium",
+    "high": "High",
+    "xhigh": "XHigh",
+    "extra_high": "XHigh",
+    "extra-high": "XHigh",
+    "extra high": "XHigh",
+    "max": "Max",
+}
+
+EFFORT_SYNONYMS = {
+    "Low": ("low",),
+    "Medium": ("medium", "med"),
+    "High": ("high",),
+    "XHigh": ("xhigh", "extra_high", "extra-high", "extra high"),
+    "Max": ("max",),
+}
 
 CLAUDE_GPT_TOKENS = ("claude", "opus", "sonnet", "anthropic", "gpt", "openai", "third", "partner")
 GEMINI_TOKENS = ("gemini", "neon", "carbon", "argon", "hydrogen", "flash", "pro")
@@ -670,6 +690,48 @@ def compose_left_right(left_ansi: str, right_ansi: str, max_cols: int) -> str:
     return truncate_ansi(f"{left_ansi}  {right_ansi}", max_cols)
 
 
+def normalize_model_effort(raw_val) -> str:
+    if not isinstance(raw_val, str):
+        return ""
+    cleaned = raw_val.strip()
+    if not cleaned:
+        return ""
+    key = cleaned.lower()
+    if key in EFFORT_LABELS:
+        return EFFORT_LABELS[key]
+    return cleaned[:1].upper() + cleaned[1:].lower()
+
+
+def extract_model_effort(payload, model_obj) -> str:
+    candidates = []
+    if isinstance(model_obj, dict):
+        candidates.extend([
+            model_obj.get("effort"),
+            model_obj.get("reasoning_effort"),
+            model_obj.get("thinking_level"),
+        ])
+    if isinstance(payload, dict):
+        candidates.append(payload.get("effort"))
+    for cand in candidates:
+        effort = normalize_model_effort(cand)
+        if effort:
+            return effort
+    return ""
+
+
+def model_name_contains_effort(mname: str, effort: str) -> bool:
+    if not mname or not effort:
+        return False
+    lower_name = mname.lower()
+    synonyms = EFFORT_SYNONYMS.get(effort, (effort.lower(),))
+    for syn in synonyms:
+        if f"({syn})" in lower_name or f"[{syn}]" in lower_name:
+            return True
+        if re.search(rf"(?:[\s\-_/(\[])({re.escape(syn)})[\)\]]*$", lower_name):
+            return True
+    return False
+
+
 def main():
     embedded = os.environ.get("MYAGY_EMBEDDED") == "1"
     raw = sys.stdin.read().strip()
@@ -705,6 +767,11 @@ def main():
     mfull = f"{mid} {mname.lower()}"
     is_orchestrator = ("orchestrator" in mid) or ("orchestrator" in mname.lower())
 
+    model_effort = extract_model_effort(payload, model_obj)
+    effort_badge = ""
+    if model_effort and not model_name_contains_effort(mname, model_effort):
+        effort_badge = f" {MUTED}({model_effort}){R}"
+
     phase_badge = ""
     if is_orchestrator and last_engine:
         eng = last_engine.lower()
@@ -712,13 +779,11 @@ def main():
             phase_badge = f" {MUTED}[执行]{R}"
         else:
             phase_badge = f" {MUTED}[规划]{R}"
-    model_str = f"{TERRACOTTA}{B}{mname}{R}{phase_badge}"
+    model_str = f"{TERRACOTTA}{B}{mname}{R}{effort_badge}{phase_badge}"
 
     used_pct = float(cw.get("used_percentage") or 0.0)
     cw_size = int(cw.get("context_window_size") or 0)
-    filled = max(0, min(10, int(round(used_pct / 10.0))))
-    bar_color = RED if used_pct >= 85.0 else AMBER if used_pct >= 60.0 else GREEN
-    bar_str = f"{bar_color}{'█' * filled}{MUTED}{'░' * (10 - filled)}{R}"
+    pct_color = RED if used_pct >= 85.0 else AMBER if used_pct >= 60.0 else GREEN
 
     cu = cw.get("current_usage")
     if isinstance(cu, dict):
@@ -731,14 +796,14 @@ def main():
     else:
         used_tok = 0
 
-    pct_str = f"{IVORY}{used_pct:.1f}%{R}"
+    pct_str = f"{pct_color}{B}{used_pct:.1f}%{R}"
     if cw_size > 0:
         pct_str += f" {MUTED}({fmt_tok(used_tok)}/{fmt_tok(cw_size)}){R}"
 
     if embedded:
         line1_prefix = (
-            f"{state_str} {MUTED}·{R} {model_str} "
-            f"{MUTED}│{R} {MUTED}Ctx{R} {bar_str} {pct_str}"
+            f"{model_str} "
+            f"{MUTED}│{R} {MUTED}Ctx{R} {pct_str}"
         )
         steps = count_steps(transcript_path, conversation_id)
         if steps is not None:
@@ -746,7 +811,7 @@ def main():
     else:
         line1_prefix = (
             f"{state_str} {MUTED}·{R} {title_str} {MUTED}·{R} {model_str} "
-            f"{MUTED}│{R} {MUTED}Ctx{R} {bar_str} {pct_str}"
+            f"{MUTED}│{R} {MUTED}Ctx{R} {pct_str}"
         )
 
     quota = payload.get("quota") or {}
@@ -858,6 +923,7 @@ def main():
             "conversation_id": conversation_id,
             "model_id": mid,
             "model_name": mname,
+            "model_effort": model_effort,
             "phase": ANSI_RE.sub("", phase_badge).strip(),
             "agent_state": agent_state,
             "used_pct": round(used_pct, 1),
@@ -920,7 +986,7 @@ if __name__ == "__main__":
         embedded = os.environ.get("MYAGY_EMBEDDED") == "1"
         if embedded:
             limit = max(40, resolve_terminal_width({}) - 1)
-            l1 = f"{GREEN}{B}● READY  {R} {MUTED}│ 余量: —{R}"
+            l1 = f"{MUTED}余量: —{R}"
             print(truncate_ansi(l1, limit))
         else:
             style = str(load_json_file(PREFS_PATH).get("bar_style") or "full").lower()

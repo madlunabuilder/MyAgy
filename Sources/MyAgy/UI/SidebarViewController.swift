@@ -28,12 +28,13 @@ protocol SidebarViewControllerDelegate: AnyObject {
     func sidebarDidToggleWorkspacePrivacy(_ path: String)
     func sidebarDidToggleArchiveFolderPrivacy(_ folderId: String)
     func sidebarDidToggleSessionPrivacy(_ id: String)
+    func sidebarDidDismissSearch()
 }
 
 final class SidebarViewController: NSViewController,
     NSOutlineViewDataSource, NSOutlineViewDelegate,
     NSTableViewDataSource, NSTableViewDelegate,
-    NSMenuDelegate
+    NSMenuDelegate, NSTextFieldDelegate
 {
     weak var delegate: SidebarViewControllerDelegate?
 
@@ -75,10 +76,22 @@ final class SidebarViewController: NSViewController,
 
     // Section 2: Workspaces + Sessions
     private let workspacesHeaderLabel = NSTextField(labelWithString: "工作区")
+    private let searchWorkspacesButton = SidebarHeaderIconButton(frame: .zero)
     private let refreshWorkspacesButton = SidebarHeaderIconButton(frame: .zero)
     private let addWorkspaceButton = SidebarHeaderIconButton(frame: .zero)
+    private let filterWorkspacesButton = SidebarHeaderIconButton(frame: .zero)
     private let workspacesCollapseButton = SidebarHeaderIconButton(frame: .zero)
     private let workspacesDivider = NSView()
+    private let searchBarContainer = NSView()
+    private let searchInputBox = NSView()
+    private let searchInputIcon = NSImageView()
+    private let searchTextField = NSTextField()
+    private let searchClearButton = SidebarHeaderIconButton(frame: .zero)
+    private let filterStatusBar = NSView()
+    private let filterStatusLabel = NSTextField(labelWithString: "")
+    private let filterResetButton = SidebarHeaderIconButton(frame: .zero)
+    private var searchBarHeightConstraint: NSLayoutConstraint!
+    private var filterStatusBarHeightConstraint: NSLayoutConstraint!
     private let outlineScrollView = NSScrollView()
     private let outlineView = NSOutlineView()
     private let outlineEmptyLabel = NSTextField(labelWithString: "暂无工作区，点击右上角文件夹图标添加")
@@ -127,10 +140,29 @@ final class SidebarViewController: NSViewController,
     private var rawAccountName: String = ""
     private var activityProvider: (String) -> SessionActivity = { _ in .hibernated }
 
+    private var outlineRootNodes: [NSObject] = []
     private var workspaceNodes: [WorkspaceOutlineItem] = []
     private var workspaceNodeCache: [String: WorkspaceOutlineItem] = [:]
     private var sessionNodeCache: [String: SessionOutlineItem] = [:]
+    private var flatSessionNodes: [SessionOutlineItem] = []
+    private var flatNodeCache: [String: SessionOutlineItem] = [:]
     private var collapsedWorkspacePaths: Set<String> = []
+
+    private var activeFilter: SidebarSessionFilter = .all
+    private var isSearchExpanded: Bool = false
+    private var searchQuery: String = ""
+
+    private var trimmedSearchQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isFlatMode: Bool {
+        activeFilter != .all || !trimmedSearchQuery.isEmpty
+    }
+
+    var filterAndSearchSignature: String {
+        "\(activeFilter.rawValue)|\(trimmedSearchQuery)"
+    }
 
     private var archiveRootNodes: [NSObject] = []
     private var archiveFolderNodeCache: [String: ArchiveFolderOutlineItem] = [:]
@@ -192,10 +224,13 @@ final class SidebarViewController: NSViewController,
         toolboxNavButton.applyTheme(theme, isActive: activeInspectorTab == .toolbox)
 
         workspacesHeaderLabel.textColor = theme.primaryText
+        searchWorkspacesButton.applyTheme(theme)
         refreshWorkspacesButton.applyTheme(theme)
         addWorkspaceButton.applyTheme(theme)
+        filterWorkspacesButton.applyTheme(theme)
         workspacesCollapseButton.applyTheme(theme)
         workspacesDivider.layer?.backgroundColor = theme.borderColor.cgColor
+        applySearchAndFilterTheme(theme)
         outlineEmptyLabel.textColor = theme.secondaryText
 
         defaultHeaderLabel.textColor = theme.primaryText
@@ -238,6 +273,8 @@ final class SidebarViewController: NSViewController,
         accountNameLabel.font = AppFonts.ui(13, weight: .semibold)
         accountPrivacyButton.applyFont()
         workspacesHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
+        searchTextField.font = AppFonts.ui(11.5, weight: .regular)
+        filterStatusLabel.font = AppFonts.ui(11, weight: .medium)
         outlineEmptyLabel.font = AppFonts.ui(11.5, weight: .regular)
         defaultHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
         defaultHintLabel.font = AppFonts.ui(10.5, weight: .regular)
@@ -324,18 +361,10 @@ final class SidebarViewController: NSViewController,
             refreshAccountRow()
         }
 
-        let nextWorkspaceKey = workspaceStructureKey(workspaceGroups)
         let nextDefaultKey = defaultSessions.map(\.id)
         let nextArchiveKey = archiveStructureKey(archiveFolders, unfiled: unfiledArchivedSessions)
 
-        rebuildOutlineNodes()
-        if nextWorkspaceKey != lastWorkspaceStructureKey {
-            lastWorkspaceStructureKey = nextWorkspaceKey
-            reloadOutlinePreservingExpansion()
-        } else {
-            refreshVisibleWorkspaceCells(now: Date())
-        }
-        outlineEmptyLabel.isHidden = !workspaceNodes.isEmpty
+        applyWorkspaceListUpdate(preserveSelection: false)
 
         if isDefaultCollapsed {
             if nextDefaultKey != lastDefaultStructureKey || privacyChanged {
@@ -382,7 +411,11 @@ final class SidebarViewController: NSViewController,
 
     func refreshVisibleSessionCells() {
         let now = Date()
-        refreshVisibleWorkspaceCells(now: now)
+        if activeFilter == .generating || activeFilter == .active {
+            applyWorkspaceListUpdate(preserveSelection: true)
+        } else {
+            refreshVisibleWorkspaceCells(now: now)
+        }
         if !isDefaultCollapsed {
             refreshVisibleDefaultCells(now: now)
         }
@@ -391,9 +424,52 @@ final class SidebarViewController: NSViewController,
         }
     }
 
+    private func applyWorkspaceListUpdate(preserveSelection: Bool) {
+        let nextWorkspaceKey: [String]
+        if isFlatMode {
+            let entries = SidebarSessionQuery.filter(
+                workspaceGroups: workspaceGroups,
+                defaultSessions: defaultSessions,
+                archiveFolders: archiveFolderGroups,
+                unfiledArchivedSessions: unfiledArchivedSessions,
+                filter: activeFilter,
+                searchQuery: searchQuery,
+                privacyState: privacyState,
+                activityProvider: activityProvider
+            )
+            rebuildFlatOutlineNodes(entries: entries)
+            nextWorkspaceKey = flatStructureKey(entries)
+        } else {
+            rebuildGroupedOutlineNodes()
+            nextWorkspaceKey = workspaceStructureKey(workspaceGroups)
+        }
+
+        if nextWorkspaceKey != lastWorkspaceStructureKey {
+            lastWorkspaceStructureKey = nextWorkspaceKey
+            reloadOutlinePreservingExpansion()
+        } else {
+            refreshVisibleWorkspaceCells(now: Date())
+        }
+
+        updateFilterAndSearchChrome()
+        updateOutlineEmptyLabel()
+        if preserveSelection {
+            syncSelection(scrollToVisible: false)
+        }
+    }
+
+    private func flatStructureKey(_ entries: [SidebarFlatSessionEntry]) -> [String] {
+        var keys: [String] = ["FLAT", activeFilter.rawValue, trimmedSearchQuery]
+        keys.reserveCapacity(entries.count + 3)
+        for e in entries {
+            keys.append("S:\(e.session.id):\(e.displaySourceLabel)")
+        }
+        return keys
+    }
+
     private func workspaceStructureKey(_ groups: [WorkspaceGroup]) -> [String] {
-        var keys: [String] = []
-        keys.reserveCapacity(groups.count * 4)
+        var keys: [String] = ["GROUPED"]
+        keys.reserveCapacity(groups.count * 4 + 1)
         for g in groups {
             keys.append("G:\(g.path)")
             for s in g.sessions {
@@ -432,11 +508,15 @@ final class SidebarViewController: NSViewController,
                       let sessionCell = cellView as? SessionItemCellView {
                 let activity = self.activityProvider(sessionNode.session.id)
                 let isPrivate = self.privacyState.isSessionPrivate(sessionNode.session)
+                let sourceTag: String? = self.isFlatMode
+                    ? (isPrivate || sessionNode.isSourcePrivate ? SessionStore.privacyMask : sessionNode.sourceTag)
+                    : nil
                 sessionCell.configure(
                     session: sessionNode.session,
                     activity: activity,
                     theme: self.currentTheme,
                     isPrivate: isPrivate,
+                    sourceTag: sourceTag,
                     now: now
                 )
             }
@@ -732,6 +812,12 @@ final class SidebarViewController: NSViewController,
         workspacesHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
 
         configureHeaderIconButton(
+            searchWorkspacesButton,
+            symbol: "magnifyingglass",
+            tooltip: "搜索会话（含归档，不含隐私）",
+            action: #selector(handleToggleSearchBar)
+        )
+        configureHeaderIconButton(
             refreshWorkspacesButton,
             symbol: "arrow.clockwise",
             tooltip: "重新扫描工作区与会话 (⌘R)",
@@ -744,6 +830,12 @@ final class SidebarViewController: NSViewController,
             action: #selector(handleAddWorkspace)
         )
         configureHeaderIconButton(
+            filterWorkspacesButton,
+            symbol: "line.3.horizontal.decrease.circle",
+            tooltip: "筛选会话",
+            action: #selector(handleShowFilterMenu)
+        )
+        configureHeaderIconButton(
             workspacesCollapseButton,
             symbol: "chevron.down",
             tooltip: "折叠全部工作区",
@@ -752,6 +844,8 @@ final class SidebarViewController: NSViewController,
 
         workspacesDivider.translatesAutoresizingMaskIntoConstraints = false
         workspacesDivider.wantsLayer = true
+
+        setupSearchAndFilterBars()
 
         let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("WorkspaceOutlineCol"))
         col.resizingMask = .autoresizingMask
@@ -782,12 +876,19 @@ final class SidebarViewController: NSViewController,
         outlineEmptyLabel.maximumNumberOfLines = 2
 
         workspacesCard.addSubview(workspacesHeaderLabel)
+        workspacesCard.addSubview(searchWorkspacesButton)
         workspacesCard.addSubview(refreshWorkspacesButton)
         workspacesCard.addSubview(addWorkspaceButton)
+        workspacesCard.addSubview(filterWorkspacesButton)
         workspacesCard.addSubview(workspacesCollapseButton)
         workspacesCard.addSubview(workspacesDivider)
+        workspacesCard.addSubview(searchBarContainer)
+        workspacesCard.addSubview(filterStatusBar)
         workspacesCard.addSubview(outlineScrollView)
         workspacesCard.addSubview(outlineEmptyLabel)
+
+        searchBarHeightConstraint = searchBarContainer.heightAnchor.constraint(equalToConstant: 0)
+        filterStatusBarHeightConstraint = filterStatusBar.heightAnchor.constraint(equalToConstant: 0)
 
         NSLayoutConstraint.activate([
             workspacesHeaderLabel.topAnchor.constraint(equalTo: workspacesCard.topAnchor, constant: 7),
@@ -796,18 +897,34 @@ final class SidebarViewController: NSViewController,
             workspacesCollapseButton.centerYAnchor.constraint(equalTo: workspacesHeaderLabel.centerYAnchor),
             workspacesCollapseButton.trailingAnchor.constraint(equalTo: workspacesCard.trailingAnchor, constant: -8),
 
+            filterWorkspacesButton.centerYAnchor.constraint(equalTo: workspacesHeaderLabel.centerYAnchor),
+            filterWorkspacesButton.trailingAnchor.constraint(equalTo: workspacesCollapseButton.leadingAnchor, constant: -2),
+
             addWorkspaceButton.centerYAnchor.constraint(equalTo: workspacesHeaderLabel.centerYAnchor),
-            addWorkspaceButton.trailingAnchor.constraint(equalTo: workspacesCollapseButton.leadingAnchor, constant: -4),
+            addWorkspaceButton.trailingAnchor.constraint(equalTo: filterWorkspacesButton.leadingAnchor, constant: -2),
 
             refreshWorkspacesButton.centerYAnchor.constraint(equalTo: workspacesHeaderLabel.centerYAnchor),
-            refreshWorkspacesButton.trailingAnchor.constraint(equalTo: addWorkspaceButton.leadingAnchor, constant: -4),
+            refreshWorkspacesButton.trailingAnchor.constraint(equalTo: addWorkspaceButton.leadingAnchor, constant: -2),
+
+            searchWorkspacesButton.centerYAnchor.constraint(equalTo: workspacesHeaderLabel.centerYAnchor),
+            searchWorkspacesButton.trailingAnchor.constraint(equalTo: refreshWorkspacesButton.leadingAnchor, constant: -2),
 
             workspacesDivider.topAnchor.constraint(equalTo: workspacesHeaderLabel.bottomAnchor, constant: 7),
             workspacesDivider.leadingAnchor.constraint(equalTo: workspacesCard.leadingAnchor),
             workspacesDivider.trailingAnchor.constraint(equalTo: workspacesCard.trailingAnchor),
             workspacesDivider.heightAnchor.constraint(equalToConstant: 1),
 
-            outlineScrollView.topAnchor.constraint(equalTo: workspacesDivider.bottomAnchor, constant: 3),
+            searchBarContainer.topAnchor.constraint(equalTo: workspacesDivider.bottomAnchor),
+            searchBarContainer.leadingAnchor.constraint(equalTo: workspacesCard.leadingAnchor),
+            searchBarContainer.trailingAnchor.constraint(equalTo: workspacesCard.trailingAnchor),
+            searchBarHeightConstraint,
+
+            filterStatusBar.topAnchor.constraint(equalTo: searchBarContainer.bottomAnchor),
+            filterStatusBar.leadingAnchor.constraint(equalTo: workspacesCard.leadingAnchor),
+            filterStatusBar.trailingAnchor.constraint(equalTo: workspacesCard.trailingAnchor),
+            filterStatusBarHeightConstraint,
+
+            outlineScrollView.topAnchor.constraint(equalTo: filterStatusBar.bottomAnchor, constant: 3),
             outlineScrollView.leadingAnchor.constraint(equalTo: workspacesCard.leadingAnchor, constant: 3),
             outlineScrollView.trailingAnchor.constraint(equalTo: workspacesCard.trailingAnchor, constant: -3),
             outlineScrollView.bottomAnchor.constraint(equalTo: workspacesCard.bottomAnchor, constant: -4),
@@ -818,7 +935,174 @@ final class SidebarViewController: NSViewController,
             outlineEmptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: workspacesCard.trailingAnchor, constant: -14),
         ])
 
+        updateFilterAndSearchChrome()
         updateWorkspacesCollapseButton()
+    }
+
+    private func setupSearchAndFilterBars() {
+        searchBarContainer.translatesAutoresizingMaskIntoConstraints = false
+        searchBarContainer.wantsLayer = true
+        searchBarContainer.isHidden = true
+
+        searchInputBox.translatesAutoresizingMaskIntoConstraints = false
+        searchInputBox.wantsLayer = true
+        searchInputBox.layer?.cornerRadius = 6
+        searchInputBox.layer?.borderWidth = 0.8
+
+        searchInputIcon.translatesAutoresizingMaskIntoConstraints = false
+        let iconCfg = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
+        searchInputIcon.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "搜索")?
+            .withSymbolConfiguration(iconCfg)
+        searchInputIcon.imageScaling = .scaleProportionallyDown
+
+        searchTextField.translatesAutoresizingMaskIntoConstraints = false
+        searchTextField.isBordered = false
+        searchTextField.drawsBackground = false
+        searchTextField.focusRingType = .none
+        searchTextField.font = AppFonts.ui(11.5, weight: .regular)
+        searchTextField.placeholderString = "搜索会话（不含隐私）…"
+        searchTextField.lineBreakMode = .byTruncatingTail
+        searchTextField.usesSingleLineMode = true
+        searchTextField.delegate = self
+
+        searchClearButton.translatesAutoresizingMaskIntoConstraints = false
+        let clearCfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .medium)
+        searchClearButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "清空搜索")?
+            .withSymbolConfiguration(clearCfg)
+        searchClearButton.target = self
+        searchClearButton.action = #selector(handleClearSearchText)
+        searchClearButton.toolTip = "清空关键词"
+        searchClearButton.isHidden = true
+
+        searchInputBox.addSubview(searchInputIcon)
+        searchInputBox.addSubview(searchTextField)
+        searchInputBox.addSubview(searchClearButton)
+        searchBarContainer.addSubview(searchInputBox)
+
+        NSLayoutConstraint.activate([
+            searchInputBox.topAnchor.constraint(equalTo: searchBarContainer.topAnchor, constant: 5),
+            searchInputBox.bottomAnchor.constraint(equalTo: searchBarContainer.bottomAnchor, constant: -2),
+            searchInputBox.leadingAnchor.constraint(equalTo: searchBarContainer.leadingAnchor, constant: 7),
+            searchInputBox.trailingAnchor.constraint(equalTo: searchBarContainer.trailingAnchor, constant: -7),
+
+            searchInputIcon.leadingAnchor.constraint(equalTo: searchInputBox.leadingAnchor, constant: 6),
+            searchInputIcon.centerYAnchor.constraint(equalTo: searchInputBox.centerYAnchor),
+            searchInputIcon.widthAnchor.constraint(equalToConstant: 12),
+            searchInputIcon.heightAnchor.constraint(equalToConstant: 12),
+
+            searchTextField.leadingAnchor.constraint(equalTo: searchInputIcon.trailingAnchor, constant: 5),
+            searchTextField.trailingAnchor.constraint(equalTo: searchClearButton.leadingAnchor, constant: -3),
+            searchTextField.centerYAnchor.constraint(equalTo: searchInputBox.centerYAnchor),
+
+            searchClearButton.trailingAnchor.constraint(equalTo: searchInputBox.trailingAnchor, constant: -4),
+            searchClearButton.centerYAnchor.constraint(equalTo: searchInputBox.centerYAnchor),
+            searchClearButton.widthAnchor.constraint(equalToConstant: 16),
+            searchClearButton.heightAnchor.constraint(equalToConstant: 16),
+        ])
+
+        filterStatusBar.translatesAutoresizingMaskIntoConstraints = false
+        filterStatusBar.wantsLayer = true
+        filterStatusBar.isHidden = true
+
+        filterStatusLabel.translatesAutoresizingMaskIntoConstraints = false
+        filterStatusLabel.font = AppFonts.ui(11, weight: .medium)
+        filterStatusLabel.lineBreakMode = .byTruncatingTail
+        filterStatusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        filterResetButton.translatesAutoresizingMaskIntoConstraints = false
+        let resetCfg = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
+        filterResetButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "清除筛选")?
+            .withSymbolConfiguration(resetCfg)
+        filterResetButton.target = self
+        filterResetButton.action = #selector(handleResetFilterAndSearch)
+        filterResetButton.toolTip = "恢复默认分组"
+
+        filterStatusBar.addSubview(filterStatusLabel)
+        filterStatusBar.addSubview(filterResetButton)
+
+        NSLayoutConstraint.activate([
+            filterStatusLabel.leadingAnchor.constraint(equalTo: filterStatusBar.leadingAnchor, constant: 10),
+            filterStatusLabel.trailingAnchor.constraint(lessThanOrEqualTo: filterResetButton.leadingAnchor, constant: -4),
+            filterStatusLabel.centerYAnchor.constraint(equalTo: filterStatusBar.centerYAnchor),
+
+            filterResetButton.trailingAnchor.constraint(equalTo: filterStatusBar.trailingAnchor, constant: -7),
+            filterResetButton.centerYAnchor.constraint(equalTo: filterStatusBar.centerYAnchor),
+            filterResetButton.widthAnchor.constraint(equalToConstant: 16),
+            filterResetButton.heightAnchor.constraint(equalToConstant: 16),
+        ])
+    }
+
+    private func applySearchAndFilterTheme(_ theme: AppTheme) {
+        searchInputBox.layer?.backgroundColor = theme.sidebarBackground.cgColor
+        searchInputBox.layer?.borderColor = theme.borderColor.cgColor
+        searchInputIcon.contentTintColor = theme.secondaryText
+        searchTextField.textColor = theme.primaryText
+        searchTextField.placeholderAttributedString = NSAttributedString(
+            string: "搜索会话（不含隐私）…",
+            attributes: [
+                .font: AppFonts.ui(11.5, weight: .regular),
+                .foregroundColor: theme.secondaryText.withAlphaComponent(0.70),
+            ]
+        )
+        searchClearButton.applyTheme(theme)
+        filterStatusBar.layer?.backgroundColor = theme.accentColor.withAlphaComponent(theme.isDark ? 0.10 : 0.08).cgColor
+        filterStatusLabel.textColor = theme.accentColor
+        filterResetButton.applyTheme(theme)
+    }
+
+    private func updateFilterAndSearchChrome() {
+        let searchHighlighted = isSearchExpanded || !trimmedSearchQuery.isEmpty
+        searchWorkspacesButton.isHighlightedAccent = searchHighlighted
+        filterWorkspacesButton.isHighlightedAccent = (activeFilter != .all)
+        searchClearButton.isHidden = searchQuery.isEmpty
+
+        searchBarContainer.isHidden = !isSearchExpanded
+        searchBarHeightConstraint?.constant = isSearchExpanded ? 30 : 0
+
+        let showStatus = isFlatMode
+        filterStatusBar.isHidden = !showStatus
+        filterStatusBarHeightConstraint?.constant = showStatus ? 24 : 0
+
+        if showStatus {
+            let count = flatSessionNodes.count
+            if activeFilter != .all && !trimmedSearchQuery.isEmpty {
+                filterStatusLabel.stringValue = "\(activeFilter.shortLabel) · 搜索 (\(count))"
+                filterResetButton.toolTip = "清除筛选与搜索"
+            } else if activeFilter != .all {
+                filterStatusLabel.stringValue = "\(activeFilter.shortLabel) (\(count))"
+                filterResetButton.toolTip = "恢复默认分组"
+            } else {
+                filterStatusLabel.stringValue = "搜索结果 (\(count))"
+                filterResetButton.toolTip = "清除搜索"
+            }
+        }
+        updateWorkspacesCollapseButton()
+    }
+
+    private func updateOutlineEmptyLabel() {
+        outlineEmptyLabel.isHidden = !outlineRootNodes.isEmpty
+        guard outlineRootNodes.isEmpty else { return }
+
+        if !trimmedSearchQuery.isEmpty {
+            outlineEmptyLabel.stringValue = privacyState.isGlobalPrivacyEnabled
+                ? "隐私模式下已隐藏私密会话"
+                : "未找到匹配的会话"
+        } else if activeFilter != .all {
+            switch activeFilter {
+            case .generating:
+                outlineEmptyLabel.stringValue = "当前没有生成中的会话"
+            case .active:
+                outlineEmptyLabel.stringValue = "当前没有活跃中的会话"
+            case .pinned:
+                outlineEmptyLabel.stringValue = "暂无已置顶的会话"
+            case .recent:
+                outlineEmptyLabel.stringValue = "暂无会话"
+            case .all:
+                outlineEmptyLabel.stringValue = "暂无工作区，点击右上角文件夹图标添加"
+            }
+        } else {
+            outlineEmptyLabel.stringValue = "暂无工作区，点击右上角文件夹图标添加"
+        }
     }
 
     private func setupDefaultWorkspaceCard() {
@@ -1065,6 +1349,13 @@ final class SidebarViewController: NSViewController,
     }
 
     private func updateWorkspacesCollapseButton() {
+        if isFlatMode {
+            workspacesCollapseButton.isEnabled = false
+            workspacesCollapseButton.image = makeHeaderSymbol("chevron.down", accessibilityDescription: "扁平列表下不可折叠")
+            workspacesCollapseButton.toolTip = "扁平筛选或搜索状态下不可折叠"
+            return
+        }
+        workspacesCollapseButton.isEnabled = true
         let allCollapsed = !workspaceNodes.isEmpty
             && workspaceNodes.allSatisfy { collapsedWorkspacePaths.contains($0.group.path) }
         let symbolName = allCollapsed ? "chevron.right" : "chevron.down"
@@ -1085,9 +1376,11 @@ final class SidebarViewController: NSViewController,
         isRestoringExpansion = true
         defer { isRestoringExpansion = false }
         outlineView.reloadData()
-        for node in workspaceNodes {
-            if !collapsedWorkspacePaths.contains(node.group.path) {
-                outlineView.expandItem(node)
+        if !isFlatMode {
+            for node in workspaceNodes {
+                if !collapsedWorkspacePaths.contains(node.group.path) {
+                    outlineView.expandItem(node)
+                }
             }
         }
         updateWorkspacesCollapseButton()
@@ -1105,7 +1398,7 @@ final class SidebarViewController: NSViewController,
         }
     }
 
-    private func rebuildOutlineNodes() {
+    private func rebuildGroupedOutlineNodes() {
         var nextNodes: [WorkspaceOutlineItem] = []
         var activeGroupPaths: Set<String> = []
         var activeSessionIds: Set<String> = []
@@ -1118,6 +1411,8 @@ final class SidebarViewController: NSViewController,
                 activeSessionIds.insert(session.id)
                 let child = sessionNodeCache[session.id] ?? SessionOutlineItem(session: session)
                 child.session = session
+                child.sourceTag = nil
+                child.isSourcePrivate = false
                 sessionNodeCache[session.id] = child
                 return child
             }
@@ -1131,7 +1426,35 @@ final class SidebarViewController: NSViewController,
         for key in sessionNodeCache.keys where !activeSessionIds.contains(key) {
             sessionNodeCache.removeValue(forKey: key)
         }
+        flatSessionNodes = []
+        flatNodeCache.removeAll(keepingCapacity: true)
         workspaceNodes = nextNodes
+        outlineRootNodes = nextNodes
+    }
+
+    private func rebuildFlatOutlineNodes(entries: [SidebarFlatSessionEntry]) {
+        var nextFlat: [SessionOutlineItem] = []
+        nextFlat.reserveCapacity(entries.count)
+        var activeIds: Set<String> = []
+
+        for entry in entries {
+            activeIds.insert(entry.session.id)
+            let node = flatNodeCache[entry.session.id] ?? SessionOutlineItem(session: entry.session)
+            node.session = entry.session
+            node.sourceTag = entry.rawSourceLabel
+            node.isSourcePrivate = entry.isSourcePrivate
+            flatNodeCache[entry.session.id] = node
+            nextFlat.append(node)
+        }
+
+        for key in flatNodeCache.keys where !activeIds.contains(key) {
+            flatNodeCache.removeValue(forKey: key)
+        }
+        workspaceNodes = []
+        workspaceNodeCache.removeAll(keepingCapacity: true)
+        sessionNodeCache.removeAll(keepingCapacity: true)
+        flatSessionNodes = nextFlat
+        outlineRootNodes = nextFlat
     }
 
     private func rebuildArchiveOutlineNodes() {
@@ -1179,7 +1502,7 @@ final class SidebarViewController: NSViewController,
         }
 
         if let selectedSessionId,
-           let node = sessionNodeCache[selectedSessionId] {
+           let node = isFlatMode ? flatNodeCache[selectedSessionId] : sessionNodeCache[selectedSessionId] {
             let row = outlineView.row(forItem: node)
             if row >= 0 {
                 if outlineView.selectedRow != row {
@@ -1238,7 +1561,7 @@ final class SidebarViewController: NSViewController,
         }
 
         if item == nil {
-            return workspaceNodes.count
+            return outlineRootNodes.count
         }
         if let groupNode = item as? WorkspaceOutlineItem {
             return groupNode.childNodes.count
@@ -1258,7 +1581,7 @@ final class SidebarViewController: NSViewController,
         }
 
         if item == nil {
-            return workspaceNodes[index]
+            return outlineRootNodes[index]
         }
         if let groupNode = item as? WorkspaceOutlineItem {
             return groupNode.childNodes[index]
@@ -1425,7 +1748,10 @@ final class SidebarViewController: NSViewController,
             }()
             let activity = activityProvider(session.id)
             let isPrivate = privacyState.isSessionPrivate(session)
-            cell.configure(session: session, activity: activity, theme: currentTheme, isPrivate: isPrivate)
+            let sourceTag: String? = isFlatMode
+                ? (isPrivate || sessionNode.isSourcePrivate ? SessionStore.privacyMask : sessionNode.sourceTag)
+                : nil
+            cell.configure(session: session, activity: activity, theme: currentTheme, isPrivate: isPrivate, sourceTag: sourceTag)
             return cell
         }
 
@@ -1761,6 +2087,97 @@ final class SidebarViewController: NSViewController,
 
     // MARK: - Actions
 
+    @objc private func handleToggleSearchBar() {
+        if isSearchExpanded {
+            collapseAndClearSearch(restoreFocus: true)
+        } else {
+            isSearchExpanded = true
+            updateFilterAndSearchChrome()
+            view.window?.makeFirstResponder(searchTextField)
+        }
+    }
+
+    @objc private func handleClearSearchText() {
+        guard !searchQuery.isEmpty else { return }
+        searchQuery = ""
+        searchTextField.stringValue = ""
+        applyWorkspaceListUpdate(preserveSelection: true)
+        view.window?.makeFirstResponder(searchTextField)
+    }
+
+    private func collapseAndClearSearch(restoreFocus: Bool) {
+        let hadQuery = !searchQuery.isEmpty
+        isSearchExpanded = false
+        searchQuery = ""
+        searchTextField.stringValue = ""
+        if hadQuery {
+            applyWorkspaceListUpdate(preserveSelection: true)
+        } else {
+            updateFilterAndSearchChrome()
+        }
+        if restoreFocus {
+            delegate?.sidebarDidDismissSearch()
+        }
+    }
+
+    @objc private func handleShowFilterMenu() {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for option in SidebarSessionFilter.allCases {
+            let item = menu.addItem(
+                withTitle: option.menuTitle,
+                action: #selector(handleSelectFilter(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = option.rawValue
+            item.state = (option == activeFilter) ? .on : .off
+            item.isEnabled = true
+        }
+        let anchor = NSPoint(x: 0, y: filterWorkspacesButton.bounds.height + 2)
+        menu.popUp(positioning: nil, at: anchor, in: filterWorkspacesButton)
+    }
+
+    @objc private func handleSelectFilter(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let nextFilter = SidebarSessionFilter(rawValue: raw) else {
+            return
+        }
+        guard activeFilter != nextFilter else { return }
+        activeFilter = nextFilter
+        applyWorkspaceListUpdate(preserveSelection: true)
+    }
+
+    @objc private func handleResetFilterAndSearch() {
+        activeFilter = .all
+        isSearchExpanded = false
+        searchQuery = ""
+        searchTextField.stringValue = ""
+        applyWorkspaceListUpdate(preserveSelection: true)
+        delegate?.sidebarDidDismissSearch()
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        guard let field = obj.object as? NSTextField, field === searchTextField else { return }
+        searchQuery = field.stringValue
+        applyWorkspaceListUpdate(preserveSelection: true)
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard control === searchTextField else { return false }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            collapseAndClearSearch(restoreFocus: true)
+            return true
+        }
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            if isFlatMode, let first = flatSessionNodes.first {
+                delegate?.sidebarDidSelectSession(first.session.id)
+                return true
+            }
+        }
+        return false
+    }
+
     @objc private func handleRefreshSessions() {
         delegate?.sidebarDidRequestRefreshSessions()
     }
@@ -1774,6 +2191,7 @@ final class SidebarViewController: NSViewController,
     }
 
     @objc private func handleToggleAllWorkspaceGroups() {
+        guard !isFlatMode else { return }
         let anyExpanded = workspaceNodes.contains { !collapsedWorkspacePaths.contains($0.group.path) }
         isRestoringExpansion = true
         if anyExpanded {
@@ -2397,9 +2815,13 @@ private final class ArchiveFolderOutlineItem: NSObject {
 
 private final class SessionOutlineItem: NSObject {
     var session: SessionItem
+    var sourceTag: String?
+    var isSourcePrivate: Bool = false
 
-    init(session: SessionItem) {
+    init(session: SessionItem, sourceTag: String? = nil, isSourcePrivate: Bool = false) {
         self.session = session
+        self.sourceTag = sourceTag
+        self.isSourcePrivate = isSourcePrivate
     }
 }
 
@@ -2428,6 +2850,23 @@ private final class SidebarHeaderIconButton: NSButton {
     private var theme: AppTheme = ThemeID.claudeCode.theme
     private var isHovered = false
     private var trackingAreaRef: NSTrackingArea?
+
+    var isHighlightedAccent: Bool = false {
+        didSet {
+            if oldValue != isHighlightedAccent {
+                refreshColors()
+            }
+        }
+    }
+
+    override var isEnabled: Bool {
+        didSet {
+            if oldValue != isEnabled {
+                if !isEnabled { isHovered = false }
+                refreshColors()
+            }
+        }
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -2476,7 +2915,13 @@ private final class SidebarHeaderIconButton: NSButton {
     }
 
     private func refreshColors() {
-        if isHovered {
+        if !isEnabled {
+            contentTintColor = theme.secondaryText.withAlphaComponent(0.32)
+            layer?.backgroundColor = NSColor.clear.cgColor
+        } else if isHighlightedAccent {
+            contentTintColor = theme.accentColor
+            layer?.backgroundColor = theme.accentColor.withAlphaComponent(isHovered ? 0.22 : 0.14).cgColor
+        } else if isHovered {
             contentTintColor = theme.primaryText
             layer?.backgroundColor = theme.primaryText.withAlphaComponent(0.08).cgColor
         } else {
@@ -2798,11 +3243,17 @@ private final class ThemedSidebarRowView: NSTableRowView {
 private final class SessionItemCellView: NSTableCellView {
     private let iconView = SessionStatusIconView()
     private let titleLabel = NSTextField(labelWithString: "")
+    private let sourceTagLabel = NSTextField(labelWithString: "")
     private let timeLabel = NSTextField(labelWithString: "")
+
+    private var titleToTimeConstraint: NSLayoutConstraint!
+    private var titleToSourceConstraint: NSLayoutConstraint!
+    private var sourceToTimeConstraint: NSLayoutConstraint!
 
     private var lastThemeId: ThemeID?
     private var lastFontKey: String = ""
     private var lastTitleText: String = ""
+    private var lastSourceTagText: String?
     private var lastTitleTooltip: String?
     private var lastTimeText: String = ""
     private var lastModifiedEpoch: TimeInterval = -1
@@ -2825,6 +3276,14 @@ private final class SessionItemCellView: NSTableCellView {
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+        sourceTagLabel.translatesAutoresizingMaskIntoConstraints = false
+        sourceTagLabel.font = AppFonts.ui(10, weight: .regular)
+        sourceTagLabel.alignment = .right
+        sourceTagLabel.lineBreakMode = .byTruncatingTail
+        sourceTagLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        sourceTagLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        sourceTagLabel.isHidden = true
+
         timeLabel.translatesAutoresizingMaskIntoConstraints = false
         timeLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
         timeLabel.alignment = .right
@@ -2833,7 +3292,12 @@ private final class SessionItemCellView: NSTableCellView {
 
         addSubview(iconView)
         addSubview(titleLabel)
+        addSubview(sourceTagLabel)
         addSubview(timeLabel)
+
+        titleToTimeConstraint = titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: timeLabel.leadingAnchor, constant: -6)
+        titleToSourceConstraint = titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: sourceTagLabel.leadingAnchor, constant: -5)
+        sourceToTimeConstraint = sourceTagLabel.trailingAnchor.constraint(equalTo: timeLabel.leadingAnchor, constant: -6)
 
         NSLayoutConstraint.activate([
             iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7),
@@ -2843,7 +3307,10 @@ private final class SessionItemCellView: NSTableCellView {
 
             titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 6),
             titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: timeLabel.leadingAnchor, constant: -6),
+            titleToTimeConstraint,
+
+            sourceTagLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            sourceTagLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 64),
 
             timeLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             timeLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -2856,6 +3323,7 @@ private final class SessionItemCellView: NSTableCellView {
         theme: AppTheme,
         isPrivate: Bool,
         origin: String? = nil,
+        sourceTag: String? = nil,
         now: Date = Date()
     ) {
         iconView.configure(activity: activity, theme: theme)
@@ -2864,12 +3332,14 @@ private final class SessionItemCellView: NSTableCellView {
         if lastFontKey != fontKey {
             lastFontKey = fontKey
             titleLabel.font = AppFonts.ui(12.5, weight: .medium)
+            sourceTagLabel.font = AppFonts.ui(10, weight: .regular)
             timeLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
         }
 
         if lastThemeId != theme.id {
             lastThemeId = theme.id
             titleLabel.textColor = theme.primaryText
+            sourceTagLabel.textColor = theme.secondaryText.withAlphaComponent(0.70)
             timeLabel.textColor = theme.secondaryText
         }
 
@@ -2880,11 +3350,30 @@ private final class SessionItemCellView: NSTableCellView {
             titleLabel.stringValue = displayTitle
         }
 
+        if lastSourceTagText != sourceTag {
+            lastSourceTagText = sourceTag
+            if let tag = sourceTag, !tag.isEmpty {
+                sourceTagLabel.stringValue = tag
+                sourceTagLabel.isHidden = false
+                titleToTimeConstraint.isActive = false
+                titleToSourceConstraint.isActive = true
+                sourceToTimeConstraint.isActive = true
+            } else {
+                sourceTagLabel.stringValue = ""
+                sourceTagLabel.isHidden = true
+                titleToSourceConstraint.isActive = false
+                sourceToTimeConstraint.isActive = false
+                titleToTimeConstraint.isActive = true
+            }
+        }
+
         let nextTooltip: String
         if isPrivate {
             nextTooltip = SessionStore.privacyMask
         } else if let origin, !origin.isEmpty {
             nextTooltip = "\(session.title)\n来自：\(origin)"
+        } else if let sourceTag, !sourceTag.isEmpty {
+            nextTooltip = "\(session.title)\n来源：\(sourceTag)"
         } else {
             nextTooltip = session.title
         }

@@ -1216,8 +1216,507 @@ enum SelfTestRunner {
             return 1
         }
 
+        // 9. Test agy-statusline (Ctx no-bar, embedded hides state but writes files, effort formatting & dedup)
+        if let statuslineScript = locateStatuslineScript() {
+            let slCacheDir = baseTemp.appendingPathComponent("sl-cache", isDirectory: true)
+            let slAgyDir = baseTemp.appendingPathComponent("sl-agy", isDirectory: true)
+            try? FileManager.default.createDirectory(at: slCacheDir, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: slAgyDir, withIntermediateDirectories: true)
+
+            let payload1 = """
+            {
+              "agent_state": "working",
+              "conversation_id": "selftest-conv-01",
+              "conversation_title": "测试标题",
+              "model": { "id": "claude-opus-4-6", "display_name": "Claude Opus 4.6", "effort": "high" },
+              "context_window": { "used_percentage": 31.2, "context_window_size": 200000 },
+              "terminal_width": 160
+            }
+            """
+            guard let out1 = runStatuslineScript(
+                scriptPath: statuslineScript,
+                jsonInput: payload1,
+                embedded: true,
+                cacheDir: slCacheDir.path,
+                agyDir: slAgyDir.path
+            ) else {
+                fputs("FAIL: failed to run bin/agy-statusline for case 1\n", stderr)
+                return 1
+            }
+            let plain1 = stripANSI(out1)
+            guard !plain1.contains("█"),
+                  !plain1.contains("░"),
+                  !plain1.contains("READY"),
+                  !plain1.contains("WORKING"),
+                  plain1.contains("Ctx 31.2%"),
+                  plain1.contains("Claude Opus 4.6 (High)") else {
+                fputs("FAIL: embedded statusline output mismatch: '\(plain1)'\n", stderr)
+                return 1
+            }
+
+            let convStateURL = slCacheDir.appendingPathComponent("conv_state/selftest-conv-01.json")
+            let liveStateURL = slCacheDir.appendingPathComponent("live_state.json")
+            guard let convData = try? Data(contentsOf: convStateURL),
+                  let convJSON = try? JSONSerialization.jsonObject(with: convData) as? [String: Any],
+                  (convJSON["agent_state"] as? String) == "working",
+                  let liveData = try? Data(contentsOf: liveStateURL),
+                  let liveJSON = try? JSONSerialization.jsonObject(with: liveData) as? [String: Any],
+                  (liveJSON["agent_state"] as? String) == "working",
+                  (liveJSON["model_effort"] as? String) == "High" else {
+                fputs("FAIL: embedded statusline did not write conv_state / live_state correctly\n", stderr)
+                return 1
+            }
+
+            // Dedup: Gemini 4 Neon (High) + effort=high must NOT produce duplicate (High)
+            let payloadDedup = """
+            {
+              "agent_state": "idle",
+              "conversation_id": "selftest-conv-02",
+              "model": { "id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon (High)", "effort": "high" },
+              "context_window": { "used_percentage": 68.5, "context_window_size": 200000 },
+              "terminal_width": 160
+            }
+            """
+            guard let outDedup = runStatuslineScript(
+                scriptPath: statuslineScript,
+                jsonInput: payloadDedup,
+                embedded: true,
+                cacheDir: slCacheDir.path,
+                agyDir: slAgyDir.path
+            ) else {
+                fputs("FAIL: failed to run bin/agy-statusline for dedup case\n", stderr)
+                return 1
+            }
+            let plainDedup = stripANSI(outDedup)
+            let highOccurrences = plainDedup.components(separatedBy: "(High)").count - 1
+            guard plainDedup.contains("Gemini 4 Neon (High)"),
+                  highOccurrences == 1 else {
+                fputs("FAIL: statusline duplicated effort suffix: '\(plainDedup)'\n", stderr)
+                return 1
+            }
+
+            // Empty effort must not produce empty parentheses; reasoning_effort=extra_high -> (XHigh)
+            let payloadNoEffort = """
+            {
+              "agent_state": "idle",
+              "conversation_id": "selftest-conv-03",
+              "model": { "id": "claude-sonnet-4-6", "display_name": "Claude Sonnet 4.6", "effort": "" },
+              "context_window": { "used_percentage": 12.0, "context_window_size": 200000 },
+              "terminal_width": 160
+            }
+            """
+            let payloadXHigh = """
+            {
+              "agent_state": "idle",
+              "conversation_id": "selftest-conv-04",
+              "model": { "id": "claude-opus-4-6", "display_name": "Claude Opus 4.6", "reasoning_effort": "extra_high" },
+              "context_window": { "used_percentage": 90.0, "context_window_size": 200000 },
+              "terminal_width": 160
+            }
+            """
+            guard let outNoEffort = runStatuslineScript(
+                scriptPath: statuslineScript,
+                jsonInput: payloadNoEffort,
+                embedded: false,
+                cacheDir: slCacheDir.path,
+                agyDir: slAgyDir.path
+            ),
+                  let outXHigh = runStatuslineScript(
+                      scriptPath: statuslineScript,
+                      jsonInput: payloadXHigh,
+                      embedded: true,
+                      cacheDir: slCacheDir.path,
+                      agyDir: slAgyDir.path
+                  ) else {
+                fputs("FAIL: failed to run bin/agy-statusline for empty/xhigh cases\n", stderr)
+                return 1
+            }
+            let plainNoEffort = stripANSI(outNoEffort)
+            let plainXHigh = stripANSI(outXHigh)
+            guard !plainNoEffort.contains("()"),
+                  !plainNoEffort.contains("█"),
+                  !plainNoEffort.contains("░"),
+                  plainNoEffort.contains("READY"),
+                  plainXHigh.contains("Claude Opus 4.6 (XHigh)") else {
+                fputs("FAIL: statusline empty-effort/non-embedded/xhigh mismatch: '\(plainNoEffort)' / '\(plainXHigh)'\n", stderr)
+                return 1
+            }
+        } else {
+            fputs("FAIL: could not locate bin/agy-statusline for self-test\n", stderr)
+            return 1
+        }
+
+        // 10. Test WorkspaceSessionStatusFormatter mapping
+        let nowDate = Date()
+        let freshTs = nowDate.timeIntervalSince1970 - 5.0
+        let staleTs = nowDate.timeIntervalSince1970 - 120.0
+        guard WorkspaceSessionStatusFormatter.resolve(runtimeState: .running, rawAgentState: "idle", agentStateUpdatedAt: freshTs, now: nowDate)?.label == "READY",
+              WorkspaceSessionStatusFormatter.resolve(runtimeState: .running, rawAgentState: "ready", agentStateUpdatedAt: freshTs, now: nowDate)?.label == "READY",
+              WorkspaceSessionStatusFormatter.resolve(runtimeState: .running, rawAgentState: "working", agentStateUpdatedAt: freshTs, now: nowDate)?.label == "WORKING",
+              WorkspaceSessionStatusFormatter.resolve(runtimeState: .running, rawAgentState: "thinking", agentStateUpdatedAt: freshTs, now: nowDate)?.label == "WORKING",
+              WorkspaceSessionStatusFormatter.resolve(runtimeState: .running, rawAgentState: "tool_use", agentStateUpdatedAt: freshTs, now: nowDate)?.label == "TOOL",
+              WorkspaceSessionStatusFormatter.resolve(runtimeState: .running, rawAgentState: "reviewing", agentStateUpdatedAt: freshTs, now: nowDate)?.label == "REVIEW",
+              WorkspaceSessionStatusFormatter.resolve(runtimeState: .running, rawAgentState: "error", agentStateUpdatedAt: freshTs, now: nowDate)?.label == "ERROR",
+              WorkspaceSessionStatusFormatter.resolve(runtimeState: .running, rawAgentState: "working", agentStateUpdatedAt: staleTs, now: nowDate)?.label == "READY",
+              WorkspaceSessionStatusFormatter.resolve(runtimeState: .exited(1), rawAgentState: nil, agentStateUpdatedAt: nil, now: nowDate)?.label == "EXITED",
+              WorkspaceSessionStatusFormatter.resolve(runtimeState: .hibernated, rawAgentState: "working", agentStateUpdatedAt: freshTs, now: nowDate) == nil else {
+            fputs("FAIL: WorkspaceSessionStatusFormatter state mapping mismatch\n", stderr)
+            return 1
+        }
+
+        // 11. Test SidebarSessionQuery (5-item filter, sorting, archive-inclusive search & strict privacy exclusion)
+        let qNow = Date(timeIntervalSince1970: 1_800_000_000)
+        let qWs1Path = "/tmp/ws-alpha"
+        let qWs2Path = "/tmp/ws-secret"
+        let qFolderId = "arc-folder-secret"
+
+        let sGenOld = SessionItem(
+            id: "q-gen",
+            agyConversationId: "q-gen",
+            title: "Alpha 推理任务",
+            workspacePath: qWs1Path,
+            originalWorkspacePath: qWs1Path,
+            isWorkspaceOverridden: false,
+            isPinned: false,
+            stepCount: 3,
+            lastModifiedAt: qNow.addingTimeInterval(-300),
+            relativeTimeText: "5分钟前",
+            isArchived: false
+        )
+        let sReadyNew = SessionItem(
+            id: "q-ready",
+            agyConversationId: "q-ready",
+            title: "Secret 项目重构",
+            workspacePath: qWs2Path,
+            originalWorkspacePath: qWs2Path,
+            isWorkspaceOverridden: false,
+            isPinned: true,
+            stepCount: 8,
+            lastModifiedAt: qNow.addingTimeInterval(-60),
+            relativeTimeText: "1分钟前",
+            isArchived: false
+        )
+        let sDefPinned = SessionItem(
+            id: "q-def-pin",
+            agyConversationId: "q-def-pin",
+            title: "默认 Alpha 备忘",
+            workspacePath: nil,
+            originalWorkspacePath: nil,
+            isWorkspaceOverridden: false,
+            isPinned: true,
+            stepCount: 2,
+            lastModifiedAt: qNow.addingTimeInterval(-86400 * 40),
+            relativeTimeText: "40天前",
+            isArchived: false
+        )
+        let sArcInFolder = SessionItem(
+            id: "q-arc-folder",
+            agyConversationId: "q-arc-folder",
+            title: "归档 Alpha 方案",
+            workspacePath: nil,
+            originalWorkspacePath: nil,
+            isWorkspaceOverridden: false,
+            isPinned: false,
+            stepCount: 5,
+            lastModifiedAt: qNow.addingTimeInterval(-120),
+            relativeTimeText: "2分钟前",
+            isArchived: true
+        )
+        let sArcUnfiled = SessionItem(
+            id: "q-arc-unfiled",
+            agyConversationId: "q-arc-unfiled",
+            title: "未分类 Alpha 记录",
+            workspacePath: nil,
+            originalWorkspacePath: nil,
+            isWorkspaceOverridden: false,
+            isPinned: true,
+            stepCount: 1,
+            lastModifiedAt: qNow.addingTimeInterval(-180),
+            relativeTimeText: "3分钟前",
+            isArchived: true
+        )
+
+        let qGroups = [
+            WorkspaceGroup(path: qWs1Path, name: "ws-alpha", displayPath: qWs1Path, sessions: [sGenOld]),
+            WorkspaceGroup(path: qWs2Path, name: "ws-secret", displayPath: qWs2Path, sessions: [sReadyNew]),
+        ]
+        let qDefaults = [sDefPinned]
+        let qArcFolders = [
+            ArchiveFolderGroup(
+                folder: ArchiveFolder(id: qFolderId, name: "私密归档", createdAt: 1),
+                sessions: [sArcInFolder]
+            )
+        ]
+        let qArcUnfiled = [sArcUnfiled]
+        let qActivities: [String: SessionActivity] = [
+            "q-gen": .generating,
+            "q-ready": .ready,
+            "q-def-pin": .hibernated,
+            "q-arc-folder": .hibernated,
+            "q-arc-unfiled": .hibernated,
+        ]
+        let qActProvider: (String) -> SessionActivity = { qActivities[$0] ?? .hibernated }
+
+        let emptyPriv = PrivacyState(
+            isGlobalPrivacyEnabled: false,
+            privateWorkspacePaths: [],
+            privateArchiveFolderIds: [],
+            privateSessionIds: [],
+            archiveAssignments: [sArcInFolder.id: qFolderId]
+        )
+
+        // 11a. 5-item filter & sorting
+        let resGen = SidebarSessionQuery.filter(
+            workspaceGroups: qGroups,
+            defaultSessions: qDefaults,
+            archiveFolders: qArcFolders,
+            unfiledArchivedSessions: qArcUnfiled,
+            filter: .generating,
+            searchQuery: "",
+            privacyState: emptyPriv,
+            activityProvider: qActProvider
+        )
+        let resActive = SidebarSessionQuery.filter(
+            workspaceGroups: qGroups,
+            defaultSessions: qDefaults,
+            archiveFolders: qArcFolders,
+            unfiledArchivedSessions: qArcUnfiled,
+            filter: .active,
+            searchQuery: "",
+            privacyState: emptyPriv,
+            activityProvider: qActProvider
+        )
+        let resPinned = SidebarSessionQuery.filter(
+            workspaceGroups: qGroups,
+            defaultSessions: qDefaults,
+            archiveFolders: qArcFolders,
+            unfiledArchivedSessions: qArcUnfiled,
+            filter: .pinned,
+            searchQuery: "",
+            privacyState: emptyPriv,
+            activityProvider: qActProvider
+        )
+        let resRecent = SidebarSessionQuery.filter(
+            workspaceGroups: qGroups,
+            defaultSessions: qDefaults,
+            archiveFolders: qArcFolders,
+            unfiledArchivedSessions: qArcUnfiled,
+            filter: .recent,
+            searchQuery: "",
+            privacyState: emptyPriv,
+            activityProvider: qActProvider
+        )
+        guard resGen.map(\.session.id) == ["q-gen"],
+              resActive.map(\.session.id) == ["q-gen", "q-ready"],
+              resPinned.map(\.session.id) == ["q-ready", "q-def-pin"],
+              resRecent.map(\.session.id) == ["q-ready", "q-gen", "q-def-pin"],
+              resRecent.last?.displaySourceLabel == "默认" else {
+            fputs("FAIL: SidebarSessionQuery 5-item filter/sorting mismatch\n", stderr)
+            return 1
+        }
+
+        // 11b. Archive-inclusive search (case-insensitive)
+        let searchAllAlpha = SidebarSessionQuery.filter(
+            workspaceGroups: qGroups,
+            defaultSessions: qDefaults,
+            archiveFolders: qArcFolders,
+            unfiledArchivedSessions: qArcUnfiled,
+            filter: .all,
+            searchQuery: "alpha",
+            privacyState: emptyPriv,
+            activityProvider: qActProvider
+        )
+        guard searchAllAlpha.map(\.session.id) == ["q-arc-folder", "q-arc-unfiled", "q-gen", "q-def-pin"],
+              searchAllAlpha.first?.displaySourceLabel == "归档" else {
+            fputs("FAIL: SidebarSessionQuery archive-inclusive search mismatch: \(searchAllAlpha.map(\.session.id))\n", stderr)
+            return 1
+        }
+
+        // Workspace name search
+        let searchWsName = SidebarSessionQuery.filter(
+            workspaceGroups: qGroups,
+            defaultSessions: qDefaults,
+            archiveFolders: qArcFolders,
+            unfiledArchivedSessions: qArcUnfiled,
+            filter: .all,
+            searchQuery: "ws-secret",
+            privacyState: emptyPriv,
+            activityProvider: qActProvider
+        )
+        guard searchWsName.map(\.session.id) == ["q-ready"] else {
+            fputs("FAIL: SidebarSessionQuery workspace name search mismatch\n", stderr)
+            return 1
+        }
+
+        // Stacked filter + search
+        let searchPinnedAlpha = SidebarSessionQuery.filter(
+            workspaceGroups: qGroups,
+            defaultSessions: qDefaults,
+            archiveFolders: qArcFolders,
+            unfiledArchivedSessions: qArcUnfiled,
+            filter: .pinned,
+            searchQuery: "alpha",
+            privacyState: emptyPriv,
+            activityProvider: qActProvider
+        )
+        guard searchPinnedAlpha.map(\.session.id) == ["q-arc-unfiled", "q-def-pin"] else {
+            fputs("FAIL: SidebarSessionQuery stacked filter+search mismatch: \(searchPinnedAlpha.map(\.session.id))\n", stderr)
+            return 1
+        }
+
+        // 11c. Strict privacy exclusion in search (single session / workspace / archive folder / global)
+        var privSingle = emptyPriv
+        privSingle.privateSessionIds.insert("q-def-pin")
+        let searchExclSingle = SidebarSessionQuery.filter(
+            workspaceGroups: qGroups,
+            defaultSessions: qDefaults,
+            archiveFolders: qArcFolders,
+            unfiledArchivedSessions: qArcUnfiled,
+            filter: .all,
+            searchQuery: "alpha",
+            privacyState: privSingle,
+            activityProvider: qActProvider
+        )
+        guard !searchExclSingle.contains(where: { $0.session.id == "q-def-pin" }),
+              searchExclSingle.count == 3 else {
+            fputs("FAIL: search leaked single-session private item\n", stderr)
+            return 1
+        }
+
+        var privWs = emptyPriv
+        privWs.privateWorkspacePaths.insert(qWs1Path)
+        let searchExclWs = SidebarSessionQuery.filter(
+            workspaceGroups: qGroups,
+            defaultSessions: qDefaults,
+            archiveFolders: qArcFolders,
+            unfiledArchivedSessions: qArcUnfiled,
+            filter: .all,
+            searchQuery: "alpha",
+            privacyState: privWs,
+            activityProvider: qActProvider
+        )
+        guard !searchExclWs.contains(where: { $0.session.id == "q-gen" }),
+              searchExclWs.count == 3 else {
+            fputs("FAIL: search leaked private workspace session\n", stderr)
+            return 1
+        }
+        // In non-search flat filter mode, private workspace session IS shown with masked source label
+        let filterPrivateSource = SidebarSessionQuery.filter(
+            workspaceGroups: qGroups,
+            defaultSessions: qDefaults,
+            archiveFolders: qArcFolders,
+            unfiledArchivedSessions: qArcUnfiled,
+            filter: .generating,
+            searchQuery: "",
+            privacyState: privWs,
+            activityProvider: qActProvider
+        )
+        guard filterPrivateSource.first?.displaySourceLabel == SessionStore.privacyMask else {
+            fputs("FAIL: flat filter did not mask private workspace source label\n", stderr)
+            return 1
+        }
+
+        var privArcFolder = emptyPriv
+        privArcFolder.privateArchiveFolderIds.insert(qFolderId)
+        let searchExclArcFolder = SidebarSessionQuery.filter(
+            workspaceGroups: qGroups,
+            defaultSessions: qDefaults,
+            archiveFolders: qArcFolders,
+            unfiledArchivedSessions: qArcUnfiled,
+            filter: .all,
+            searchQuery: "alpha",
+            privacyState: privArcFolder,
+            activityProvider: qActProvider
+        )
+        guard !searchExclArcFolder.contains(where: { $0.session.id == "q-arc-folder" }),
+              searchExclArcFolder.count == 3 else {
+            fputs("FAIL: search leaked private archive folder session\n", stderr)
+            return 1
+        }
+
+        var privGlobal = emptyPriv
+        privGlobal.isGlobalPrivacyEnabled = true
+        let searchExclGlobal = SidebarSessionQuery.filter(
+            workspaceGroups: qGroups,
+            defaultSessions: qDefaults,
+            archiveFolders: qArcFolders,
+            unfiledArchivedSessions: qArcUnfiled,
+            filter: .all,
+            searchQuery: "alpha",
+            privacyState: privGlobal,
+            activityProvider: qActProvider
+        )
+        guard searchExclGlobal.isEmpty else {
+            fputs("FAIL: search must return empty when global privacy mode is enabled\n", stderr)
+            return 1
+        }
+
         print("SELF_TEST_PASSED")
         return 0
+    }
+
+    private static func locateStatuslineScript() -> String? {
+        let fm = FileManager.default
+        let cwdCandidate = URL(fileURLWithPath: fm.currentDirectoryPath)
+            .appendingPathComponent("bin/agy-statusline").path
+        if fm.isExecutableFile(atPath: cwdCandidate) || fm.fileExists(atPath: cwdCandidate) {
+            return cwdCandidate
+        }
+        var cursor = Bundle.main.bundleURL
+        for _ in 0..<6 {
+            cursor.deleteLastPathComponent()
+            let candidate = cursor.appendingPathComponent("bin/agy-statusline").path
+            if fm.fileExists(atPath: candidate) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    private static func runStatuslineScript(
+        scriptPath: String,
+        jsonInput: String,
+        embedded: Bool,
+        cacheDir: String,
+        agyDir: String
+    ) -> String? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        proc.arguments = [scriptPath]
+        var env = ProcessInfo.processInfo.environment
+        env["MYAGY_EMBEDDED"] = embedded ? "1" : "0"
+        env["AGY_STATUSLINE_CACHE_DIR"] = cacheDir
+        env["MYAGY_AGY_DIR"] = agyDir
+        proc.environment = env
+
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = Pipe()
+
+        do {
+            try proc.run()
+        } catch {
+            return nil
+        }
+
+        if let data = jsonInput.data(using: .utf8) {
+            inPipe.fileHandleForWriting.write(data)
+        }
+        try? inPipe.fileHandleForWriting.close()
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else { return nil }
+        return String(data: outData, encoding: .utf8)
+    }
+
+    private static func stripANSI(_ input: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: "\u{001B}\\[[0-9;]*m") else {
+            return input
+        }
+        let range = NSRange(input.startIndex..<input.endIndex, in: input)
+        return regex.stringByReplacingMatches(in: input, options: [], range: range, withTemplate: "")
     }
 
     private static func setupFixtures(agyDir: URL) throws {

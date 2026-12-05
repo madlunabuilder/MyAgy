@@ -571,6 +571,10 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         handlePrivacyStateChanged()
     }
 
+    func sidebarDidDismissSearch() {
+        workspaceController.focusActiveTerminal(from: terminalManager.allMountedTerminalViews())
+    }
+
     private func handlePrivacyStateChanged() {
         workspaceController.updateGreetingContext(
             accountName: cachedAccountName,
@@ -840,6 +844,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
 
                 self.reconcilePendingSessions(mappedIds: pendingMappings)
                 self.metricsStore.applyLiveState(liveDict)
+                self.refreshCurrentSessionStatusBadge()
 
                 let sig = self.sidebarSignature()
                 if sig != self.lastSidebarSignature {
@@ -1098,9 +1103,29 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         }
     }
 
+    private func currentSessionStatusBadge(for session: SessionItem?) -> WorkspaceSessionStatusBadgeModel? {
+        guard let session else { return nil }
+        let runtimeState = terminalManager.runtimeState(for: session.id)
+        let info = session.agyConversationId.flatMap { cachedAgentStates[$0] }
+        return WorkspaceSessionStatusFormatter.resolve(
+            runtimeState: runtimeState,
+            rawAgentState: info?.state,
+            agentStateUpdatedAt: info?.updatedAt
+        )
+    }
+
+    private func refreshCurrentSessionStatusBadge() {
+        let session = sessionStore.session(withId: sessionStore.selectedSessionId)
+        workspaceController.updateSessionStatus(currentSessionStatusBadge(for: session))
+    }
+
     private func sidebarSignature() -> String {
         let minuteBucket = Int(Date().timeIntervalSince1970 / 60)
-        var parts: [String] = ["\(minuteBucket)", sessionStore.privacySignature]
+        var parts: [String] = [
+            "\(minuteBucket)",
+            sessionStore.privacySignature,
+            sidebarController.filterAndSearchSignature,
+        ]
         for id in terminalManager.runningSessionIds().sorted() {
             parts.append("\(id):\(activity(for: id))")
         }
@@ -1147,13 +1172,15 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
 
         let latestState = terminalManager.runtimeState(for: session.id)
         let isPrivate = sessionStore.isSessionPrivate(session)
+        let statusBadge = currentSessionStatusBadge(for: session)
         workspaceController.showSession(
             session,
             terminalView: viewToShow,
             runtimeState: latestState,
             allMountedViews: terminalManager.allMountedTerminalViews(),
             totalDiscoveredCount: totalCount,
-            isPrivate: isPrivate
+            isPrivate: isPrivate,
+            statusBadge: statusBadge
         )
         syncMetricsSessionTitle(applyImmediately: true)
         syncToolboxWorkspaceContext()
