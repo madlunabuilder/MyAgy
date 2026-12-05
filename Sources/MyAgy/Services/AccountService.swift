@@ -141,20 +141,33 @@ enum AccountService {
         return nil
     }
 
-    static func formatCLIVersionLabel(_ rawVersion: String?) -> String {
-        guard let rawVersion else { return "Antigravity CLI 未检测到" }
+    static func normalizedCLIVersionNumber(_ rawVersion: String?) -> String? {
+        guard let rawVersion else { return nil }
         let firstLine = rawVersion
             .split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty }) ?? ""
-        guard !firstLine.isEmpty else { return "Antigravity CLI 未检测到" }
+        guard !firstLine.isEmpty else { return nil }
 
         let token = firstLine.split(separator: " ").last.map(String.init) ?? firstLine
         let cleaned = token.hasPrefix("v") || token.hasPrefix("V")
             ? String(token.dropFirst())
             : token
-        guard !cleaned.isEmpty else { return "Antigravity CLI 未检测到" }
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    static func formatCLIVersionLabel(_ rawVersion: String?) -> String {
+        guard let cleaned = normalizedCLIVersionNumber(rawVersion) else {
+            return "Antigravity CLI 未检测到"
+        }
         return "Antigravity CLI v\(cleaned)"
+    }
+
+    static func formatCompactCLIVersion(_ rawVersion: String?) -> String {
+        guard let cleaned = normalizedCLIVersionNumber(rawVersion) else {
+            return "--"
+        }
+        return "v\(cleaned)"
     }
 
     static func resolveCLIVersion(forceRefresh: Bool = false) -> String? {

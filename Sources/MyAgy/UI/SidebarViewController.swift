@@ -50,7 +50,7 @@ final class SidebarViewController: NSViewController,
     private let accountRowView = NSView()
     private let accountAvatarView = AccountAvatarView()
     private let accountNameLabel = NSTextField(labelWithString: "未检测到账户")
-    private let accountSubtitleLabel = NSTextField(labelWithString: "Antigravity CLI")
+    private let accountPrivacyButton = AccountPrivacyToggleButton()
     private let accountDivider = NSView()
     private let tokenNavButton = SidebarNavButtonView(
         symbolName: "gauge.with.dots.needle.67percent",
@@ -125,7 +125,6 @@ final class SidebarViewController: NSViewController,
     private var selectedSessionId: String?
     private var privacyState: PrivacyState = PrivacyState()
     private var rawAccountName: String = ""
-    private var rawCLIVersionLabel: String = "Antigravity CLI"
     private var activityProvider: (String) -> SessionActivity = { _ in .hibernated }
 
     private var workspaceNodes: [WorkspaceOutlineItem] = []
@@ -183,7 +182,7 @@ final class SidebarViewController: NSViewController,
 
         accountAvatarView.applyTheme(theme)
         accountNameLabel.textColor = theme.primaryText
-        accountSubtitleLabel.textColor = theme.secondaryText
+        accountPrivacyButton.configure(isPrivacyMode: privacyState.isAccountPrivate(), theme: theme)
         accountDivider.layer?.backgroundColor = theme.borderColor.cgColor
 
         actionsDivider.layer?.backgroundColor = theme.borderColor.cgColor
@@ -236,8 +235,8 @@ final class SidebarViewController: NSViewController,
 
     private func applyFonts() {
         accountAvatarView.applyTheme(currentTheme)
-        accountNameLabel.font = AppFonts.ui(12.5, weight: .semibold)
-        accountSubtitleLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
+        accountNameLabel.font = AppFonts.ui(13, weight: .semibold)
+        accountPrivacyButton.applyFont()
         workspacesHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
         outlineEmptyLabel.font = AppFonts.ui(11.5, weight: .regular)
         defaultHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
@@ -248,41 +247,37 @@ final class SidebarViewController: NSViewController,
         archiveEmptyLabel.font = AppFonts.ui(11.5, weight: .regular)
     }
 
-    func updateAccount(name: String?, cliVersion: String? = nil) {
+    func updateAccount(name: String?) {
         let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let versionLabel = AccountService.formatCLIVersionLabel(cliVersion)
         let isPrivate = privacyState.isAccountPrivate()
-        let sig = "\(trimmed)|\(versionLabel)|\(isPrivate)"
+        let sig = "\(trimmed)|\(isPrivate)"
         guard sig != lastAccountSignature else { return }
         rawAccountName = trimmed
-        rawCLIVersionLabel = versionLabel
         refreshAccountRow()
     }
 
     private func refreshAccountRow() {
         let isPrivate = privacyState.isAccountPrivate()
-        let sig = "\(rawAccountName)|\(rawCLIVersionLabel)|\(isPrivate)"
+        let sig = "\(rawAccountName)|\(isPrivate)"
         lastAccountSignature = sig
 
         let initial = rawAccountName.first.map { String($0).uppercased() } ?? "?"
         accountAvatarView.configure(initialLetter: initial, isPrivacyMode: isPrivate, theme: currentTheme)
+        accountPrivacyButton.configure(isPrivacyMode: isPrivate, theme: currentTheme)
 
         if isPrivate {
             accountNameLabel.stringValue = SessionStore.privacyMask
             accountNameLabel.toolTip = SessionStore.privacyMask
-            accountRowView.toolTip = "\(SessionStore.privacyMask)\n\(rawCLIVersionLabel)"
+            accountRowView.toolTip = SessionStore.privacyMask
         } else if rawAccountName.isEmpty {
             accountNameLabel.stringValue = "未检测到账户"
             accountNameLabel.toolTip = "未检测到账户"
-            accountRowView.toolTip = "未检测到账户\n\(rawCLIVersionLabel)"
+            accountRowView.toolTip = "未检测到账户"
         } else {
             accountNameLabel.stringValue = rawAccountName
             accountNameLabel.toolTip = rawAccountName
-            accountRowView.toolTip = "\(rawAccountName)\n\(rawCLIVersionLabel)"
+            accountRowView.toolTip = rawAccountName
         }
-
-        accountSubtitleLabel.stringValue = rawCLIVersionLabel
-        accountSubtitleLabel.toolTip = rawCLIVersionLabel
     }
 
     func updateInspectorButtons(
@@ -636,17 +631,18 @@ final class SidebarViewController: NSViewController,
         }
 
         accountNameLabel.translatesAutoresizingMaskIntoConstraints = false
-        accountNameLabel.font = AppFonts.ui(12.5, weight: .semibold)
+        accountNameLabel.font = AppFonts.ui(13, weight: .semibold)
         accountNameLabel.lineBreakMode = .byTruncatingTail
         accountNameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        accountSubtitleLabel.translatesAutoresizingMaskIntoConstraints = false
-        accountSubtitleLabel.font = AppFonts.ui(10.5, weight: .regular)
-        accountSubtitleLabel.lineBreakMode = .byTruncatingTail
+        accountPrivacyButton.translatesAutoresizingMaskIntoConstraints = false
+        accountPrivacyButton.onTap = { [weak self] in
+            self?.delegate?.sidebarDidToggleGlobalPrivacy()
+        }
 
         accountRowView.addSubview(accountAvatarView)
         accountRowView.addSubview(accountNameLabel)
-        accountRowView.addSubview(accountSubtitleLabel)
+        accountRowView.addSubview(accountPrivacyButton)
 
         accountDivider.translatesAutoresizingMaskIntoConstraints = false
         accountDivider.wantsLayer = true
@@ -684,20 +680,19 @@ final class SidebarViewController: NSViewController,
             accountRowView.topAnchor.constraint(equalTo: actionsCard.topAnchor),
             accountRowView.leadingAnchor.constraint(equalTo: actionsCard.leadingAnchor),
             accountRowView.trailingAnchor.constraint(equalTo: actionsCard.trailingAnchor),
-            accountRowView.heightAnchor.constraint(equalToConstant: 40),
+            accountRowView.heightAnchor.constraint(equalToConstant: 42),
 
             accountAvatarView.leadingAnchor.constraint(equalTo: accountRowView.leadingAnchor, constant: 10),
             accountAvatarView.centerYAnchor.constraint(equalTo: accountRowView.centerYAnchor),
-            accountAvatarView.widthAnchor.constraint(equalToConstant: 22),
-            accountAvatarView.heightAnchor.constraint(equalToConstant: 22),
+            accountAvatarView.widthAnchor.constraint(equalToConstant: 26),
+            accountAvatarView.heightAnchor.constraint(equalToConstant: 26),
 
-            accountNameLabel.leadingAnchor.constraint(equalTo: accountAvatarView.trailingAnchor, constant: 8),
-            accountNameLabel.trailingAnchor.constraint(lessThanOrEqualTo: accountRowView.trailingAnchor, constant: -10),
-            accountNameLabel.topAnchor.constraint(equalTo: accountRowView.topAnchor, constant: 5),
+            accountNameLabel.leadingAnchor.constraint(equalTo: accountAvatarView.trailingAnchor, constant: 9),
+            accountNameLabel.trailingAnchor.constraint(lessThanOrEqualTo: accountPrivacyButton.leadingAnchor, constant: -8),
+            accountNameLabel.centerYAnchor.constraint(equalTo: accountRowView.centerYAnchor),
 
-            accountSubtitleLabel.leadingAnchor.constraint(equalTo: accountNameLabel.leadingAnchor),
-            accountSubtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: accountRowView.trailingAnchor, constant: -10),
-            accountSubtitleLabel.topAnchor.constraint(equalTo: accountNameLabel.bottomAnchor, constant: 1),
+            accountPrivacyButton.trailingAnchor.constraint(equalTo: accountRowView.trailingAnchor, constant: -10),
+            accountPrivacyButton.centerYAnchor.constraint(equalTo: accountRowView.centerYAnchor),
 
             accountDivider.topAnchor.constraint(equalTo: accountRowView.bottomAnchor),
             accountDivider.leadingAnchor.constraint(equalTo: actionsCard.leadingAnchor, constant: 10),
@@ -1935,11 +1930,11 @@ private final class AccountAvatarView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.cornerRadius = 11
+        layer?.cornerRadius = 13
         layer?.masksToBounds = true
 
         initialLabel.translatesAutoresizingMaskIntoConstraints = false
-        initialLabel.font = AppFonts.ui(11, weight: .bold)
+        initialLabel.font = AppFonts.ui(12, weight: .bold)
         initialLabel.alignment = .center
         initialLabel.textColor = .white
         addSubview(initialLabel)
@@ -1994,7 +1989,7 @@ private final class AccountAvatarView: NSView {
 
     func applyTheme(_ theme: AppTheme) {
         self.theme = theme
-        initialLabel.font = AppFonts.ui(11, weight: .bold)
+        initialLabel.font = AppFonts.ui(12, weight: .bold)
         initialLabel.textColor = .white
         needsDisplay = true
     }
@@ -2031,6 +2026,12 @@ private final class AccountAvatarView: NSView {
         } else {
             theme.accentColor.setFill()
             circlePath.fill()
+
+            let ringRect = rect.insetBy(dx: 0.5, dy: 0.5)
+            let ringPath = NSBezierPath(ovalIn: ringRect)
+            ringPath.lineWidth = 1.0
+            NSColor.white.withAlphaComponent(theme.isDark ? 0.16 : 0.26).setStroke()
+            ringPath.stroke()
 
             if isHovered {
                 NSColor.white.withAlphaComponent(0.16).setFill()
@@ -2101,6 +2102,141 @@ private final class AccountAvatarView: NSView {
         bridge.lineWidth = 1.25 * sx
         bridge.lineCapStyle = .round
         bridge.stroke()
+    }
+}
+
+private final class AccountPrivacyToggleButton: NSView {
+    private static let symbolConfig = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
+    private let stack = NSStackView()
+    private let iconView = NSImageView()
+    private let statusLabel = NSTextField(labelWithString: "隐私中")
+
+    private var theme: AppTheme = ThemeID.claudeCode.theme
+    private var isPrivacyMode: Bool = false
+    private var isHovered: Bool = false
+    private var trackingAreaRef: NSTrackingArea?
+    private var leadingConstraint: NSLayoutConstraint!
+    private var trailingConstraint: NSLayoutConstraint!
+
+    var onTap: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 11
+        layer?.borderWidth = 1
+
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.imageScaling = .scaleProportionallyDown
+
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        statusLabel.font = AppFonts.ui(10.5, weight: .medium)
+        statusLabel.lineBreakMode = .byClipping
+        statusLabel.isHidden = true
+
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 4
+        stack.addArrangedSubview(iconView)
+        stack.addArrangedSubview(statusLabel)
+        addSubview(stack)
+
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        leadingConstraint = stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 5)
+        trailingConstraint = stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -5)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 22),
+            widthAnchor.constraint(greaterThanOrEqualToConstant: 22),
+            iconView.widthAnchor.constraint(equalToConstant: 12),
+            iconView.heightAnchor.constraint(equalToConstant: 12),
+            leadingConstraint,
+            trailingConstraint,
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        refreshAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        refreshAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        refreshAppearance()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onTap?()
+        }
+    }
+
+    func applyFont() {
+        statusLabel.font = AppFonts.ui(10.5, weight: .medium)
+    }
+
+    func configure(isPrivacyMode: Bool, theme: AppTheme) {
+        self.isPrivacyMode = isPrivacyMode
+        self.theme = theme
+        statusLabel.isHidden = !isPrivacyMode
+        leadingConstraint.constant = isPrivacyMode ? 7 : 5
+        trailingConstraint.constant = isPrivacyMode ? -8 : -5
+        toolTip = isPrivacyMode ? "全局隐私模式已开启，点击关闭" : "开启全局隐私模式"
+        refreshAppearance()
+    }
+
+    private func refreshAppearance() {
+        let symbolName = isPrivacyMode ? "eye.slash.fill" : "eye"
+        iconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: toolTip)?
+            .withSymbolConfiguration(Self.symbolConfig)
+
+        if isPrivacyMode {
+            let accent = theme.accentColor
+            iconView.contentTintColor = accent
+            statusLabel.textColor = accent
+            layer?.backgroundColor = accent.withAlphaComponent(isHovered ? 0.24 : 0.15).cgColor
+            layer?.borderColor = accent.withAlphaComponent(isHovered ? 0.52 : 0.36).cgColor
+        } else {
+            iconView.contentTintColor = isHovered
+                ? theme.primaryText
+                : theme.secondaryText.withAlphaComponent(0.68)
+            layer?.backgroundColor = isHovered
+                ? theme.primaryText.withAlphaComponent(0.08).cgColor
+                : NSColor.clear.cgColor
+            layer?.borderColor = isHovered
+                ? theme.borderColor.cgColor
+                : NSColor.clear.cgColor
+        }
     }
 }
 

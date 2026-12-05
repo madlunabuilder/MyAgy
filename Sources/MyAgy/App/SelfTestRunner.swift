@@ -480,12 +480,27 @@ enum SelfTestRunner {
             return 1
         }
 
-        // 4g. Test CLI version formatting
+        // 4g. Test CLI version formatting & welcome greeting
         guard AccountService.formatCLIVersionLabel("1.5.24") == "Antigravity CLI v1.5.24",
               AccountService.formatCLIVersionLabel("v1.5.24\n") == "Antigravity CLI v1.5.24",
               AccountService.formatCLIVersionLabel("agy 1.5.24") == "Antigravity CLI v1.5.24",
-              AccountService.formatCLIVersionLabel(nil) == "Antigravity CLI 未检测到" else {
-            fputs("FAIL: AccountService.formatCLIVersionLabel mismatch\n", stderr)
+              AccountService.formatCLIVersionLabel(nil) == "Antigravity CLI 未检测到",
+              AccountService.formatCompactCLIVersion("1.5.25") == "v1.5.25",
+              AccountService.formatCompactCLIVersion("v1.5.25\n") == "v1.5.25",
+              AccountService.formatCompactCLIVersion(nil) == "--" else {
+            fputs("FAIL: AccountService CLI version formatting mismatch\n", stderr)
+            return 1
+        }
+        var greetCal = Calendar(identifier: .gregorian)
+        greetCal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        let morningDate = greetCal.date(from: DateComponents(year: 2026, month: 12, day: 5, hour: 9, minute: 0))!
+        let eveningDate = greetCal.date(from: DateComponents(year: 2026, month: 12, day: 5, hour: 20, minute: 0))!
+        let lateNightDate = greetCal.date(from: DateComponents(year: 2026, month: 12, day: 5, hour: 2, minute: 0))!
+        guard WelcomeGreetingFormatter.headline(accountName: "rook", isPrivate: false, date: morningDate, calendar: greetCal) == "早上好，rook",
+              WelcomeGreetingFormatter.headline(accountName: "rook", isPrivate: true, date: morningDate, calendar: greetCal) == "早上好",
+              WelcomeGreetingFormatter.headline(accountName: nil, isPrivate: false, date: eveningDate, calendar: greetCal) == "晚上好",
+              WelcomeGreetingFormatter.greetingPrefix(for: lateNightDate, calendar: greetCal) == "夜深了" else {
+            fputs("FAIL: WelcomeGreetingFormatter mismatch\n", stderr)
             return 1
         }
 

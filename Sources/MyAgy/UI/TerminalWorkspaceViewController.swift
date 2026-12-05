@@ -43,8 +43,58 @@ enum TerminalLayoutCalculator {
     }
 }
 
+enum WelcomeGreetingFormatter {
+    static func greetingPrefix(for date: Date = Date(), calendar: Calendar = .current) -> String {
+        let hour = calendar.component(.hour, from: date)
+        switch hour {
+        case 5..<12:
+            return "早上好"
+        case 12..<14:
+            return "中午好"
+        case 14..<18:
+            return "下午好"
+        case 18..<23:
+            return "晚上好"
+        default:
+            return "夜深了"
+        }
+    }
+
+    static func headline(
+        accountName: String?,
+        isPrivate: Bool,
+        date: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
+        let prefix = greetingPrefix(for: date, calendar: calendar)
+        guard !isPrivate,
+              let trimmed = accountName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return prefix
+        }
+        return "\(prefix)，\(trimmed)"
+    }
+
+    static func promptSubtitle(for date: Date = Date(), calendar: Calendar = .current) -> String {
+        let hour = calendar.component(.hour, from: date)
+        switch hour {
+        case 5..<12:
+            return "今天想推进点什么？"
+        case 12..<14:
+            return "午间小憩，或继续手头的想法？"
+        case 14..<18:
+            return "准备继续推进哪项任务？"
+        case 18..<23:
+            return "今晚想完成哪件事？"
+        default:
+            return "夜色已深，还想收尾哪件事？"
+        }
+    }
+}
+
 protocol TerminalWorkspaceViewControllerDelegate: AnyObject {
     func workspaceDidRequestToggleHibernateCurrentSession()
+    func workspaceDidRequestNewSession()
     func workspaceDidToggleFloatingTodoCollapsed()
     func workspaceDidCompleteFloatingTodo(id: String)
     func workspaceDidRequestOpenTodoPanel()
@@ -61,13 +111,19 @@ final class TerminalWorkspaceViewController: NSViewController {
     private let terminalContainer = NSView()
     private let todoFloatingCard = WorkspaceTodoFloatingCardView()
     private let placeholderView = NSView()
+    private let welcomeBadgeView = WelcomeSparkleBadgeView()
     private let placeholderTitle = NSTextField(labelWithString: "")
     private let placeholderSubtitle = NSTextField(labelWithString: "")
     private let placeholderActionButton = NSButton(title: "打开会话", target: nil, action: nil)
+    private let welcomeNewSessionButton = WelcomeActionPillButton(title: "新建会话")
+    private let placeholderHint = NSTextField(labelWithString: "")
 
     private var currentTheme: AppTheme = ThemeID.claudeCode.theme
     private var currentSession: SessionItem?
     private var totalDiscoveredCount: Int = 0
+    private var greetingAccountName: String?
+    private var isGreetingAccountPrivate: Bool = false
+    private var isShowingWelcomeMode: Bool = false
     private var terminalTopConstraints: [ObjectIdentifier: NSLayoutConstraint] = [:]
     private var floatingTodoItems: [TodoItem] = []
     private var floatingTodoHasWorkspace: Bool = false
@@ -179,11 +235,9 @@ final class TerminalWorkspaceViewController: NSViewController {
 
         titleLabel.font = AppFonts.ui(13.5, weight: .semibold)
         titleLabel.textColor = theme.primaryText
-        placeholderTitle.font = AppFonts.ui(15.5, weight: .semibold)
-        placeholderTitle.textColor = theme.primaryText
-        placeholderSubtitle.font = AppFonts.ui(12.5, weight: .regular)
-        placeholderSubtitle.textColor = theme.secondaryText
-        placeholderActionButton.font = AppFonts.ui(12.5, weight: .medium)
+        welcomeBadgeView.applyTheme(theme)
+        welcomeNewSessionButton.applyTheme(theme)
+        applyPlaceholderTypography(for: theme)
 
         todoCapsuleButton.update(
             count: floatingTodoItems.count,
@@ -220,6 +274,58 @@ final class TerminalWorkspaceViewController: NSViewController {
         }
     }
 
+    func updateGreetingContext(accountName: String?, isAccountPrivate: Bool) {
+        let changed = (greetingAccountName != accountName) || (isGreetingAccountPrivate != isAccountPrivate)
+        greetingAccountName = accountName
+        isGreetingAccountPrivate = isAccountPrivate
+        if changed && currentSession == nil && !placeholderView.isHidden {
+            renderWelcomeGreeting()
+        }
+    }
+
+    func refreshGreetingIfVisible() {
+        if currentSession == nil && !placeholderView.isHidden {
+            renderWelcomeGreeting()
+        }
+    }
+
+    private func applyPlaceholderTypography(for theme: AppTheme) {
+        if isShowingWelcomeMode {
+            placeholderTitle.font = AppFonts.ui(24, weight: .semibold)
+            placeholderTitle.textColor = theme.primaryText
+            placeholderSubtitle.font = AppFonts.ui(14, weight: .regular)
+            placeholderSubtitle.textColor = theme.secondaryText
+        } else {
+            placeholderTitle.font = AppFonts.ui(15.5, weight: .semibold)
+            placeholderTitle.textColor = theme.primaryText
+            placeholderSubtitle.font = AppFonts.ui(12.5, weight: .regular)
+            placeholderSubtitle.textColor = theme.secondaryText
+        }
+        placeholderActionButton.font = AppFonts.ui(12.5, weight: .medium)
+        placeholderHint.font = AppFonts.ui(11.5, weight: .regular)
+        placeholderHint.textColor = theme.secondaryText.withAlphaComponent(0.75)
+    }
+
+    private func renderWelcomeGreeting() {
+        isShowingWelcomeMode = true
+        applyPlaceholderTypography(for: currentTheme)
+
+        welcomeBadgeView.isHidden = false
+        placeholderTitle.stringValue = WelcomeGreetingFormatter.headline(
+            accountName: greetingAccountName,
+            isPrivate: isGreetingAccountPrivate
+        )
+        placeholderSubtitle.stringValue = WelcomeGreetingFormatter.promptSubtitle()
+        placeholderActionButton.isHidden = true
+        welcomeNewSessionButton.isHidden = false
+        if totalDiscoveredCount > 0 {
+            placeholderHint.stringValue = "已发现 \(totalDiscoveredCount) 个历史会话 · 从左侧选择继续，或按 ⌘N 新建"
+        } else {
+            placeholderHint.stringValue = "点击上方按钮或按 ⌘N 开始你的第一个对话"
+        }
+        placeholderHint.isHidden = false
+    }
+
     func showSession(
         _ session: SessionItem?,
         terminalView: LocalProcessTerminalView?,
@@ -237,12 +343,10 @@ final class TerminalWorkspaceViewController: NSViewController {
         }
 
         guard let session else {
-            titleLabel.stringValue = "未选择会话"
+            titleLabel.stringValue = ""
             titleLabel.toolTip = nil
 
-            placeholderTitle.stringValue = "从左侧选择一个 CLI 会话"
-            placeholderSubtitle.stringValue = "已发现 \(totalDiscoveredCount) 个历史会话 · 点击任意会话立即加载对话历史，无需手动打开空白终端"
-            placeholderActionButton.isHidden = true
+            renderWelcomeGreeting()
             placeholderView.isHidden = false
             return
         }
@@ -293,6 +397,11 @@ final class TerminalWorkspaceViewController: NSViewController {
                 }
             }
         } else {
+            isShowingWelcomeMode = false
+            applyPlaceholderTypography(for: currentTheme)
+            welcomeBadgeView.isHidden = true
+            welcomeNewSessionButton.isHidden = true
+            placeholderHint.isHidden = true
             placeholderTitle.stringValue = "当前会话已休眠，后台内存已释放"
             placeholderSubtitle.stringValue = isPrivate ? SessionStore.privacyMask : session.displayPath
             placeholderActionButton.title = "恢复此会话"
@@ -376,12 +485,14 @@ final class TerminalWorkspaceViewController: NSViewController {
         placeholderView.wantsLayer = true
         placeholderView.isHidden = true
 
+        welcomeBadgeView.translatesAutoresizingMaskIntoConstraints = false
+
         placeholderTitle.translatesAutoresizingMaskIntoConstraints = false
-        placeholderTitle.font = AppFonts.ui(15.5, weight: .semibold)
+        placeholderTitle.font = AppFonts.ui(24, weight: .semibold)
         placeholderTitle.alignment = .center
 
         placeholderSubtitle.translatesAutoresizingMaskIntoConstraints = false
-        placeholderSubtitle.font = AppFonts.ui(12.5, weight: .regular)
+        placeholderSubtitle.font = AppFonts.ui(14, weight: .regular)
         placeholderSubtitle.alignment = .center
 
         placeholderActionButton.translatesAutoresizingMaskIntoConstraints = false
@@ -391,11 +502,31 @@ final class TerminalWorkspaceViewController: NSViewController {
         placeholderActionButton.target = self
         placeholderActionButton.action = #selector(handlePlaceholderAction)
 
-        let stack = NSStackView(views: [placeholderTitle, placeholderSubtitle, placeholderActionButton])
+        welcomeNewSessionButton.translatesAutoresizingMaskIntoConstraints = false
+        welcomeNewSessionButton.onTap = { [weak self] in
+            self?.delegate?.workspaceDidRequestNewSession()
+        }
+
+        placeholderHint.translatesAutoresizingMaskIntoConstraints = false
+        placeholderHint.font = AppFonts.ui(11.5, weight: .regular)
+        placeholderHint.alignment = .center
+
+        let stack = NSStackView(views: [
+            welcomeBadgeView,
+            placeholderTitle,
+            placeholderSubtitle,
+            placeholderActionButton,
+            welcomeNewSessionButton,
+            placeholderHint,
+        ])
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical
         stack.alignment = .centerX
         stack.spacing = 10
+        stack.setCustomSpacing(16, after: welcomeBadgeView)
+        stack.setCustomSpacing(8, after: placeholderTitle)
+        stack.setCustomSpacing(20, after: placeholderSubtitle)
+        stack.setCustomSpacing(14, after: welcomeNewSessionButton)
 
         placeholderView.addSubview(stack)
         terminalContainer.addSubview(placeholderView)
@@ -406,8 +537,13 @@ final class TerminalWorkspaceViewController: NSViewController {
             placeholderView.leadingAnchor.constraint(equalTo: terminalContainer.leadingAnchor),
             placeholderView.trailingAnchor.constraint(equalTo: terminalContainer.trailingAnchor),
 
+            welcomeBadgeView.widthAnchor.constraint(equalToConstant: 44),
+            welcomeBadgeView.heightAnchor.constraint(equalToConstant: 44),
+
             stack.centerXAnchor.constraint(equalTo: placeholderView.centerXAnchor),
-            stack.centerYAnchor.constraint(equalTo: placeholderView.centerYAnchor),
+            stack.centerYAnchor.constraint(equalTo: placeholderView.centerYAnchor, constant: -14),
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: placeholderView.leadingAnchor, constant: 24),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: placeholderView.trailingAnchor, constant: -24),
         ])
     }
 
@@ -438,5 +574,178 @@ final class TerminalWorkspaceViewController: NSViewController {
 
     @objc private func handlePlaceholderAction() {
         delegate?.workspaceDidRequestToggleHibernateCurrentSession()
+    }
+}
+
+private final class WelcomeSparkleBadgeView: NSView {
+    private var currentTheme: AppTheme = ThemeID.claudeCode.theme
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 12
+        layer?.borderWidth = 1
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func applyTheme(_ theme: AppTheme) {
+        currentTheme = theme
+        layer?.backgroundColor = theme.accentColor.withAlphaComponent(theme.isDark ? 0.14 : 0.12).cgColor
+        layer?.borderColor = theme.accentColor.withAlphaComponent(theme.isDark ? 0.30 : 0.28).cgColor
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let cx: CGFloat = bounds.midX - 1.5
+        let cy: CGFloat = bounds.midY - 1.0
+        let outerR: CGFloat = 10.5
+        let innerR: CGFloat = 2.9
+
+        let mainStar = NSBezierPath()
+        mainStar.move(to: NSPoint(x: cx, y: cy + outerR))
+        mainStar.curve(
+            to: NSPoint(x: cx + outerR, y: cy),
+            controlPoint1: NSPoint(x: cx + innerR * 0.45, y: cy + innerR),
+            controlPoint2: NSPoint(x: cx + innerR, y: cy + innerR * 0.45)
+        )
+        mainStar.curve(
+            to: NSPoint(x: cx, y: cy - outerR),
+            controlPoint1: NSPoint(x: cx + innerR, y: cy - innerR * 0.45),
+            controlPoint2: NSPoint(x: cx + innerR * 0.45, y: cy - innerR)
+        )
+        mainStar.curve(
+            to: NSPoint(x: cx - outerR, y: cy),
+            controlPoint1: NSPoint(x: cx - innerR * 0.45, y: cy - innerR),
+            controlPoint2: NSPoint(x: cx - innerR, y: cy - innerR * 0.45)
+        )
+        mainStar.curve(
+            to: NSPoint(x: cx, y: cy + outerR),
+            controlPoint1: NSPoint(x: cx - innerR, y: cy + innerR * 0.45),
+            controlPoint2: NSPoint(x: cx - innerR * 0.45, y: cy + innerR)
+        )
+        mainStar.close()
+        currentTheme.accentColor.setFill()
+        mainStar.fill()
+
+        let sx: CGFloat = bounds.midX + 9.0
+        let sy: CGFloat = bounds.midY + 8.5
+        let smallR: CGFloat = 3.5
+        let smallInner: CGFloat = 1.1
+        let miniStar = NSBezierPath()
+        miniStar.move(to: NSPoint(x: sx, y: sy + smallR))
+        miniStar.line(to: NSPoint(x: sx + smallInner, y: sy + smallInner))
+        miniStar.line(to: NSPoint(x: sx + smallR, y: sy))
+        miniStar.line(to: NSPoint(x: sx + smallInner, y: sy - smallInner))
+        miniStar.line(to: NSPoint(x: sx, y: sy - smallR))
+        miniStar.line(to: NSPoint(x: sx - smallInner, y: sy - smallInner))
+        miniStar.line(to: NSPoint(x: sx - smallR, y: sy))
+        miniStar.line(to: NSPoint(x: sx - smallInner, y: sy + smallInner))
+        miniStar.close()
+        currentTheme.accentColor.withAlphaComponent(0.82).setFill()
+        miniStar.fill()
+    }
+}
+
+private final class WelcomeActionPillButton: NSView {
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private var currentTheme: AppTheme = ThemeID.claudeCode.theme
+    private var isHovered: Bool = false
+    private var trackingArea: NSTrackingArea?
+
+    var onTap: (() -> Void)?
+
+    init(title: String) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.borderWidth = 1
+
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.imageScaling = .scaleProportionallyDown
+        let config = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+        iconView.image = NSImage(systemSymbolName: "plus", accessibilityDescription: title)?
+            .withSymbolConfiguration(config)
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.stringValue = title
+        titleLabel.lineBreakMode = .byClipping
+
+        addSubview(iconView)
+        addSubview(titleLabel)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 32),
+
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 13),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 12),
+            iconView.heightAnchor.constraint(equalToConstant: 12),
+
+            titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 6),
+            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -15),
+            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateAppearance()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onTap?()
+        }
+    }
+
+    func applyTheme(_ theme: AppTheme) {
+        currentTheme = theme
+        titleLabel.font = AppFonts.ui(12.5, weight: .medium)
+        updateAppearance()
+    }
+
+    private func updateAppearance() {
+        let accent = currentTheme.accentColor
+        iconView.contentTintColor = accent
+        titleLabel.textColor = currentTheme.primaryText
+        if isHovered {
+            layer?.backgroundColor = accent.withAlphaComponent(currentTheme.isDark ? 0.22 : 0.18).cgColor
+            layer?.borderColor = accent.withAlphaComponent(0.55).cgColor
+        } else {
+            layer?.backgroundColor = currentTheme.cardBackground.cgColor
+            layer?.borderColor = currentTheme.borderColor.cgColor
+        }
     }
 }

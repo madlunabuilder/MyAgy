@@ -28,6 +28,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
     private var isTerminating = false
     private var isUpdatingAppearance = false
     private var cachedAgentStates: [String: (state: String, updatedAt: Double)] = [:]
+    private var cachedAccountName: String?
 
     init(
         sessionStore: SessionStore,
@@ -571,6 +572,10 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
     }
 
     private func handlePrivacyStateChanged() {
+        workspaceController.updateGreetingContext(
+            accountName: cachedAccountName,
+            isAccountPrivate: sessionStore.privacyState.isAccountPrivate()
+        )
         syncMetricsSessionTitle(applyImmediately: true)
         refreshWorkspace(wakeSelectedIfNeeded: false)
         workspaceController.focusActiveTerminal(from: terminalManager.allMountedTerminalViews())
@@ -604,6 +609,10 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         } else {
             wakeSession(id: id)
         }
+    }
+
+    func workspaceDidRequestNewSession() {
+        sidebarDidRequestNewSession(workspacePath: nil)
     }
 
     func workspaceDidToggleFloatingTodoCollapsed() {
@@ -725,6 +734,9 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         }
         containerController.bottomBar.onWindowOcclusionChanged = { [weak self] visible in
             self?.toolboxContainer.setWindowVisible(visible)
+            if visible {
+                self?.workspaceController.refreshGreetingIfVisible()
+            }
         }
         containerController.bottomBar.onPomodoroTogglePause = { [weak self] in
             self?.toolboxContainer.pomodoroStoreIfLoaded?.toggleStartPause()
@@ -838,7 +850,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
                 }
 
                 if let (account, cliVersion) = accountPair {
-                    self.sidebarController.updateAccount(name: account, cliVersion: cliVersion)
+                    self.applyResolvedAccount(name: account, cliVersion: cliVersion)
                 }
 
                 if self.activeInspectorTab == .tokens || shouldRefreshTodayCost {
@@ -867,9 +879,19 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
             let cliVersion = AccountService.resolveCLIVersion(forceRefresh: forceCLIVersion)
             DispatchQueue.main.async {
                 guard let self, !self.isTerminating else { return }
-                self.sidebarController.updateAccount(name: account, cliVersion: cliVersion)
+                self.applyResolvedAccount(name: account, cliVersion: cliVersion)
             }
         }
+    }
+
+    private func applyResolvedAccount(name: String?, cliVersion: String?) {
+        cachedAccountName = name
+        sidebarController.updateAccount(name: name)
+        containerController.bottomBar.updateCLIVersion(cliVersion)
+        workspaceController.updateGreetingContext(
+            accountName: name,
+            isAccountPrivate: sessionStore.privacyState.isAccountPrivate()
+        )
     }
 
     private func refreshTokenMetrics(force: Bool) {

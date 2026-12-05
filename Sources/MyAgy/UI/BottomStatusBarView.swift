@@ -21,6 +21,8 @@ final class BottomStatusBarView: NSView {
     private var lastRenderedPomodoroKey: String = ""
     private var latestPomodoroSnapshot: PomodoroStatusSnapshot?
     private var isPomodoroSuppressedByPanel: Bool = false
+    private var rawCLIVersion: String?
+    private var hasResolvedCLIVersion: Bool = false
     private var occlusionObserver: NSObjectProtocol?
 
     var onWindowOcclusionChanged: ((Bool) -> Void)?
@@ -86,6 +88,13 @@ final class BottomStatusBarView: NSView {
         latestPomodoroSnapshot = snapshot
         isPomodoroSuppressedByPanel = suppressedByPanel
         renderPomodoro()
+    }
+
+    func updateCLIVersion(_ rawVersion: String?) {
+        if hasResolvedCLIVersion && rawCLIVersion == rawVersion { return }
+        hasResolvedCLIVersion = true
+        rawCLIVersion = rawVersion
+        renderMetrics()
     }
 
     func refresh() {
@@ -217,6 +226,31 @@ final class BottomStatusBarView: NSView {
 
     private func renderMetrics() {
         let styleKey = "\(currentTheme.id.rawValue)|\(AppFonts.uiFamily)|\(AppFonts.uiSize)"
+        let cliValue = hasResolvedCLIVersion ? AccountService.formatCompactCLIVersion(rawCLIVersion) : "--"
+        let hasCLIVersion = hasResolvedCLIVersion && AccountService.normalizedCLIVersionNumber(rawCLIVersion) != nil
+        let cliTooltipLine = hasResolvedCLIVersion
+            ? AccountService.formatCLIVersionLabel(rawCLIVersion)
+            : "Antigravity CLI 检测中…"
+
+        let regularFont = AppFonts.uiMonoDigit(11, weight: .regular)
+        let semiboldFont = AppFonts.uiMonoDigit(11, weight: .semibold)
+        let labelAttrs: [NSAttributedString.Key: Any] = [
+            .font: regularFont,
+            .foregroundColor: currentTheme.secondaryText,
+        ]
+        let separatorAttrs: [NSAttributedString.Key: Any] = [
+            .font: regularFont,
+            .foregroundColor: currentTheme.secondaryText.withAlphaComponent(0.55),
+        ]
+        let valueAttrs: [NSAttributedString.Key: Any] = [
+            .font: semiboldFont,
+            .foregroundColor: currentTheme.primaryText,
+        ]
+        let warnValueAttrs: [NSAttributedString.Key: Any] = [
+            .font: semiboldFont,
+            .foregroundColor: currentTheme.accentColor,
+        ]
+
         if let snapshot = latestMetrics {
             let cpuValue = SystemMonitorService.formatCPU(snapshot.cpuUsagePercent)
             let memValue = SystemMonitorService.formatMemory(
@@ -224,28 +258,9 @@ final class BottomStatusBarView: NSView {
                 totalBytes: snapshot.memoryTotalBytes
             )
             let tempValue = SystemMonitorService.formatTemperature(snapshot.temperatureCelsius)
-            let metricsKey = "\(styleKey)|\(cpuValue)|\(snapshot.hasHighCPU)|\(memValue)|\(snapshot.hasHighMemory)|\(tempValue)|\(snapshot.hasHighTemperature)"
+            let metricsKey = "\(styleKey)|\(cpuValue)|\(snapshot.hasHighCPU)|\(memValue)|\(snapshot.hasHighMemory)|\(tempValue)|\(snapshot.hasHighTemperature)|\(cliValue)|\(hasCLIVersion)"
             guard metricsKey != lastRenderedMetricsKey else { return }
             lastRenderedMetricsKey = metricsKey
-
-            let regularFont = AppFonts.uiMonoDigit(11, weight: .regular)
-            let semiboldFont = AppFonts.uiMonoDigit(11, weight: .semibold)
-            let labelAttrs: [NSAttributedString.Key: Any] = [
-                .font: regularFont,
-                .foregroundColor: currentTheme.secondaryText,
-            ]
-            let separatorAttrs: [NSAttributedString.Key: Any] = [
-                .font: regularFont,
-                .foregroundColor: currentTheme.secondaryText.withAlphaComponent(0.55),
-            ]
-            let valueAttrs: [NSAttributedString.Key: Any] = [
-                .font: semiboldFont,
-                .foregroundColor: currentTheme.primaryText,
-            ]
-            let warnValueAttrs: [NSAttributedString.Key: Any] = [
-                .font: semiboldFont,
-                .foregroundColor: currentTheme.accentColor,
-            ]
 
             let attr = NSMutableAttributedString()
             attr.append(NSAttributedString(string: "CPU ", attributes: labelAttrs))
@@ -255,24 +270,25 @@ final class BottomStatusBarView: NSView {
             attr.append(NSAttributedString(string: memValue, attributes: snapshot.hasHighMemory ? warnValueAttrs : valueAttrs))
             attr.append(NSAttributedString(string: " | ", attributes: separatorAttrs))
             attr.append(NSAttributedString(string: tempValue, attributes: snapshot.hasHighTemperature ? warnValueAttrs : valueAttrs))
+            attr.append(NSAttributedString(string: " | ", attributes: separatorAttrs))
+            attr.append(NSAttributedString(string: "CLI ", attributes: labelAttrs))
+            attr.append(NSAttributedString(string: cliValue, attributes: hasCLIVersion ? valueAttrs : labelAttrs))
 
             metricsLabel.attributedStringValue = attr
-            metricsLabel.toolTip = SystemMonitorService.formatTooltip(snapshot)
+            metricsLabel.toolTip = "\(SystemMonitorService.formatTooltip(snapshot))\n\(cliTooltipLine)"
         } else {
-            let placeholderKey = "\(styleKey)|placeholder"
+            let placeholderKey = "\(styleKey)|placeholder|\(cliValue)|\(hasCLIVersion)"
             guard placeholderKey != lastRenderedMetricsKey else { return }
             lastRenderedMetricsKey = placeholderKey
 
-            let regularFont = AppFonts.uiMonoDigit(11, weight: .regular)
-            let labelAttrs: [NSAttributedString.Key: Any] = [
-                .font: regularFont,
-                .foregroundColor: currentTheme.secondaryText,
-            ]
-            metricsLabel.attributedStringValue = NSAttributedString(
-                string: "CPU --% | 内存 -- | --°C",
-                attributes: labelAttrs
-            )
-            metricsLabel.toolTip = "正在读取系统状态…"
+            let attr = NSMutableAttributedString()
+            attr.append(NSAttributedString(string: "CPU --% | 内存 -- | --°C", attributes: labelAttrs))
+            attr.append(NSAttributedString(string: " | ", attributes: separatorAttrs))
+            attr.append(NSAttributedString(string: "CLI ", attributes: labelAttrs))
+            attr.append(NSAttributedString(string: cliValue, attributes: hasCLIVersion ? valueAttrs : labelAttrs))
+
+            metricsLabel.attributedStringValue = attr
+            metricsLabel.toolTip = "正在读取系统状态…\n\(cliTooltipLine)"
         }
     }
 
