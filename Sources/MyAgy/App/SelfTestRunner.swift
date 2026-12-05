@@ -748,6 +748,21 @@ enum SelfTestRunner {
             return 1
         }
 
+        let singleEscaped = MyAgyTerminalView.formatFilePathsForTerminal([
+            URL(fileURLWithPath: "/Users/rook/AntiProgram/Cli Project/测试 (1).png"),
+        ])
+        let multiEscaped = MyAgyTerminalView.formatFilePathsForTerminal([
+            URL(fileURLWithPath: "/tmp/a.txt"),
+            URL(string: "https://example.com/ignored")!,
+            URL(fileURLWithPath: "/tmp/my file$1.md"),
+        ])
+        guard singleEscaped == "/Users/rook/AntiProgram/Cli\\ Project/测试\\ \\(1\\).png",
+              multiEscaped == "/tmp/a.txt /tmp/my\\ file\\$1.md",
+              MyAgyTerminalView.formatFilePathsForTerminal([URL(string: "https://example.com")!]) == nil else {
+            fputs("FAIL: formatFilePathsForTerminal mismatch: \(String(describing: singleEscaped)) / \(String(describing: multiEscaped))\n", stderr)
+            return 1
+        }
+
         // 7a. Test Toolbox Lazy Container & Preferences Persistence
         let toolboxDir = baseTemp.appendingPathComponent("toolbox-data", isDirectory: true)
         let lazyContainer = ToolboxContainer(

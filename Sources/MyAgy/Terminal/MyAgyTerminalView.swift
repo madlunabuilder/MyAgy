@@ -49,8 +49,94 @@ final class MyAgyTerminalView: LocalProcessTerminalView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil {
+            registerForDraggedTypes([.fileURL])
             syncWindowSizeToProcess(force: false)
         }
+    }
+
+    // MARK: - Context Menu, Enhanced Paste & File Drag-and-Drop
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = NSMenu(title: "终端")
+
+        let copyItem = NSMenuItem(title: "拷贝", action: #selector(copy(_:)), keyEquivalent: "c")
+        copyItem.target = self
+        menu.addItem(copyItem)
+
+        let pasteItem = NSMenuItem(title: "粘贴", action: #selector(paste(_:)), keyEquivalent: "v")
+        pasteItem.target = self
+        menu.addItem(pasteItem)
+
+        return menu
+    }
+
+    override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        switch item.action {
+        case #selector(paste(_:)):
+            return Self.hasPasteableContent(in: .general)
+        case #selector(copy(_:)):
+            return selection?.active == true
+        case #selector(selectAll(_:)):
+            return true
+        default:
+            return super.validateUserInterfaceItem(item)
+        }
+    }
+
+    override func paste(_ sender: Any) {
+        let fileURLs = Self.fileURLs(from: .general)
+        if let formatted = Self.formatFilePathsForTerminal(fileURLs) {
+            sendPastedText(formatted)
+            return
+        }
+        super.paste(sender)
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        Self.fileURLs(from: sender.draggingPasteboard).isEmpty ? [] : .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        Self.fileURLs(from: sender.draggingPasteboard).isEmpty ? [] : .copy
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = Self.fileURLs(from: sender.draggingPasteboard)
+        guard let formatted = Self.formatFilePathsForTerminal(urls) else {
+            return false
+        }
+        window?.makeFirstResponder(self)
+        sendPastedText(formatted)
+        return true
+    }
+
+    private func sendPastedText(_ text: String) {
+        guard !text.isEmpty else { return }
+        if terminal.bracketedPasteMode {
+            send(txt: "\u{1B}[200~\(text)\u{1B}[201~")
+        } else {
+            send(txt: text)
+        }
+    }
+
+    private static func fileURLs(from pasteboard: NSPasteboard) -> [URL] {
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [
+            .urlReadingFileURLsOnly: true,
+        ]
+        guard let objects = pasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL] else {
+            return []
+        }
+        return objects.filter(\.isFileURL)
+    }
+
+    private static func hasPasteableContent(in pasteboard: NSPasteboard) -> Bool {
+        if !fileURLs(from: pasteboard).isEmpty {
+            return true
+        }
+        if let str = pasteboard.string(forType: .string), !str.isEmpty {
+            return true
+        }
+        return false
     }
 
     /// Discards any buffered, un-fed PTY bytes (e.g. before tearing down the terminal).
@@ -92,7 +178,35 @@ final class MyAgyTerminalView: LocalProcessTerminalView {
         _ = ioctl(proc.childfd, TIOCSWINSZ, &size)
     }
 
-    // MARK: - Pure Helper (also verified by SelfTestRunner)
+    // MARK: - Pure Helpers (also verified by SelfTestRunner)
+
+    private static let shellSpecialChars: Set<Character> = Set(" \t\\\"'`$&;|<>()[]{}*?!#~")
+
+    static func shellEscapedPath(_ path: String) -> String {
+        var result = ""
+        result.reserveCapacity(path.count + 8)
+        for ch in path {
+            if ch == "\n" || ch == "\r" {
+                result.append(" ")
+            } else if shellSpecialChars.contains(ch) {
+                result.append("\\")
+                result.append(ch)
+            } else {
+                result.append(ch)
+            }
+        }
+        return result
+    }
+
+    static func formatFilePathsForTerminal(_ urls: [URL]) -> String? {
+        let paths = urls
+            .filter(\.isFileURL)
+            .map(\.path)
+            .filter { !$0.isEmpty }
+            .map(shellEscapedPath)
+        guard !paths.isEmpty else { return nil }
+        return paths.joined(separator: " ")
+    }
 
     static func hasUnclosedSynchronizedUpdate(_ bytes: [UInt8]) -> Bool {
         let lastStart = lastIndex(of: syncStartSequence, in: bytes)
