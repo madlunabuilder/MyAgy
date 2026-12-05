@@ -25,6 +25,11 @@ private struct UserPreferences: Codable {
     var collapsedArchiveFolderIds: Set<String> = []
     var defaultCardCollapsed: Bool? = nil
     var archiveCardCollapsed: Bool? = nil
+    var todoFloatingCardCollapsed: Bool = false
+    var pomodoroFocusMinutes: Int = 25
+    var pomodoroShortBreakMinutes: Int = 5
+    var pomodoroLongBreakMinutes: Int = 15
+    var pomodoroSoundEnabled: Bool = true
 
     enum CodingKeys: String, CodingKey {
         case theme, presetMode, terminalFontSize
@@ -32,6 +37,8 @@ private struct UserPreferences: Codable {
         case customTitles, pinnedIds, deletedIds, archivedIds, archiveFolders, archiveAssignments
         case customWorkspaces, workspaceOverrides, hiddenWorkspaces, workspacePathAliases
         case collapsedWorkspacePaths, collapsedArchiveFolderIds, defaultCardCollapsed, archiveCardCollapsed
+        case todoFloatingCardCollapsed
+        case pomodoroFocusMinutes, pomodoroShortBreakMinutes, pomodoroLongBreakMinutes, pomodoroSoundEnabled
     }
 
     init() {}
@@ -58,6 +65,11 @@ private struct UserPreferences: Codable {
         collapsedArchiveFolderIds = (try? c.decode(Set<String>.self, forKey: .collapsedArchiveFolderIds)) ?? []
         defaultCardCollapsed = try? c.decodeIfPresent(Bool.self, forKey: .defaultCardCollapsed)
         archiveCardCollapsed = try? c.decodeIfPresent(Bool.self, forKey: .archiveCardCollapsed)
+        todoFloatingCardCollapsed = (try? c.decode(Bool.self, forKey: .todoFloatingCardCollapsed)) ?? false
+        pomodoroFocusMinutes = max(1, min(90, (try? c.decode(Int.self, forKey: .pomodoroFocusMinutes)) ?? 25))
+        pomodoroShortBreakMinutes = max(1, min(30, (try? c.decode(Int.self, forKey: .pomodoroShortBreakMinutes)) ?? 5))
+        pomodoroLongBreakMinutes = max(1, min(60, (try? c.decode(Int.self, forKey: .pomodoroLongBreakMinutes)) ?? 15))
+        pomodoroSoundEnabled = (try? c.decode(Bool.self, forKey: .pomodoroSoundEnabled)) ?? true
     }
 }
 
@@ -145,6 +157,19 @@ final class SessionStore {
 
     var terminalFontFamily: String {
         preferences.terminalFontFamily
+    }
+
+    var isTodoFloatingCardCollapsed: Bool {
+        preferences.todoFloatingCardCollapsed
+    }
+
+    var pomodoroConfig: PomodoroConfig {
+        PomodoroConfig.clamped(
+            focusMinutes: preferences.pomodoroFocusMinutes,
+            shortBreakMinutes: preferences.pomodoroShortBreakMinutes,
+            longBreakMinutes: preferences.pomodoroLongBreakMinutes,
+            soundEnabled: preferences.pomodoroSoundEnabled
+        )
     }
 
     var pendingSessionIds: [String] {
@@ -651,6 +676,32 @@ final class SessionStore {
     func setArchiveCardCollapsed(_ collapsed: Bool) {
         guard preferences.archiveCardCollapsed != collapsed else { return }
         preferences.archiveCardCollapsed = collapsed
+        savePreferences()
+    }
+
+    func setTodoFloatingCardCollapsed(_ collapsed: Bool) {
+        guard preferences.todoFloatingCardCollapsed != collapsed else { return }
+        preferences.todoFloatingCardCollapsed = collapsed
+        savePreferences()
+    }
+
+    func setPomodoroConfig(_ config: PomodoroConfig) {
+        let clamped = PomodoroConfig.clamped(
+            focusMinutes: config.focusMinutes,
+            shortBreakMinutes: config.shortBreakMinutes,
+            longBreakMinutes: config.longBreakMinutes,
+            soundEnabled: config.soundEnabled
+        )
+        guard preferences.pomodoroFocusMinutes != clamped.focusMinutes
+            || preferences.pomodoroShortBreakMinutes != clamped.shortBreakMinutes
+            || preferences.pomodoroLongBreakMinutes != clamped.longBreakMinutes
+            || preferences.pomodoroSoundEnabled != clamped.soundEnabled else {
+            return
+        }
+        preferences.pomodoroFocusMinutes = clamped.focusMinutes
+        preferences.pomodoroShortBreakMinutes = clamped.shortBreakMinutes
+        preferences.pomodoroLongBreakMinutes = clamped.longBreakMinutes
+        preferences.pomodoroSoundEnabled = clamped.soundEnabled
         savePreferences()
     }
 

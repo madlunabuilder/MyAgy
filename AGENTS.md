@@ -64,7 +64,22 @@
 - 防止版本号撞车：「本地提交」之前先运行 `git fetch origin --tags`；如果远端已经有这个版本的 tag，或者远端 main 有本地没有的提交，先「拉取」，再和用户确认版本号。
 - 不要使用 `git push --force`、`git reset --hard`、`git stash`，也不要删除 tag，除非用户明确要求。
 
-## 四、其他约定
+## 四、技术红线与架构约定
+
+### 安全与分工边界
+- **禁止使用 `agy acp`**，必须通过嵌入式 PTY 运行真实 `agy` CLI。
+- **禁止修改 `~/.gemini/antigravity-cli/settings.json` 与 `~/.zshrc`**；应用自身数据统一落盘到 `~/Library/Application Support/MyAgy/`（如 `preferences.json`、`todos.json`、`fx_cache.json`）。
+- **禁止关闭、kill 或覆盖 `/Applications/MyAgy.app`**（当前开发会话可能正运行在其中）。
+- **零新增第三方依赖**：除现有 `SwiftTerm` 外，只使用原生 `Foundation` / `AppKit` / `SwiftUI`。
+- **主题与外观文件边界**：`Sources/MyAgy/Theme/AppTheme.swift`、`Sources/MyAgy/Theme/AppFonts.swift`、`Sources/MyAgy/UI/AppearanceInspectorView.swift` 由专门对话维护，未经用户确认不要修改；新 UI 直接复用 `PanelTheme`、`AppTheme` 与 `AppFonts`。
+
+### 性能、省内存与跨架构铁律
+- **终端默认渲染器保持 CoreGraphics**：保留 `disableFullRedrawOnAnyChanges = true` 与 `MyAgyTerminalView` PTY 分片合并；不要默认开启 SwiftTerm 1.21.0 实验性 Metal 渲染器（Intel 核显打字会丢帧闪烁，仅保留 `MYAGY_ENABLE_METAL=1` 供手动测试）。
+- **懒加载与状态隔离**：右侧抽屉收起时销毁 SwiftUI 视图树，新增功能 Store（如 `ToolboxContainer` 下各 Store）按需懒初始化，**严禁**将高频更新 Store 以 `@ObservedObject` 挂在 `RightInspectorRootView` 顶层；终端区浮层只用纯 AppKit 轻量 `NSView`（禁用 `NSVisualEffectView` 动态毛玻璃与额外 `NSHostingView`），交互完成后立即将 `FirstResponder` 归还活跃终端。
+- **低唤醒与零常驻 `URLCache`**：空闲或暂停态必须销毁 Timer（0 唤醒），窗口不可见（`occlusionState`）时停高频 UI 刷新；网络请求使用 `URLSessionConfiguration.ephemeral` 并显式设 `urlCache = nil`。
+- **跨架构与底层细节防坑**：SwiftUI 复杂 `body` 必须拆分成小视图，几何数值显式标注 `CGFloat`（勿混用 `Double` 与 `CGFloat`），防止 M4 `arm64` 下 SwiftUI type-check 超时；`SystemMonitorService` 中的 `AppleSMC` 保持 80 字节显式缓冲区 C ABI，不要改回普通 Swift 嵌套 struct；本机未装 `rg`，搜索代码使用 `grep`。
+
+### 其他约定
 - 编译或自检失败时，不要为了绕过失败而擅自改业务逻辑，停下来向用户汇报。
 - 在沙盒中执行 `git` 写操作、`hdiutil`、`gh` 时，可能需要越过沙盒权限。
 

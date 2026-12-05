@@ -45,6 +45,9 @@ enum TerminalLayoutCalculator {
 
 protocol TerminalWorkspaceViewControllerDelegate: AnyObject {
     func workspaceDidRequestToggleHibernateCurrentSession()
+    func workspaceDidToggleFloatingTodoCollapsed()
+    func workspaceDidCompleteFloatingTodo(id: String)
+    func workspaceDidRequestOpenTodoPanel()
 }
 
 final class TerminalWorkspaceViewController: NSViewController {
@@ -52,9 +55,11 @@ final class TerminalWorkspaceViewController: NSViewController {
 
     private let headerView = NSView()
     private let titleLabel = NSTextField(labelWithString: "")
+    private let todoCapsuleButton = WorkspaceTodoCapsuleButton()
     private let headerBottomLine = NSView()
 
     private let terminalContainer = NSView()
+    private let todoFloatingCard = WorkspaceTodoFloatingCardView()
     private let placeholderView = NSView()
     private let placeholderTitle = NSTextField(labelWithString: "")
     private let placeholderSubtitle = NSTextField(labelWithString: "")
@@ -64,6 +69,9 @@ final class TerminalWorkspaceViewController: NSViewController {
     private var currentSession: SessionItem?
     private var totalDiscoveredCount: Int = 0
     private var terminalTopConstraints: [ObjectIdentifier: NSLayoutConstraint] = [:]
+    private var floatingTodoItems: [TodoItem] = []
+    private var floatingTodoHasWorkspace: Bool = false
+    private var isFloatingTodoCollapsed: Bool = false
 
     override func loadView() {
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 820, height: 600))
@@ -76,6 +84,7 @@ final class TerminalWorkspaceViewController: NSViewController {
         setupHeader()
         setupTerminalContainer()
         setupPlaceholder()
+        setupTodoFloatingCard()
         applyTheme(currentTheme)
     }
 
@@ -175,6 +184,40 @@ final class TerminalWorkspaceViewController: NSViewController {
         placeholderSubtitle.font = AppFonts.ui(12.5, weight: .regular)
         placeholderSubtitle.textColor = theme.secondaryText
         placeholderActionButton.font = AppFonts.ui(12.5, weight: .medium)
+
+        todoCapsuleButton.update(
+            count: floatingTodoItems.count,
+            isExpanded: !isFloatingTodoCollapsed,
+            theme: theme
+        )
+        if !todoFloatingCard.isHidden {
+            todoFloatingCard.applyTheme(theme, items: floatingTodoItems)
+        }
+    }
+
+    func updateFloatingTodos(
+        items: [TodoItem],
+        hasWorkspace: Bool,
+        isCollapsed: Bool
+    ) {
+        floatingTodoItems = items
+        floatingTodoHasWorkspace = hasWorkspace
+        isFloatingTodoCollapsed = isCollapsed
+
+        todoCapsuleButton.isHidden = !hasWorkspace
+        if hasWorkspace {
+            todoCapsuleButton.update(
+                count: items.count,
+                isExpanded: !isCollapsed,
+                theme: currentTheme
+            )
+        }
+
+        let shouldShowCard = hasWorkspace && !items.isEmpty && !isCollapsed
+        todoFloatingCard.isHidden = !shouldShowCard
+        if shouldShowCard {
+            todoFloatingCard.render(items: items, theme: currentTheme)
+        }
     }
 
     func showSession(
@@ -274,10 +317,22 @@ final class TerminalWorkspaceViewController: NSViewController {
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+        todoCapsuleButton.translatesAutoresizingMaskIntoConstraints = false
+        todoCapsuleButton.isHidden = true
+        todoCapsuleButton.onTap = { [weak self] in
+            guard let self else { return }
+            if self.floatingTodoItems.isEmpty {
+                self.delegate?.workspaceDidRequestOpenTodoPanel()
+            } else {
+                self.delegate?.workspaceDidToggleFloatingTodoCollapsed()
+            }
+        }
+
         headerBottomLine.translatesAutoresizingMaskIntoConstraints = false
         headerBottomLine.wantsLayer = true
 
         headerView.addSubview(titleLabel)
+        headerView.addSubview(todoCapsuleButton)
         headerView.addSubview(headerBottomLine)
 
         view.addSubview(headerView)
@@ -289,8 +344,11 @@ final class TerminalWorkspaceViewController: NSViewController {
             headerView.heightAnchor.constraint(equalToConstant: 38),
 
             titleLabel.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 14),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: headerView.trailingAnchor, constant: -14),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: todoCapsuleButton.leadingAnchor, constant: -10),
             titleLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+
+            todoCapsuleButton.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -12),
+            todoCapsuleButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
 
             headerBottomLine.leadingAnchor.constraint(equalTo: headerView.leadingAnchor),
             headerBottomLine.trailingAnchor.constraint(equalTo: headerView.trailingAnchor),
@@ -349,6 +407,29 @@ final class TerminalWorkspaceViewController: NSViewController {
 
             stack.centerXAnchor.constraint(equalTo: placeholderView.centerXAnchor),
             stack.centerYAnchor.constraint(equalTo: placeholderView.centerYAnchor),
+        ])
+    }
+
+    private func setupTodoFloatingCard() {
+        todoFloatingCard.translatesAutoresizingMaskIntoConstraints = false
+        todoFloatingCard.isHidden = true
+        todoFloatingCard.onToggleComplete = { [weak self] id in
+            self?.delegate?.workspaceDidCompleteFloatingTodo(id: id)
+        }
+        todoFloatingCard.onOpenTodoPanel = { [weak self] in
+            self?.delegate?.workspaceDidRequestOpenTodoPanel()
+        }
+        todoFloatingCard.onCollapse = { [weak self] in
+            self?.delegate?.workspaceDidToggleFloatingTodoCollapsed()
+        }
+
+        // Mounted as a sibling above terminalContainer so new terminalViews never cover it
+        // and terminalContainer.subviews stays exclusively terminal views + placeholder.
+        view.addSubview(todoFloatingCard)
+
+        NSLayoutConstraint.activate([
+            todoFloatingCard.topAnchor.constraint(equalTo: headerView.bottomAnchor, constant: 8),
+            todoFloatingCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
         ])
     }
 

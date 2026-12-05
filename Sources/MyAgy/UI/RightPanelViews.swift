@@ -4,11 +4,46 @@ import SwiftUI
 enum RightInspectorTab: Equatable {
     case tokens
     case appearance
+    case toolbox
+}
+
+enum ToolboxTab: String, CaseIterable, Equatable, Identifiable {
+    case todo
+    case pomodoro
+    case exchangeRate
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .todo: return "Todo"
+        case .pomodoro: return "番茄钟"
+        case .exchangeRate: return "汇率"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .todo: return "checklist"
+        case .pomodoro: return "timer"
+        case .exchangeRate: return "arrow.left.arrow.right.circle"
+        }
+    }
+}
+
+struct ToolboxWorkspaceOption: Identifiable, Equatable {
+    let path: String
+    let name: String
+    var id: String { path }
 }
 
 final class RightInspectorState: ObservableObject {
     @Published var isVisible: Bool = false
     @Published var activeTab: RightInspectorTab = .tokens
+    @Published var activeToolboxTab: ToolboxTab = .todo
+    @Published var currentWorkspacePath: String? = nil
+    @Published var currentWorkspaceName: String? = nil
+    @Published var knownWorkspaces: [ToolboxWorkspaceOption] = []
     @Published var presetMode: String = "custom"
     @Published var selectedThemeId: ThemeID = .claudeCode
     @Published var terminalFontSize: Int = 13
@@ -21,7 +56,11 @@ final class RightInspectorState: ObservableObject {
         }
     }
 
+    // Lazily resolved container (intentionally NOT @Published / @ObservedObject to keep root view isolated).
+    var toolbox: ToolboxContainer?
+
     var onClose: (() -> Void)?
+    var onSelectToolboxTab: ((ToolboxTab) -> Void)?
     var onSetPresetMode: ((String) -> Void)?
     var onSelectTheme: ((ThemeID) -> Void)?
     var onAdjustFontSize: ((Int) -> Void)?
@@ -84,6 +123,8 @@ struct RightInspectorRootView: View {
                         TokenInspectorView(store: metricsStore, onClose: { state.onClose?() })
                     case .appearance:
                         AppearanceInspectorView(state: state)
+                    case .toolbox:
+                        ToolboxInspectorView(state: state)
                     }
                 }
                 .id("\(state.activeTheme.id.rawValue)|\(state.presetMode)|\(state.uiFontFamily)|\(state.uiFontSize)")

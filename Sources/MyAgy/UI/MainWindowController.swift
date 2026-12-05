@@ -5,6 +5,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
     private let sessionStore: SessionStore
     private let terminalManager: TerminalSessionManager
     private let metricsStore: TokenMetricsStore
+    private let toolboxContainer: ToolboxContainer
 
     private let splitViewController = NSSplitViewController()
     private let containerController: MainContainerViewController
@@ -36,8 +37,18 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         self.sessionStore = sessionStore
         self.terminalManager = terminalManager
         self.metricsStore = metricsStore
+        self.toolboxContainer = ToolboxContainer(
+            storageDirectoryURL: sessionStore.storageDirectoryURL,
+            pomodoroConfigProvider: { [weak sessionStore] in
+                sessionStore?.pomodoroConfig ?? PomodoroConfig()
+            },
+            onPomodoroConfigChanged: { [weak sessionStore] config in
+                sessionStore?.setPomodoroConfig(config)
+            }
+        )
         self.containerController = MainContainerViewController(splitViewController: splitViewController)
         self.inspectorController = RightInspectorViewController(state: inspectorState, metricsStore: metricsStore)
+        self.inspectorState.toolbox = self.toolboxContainer
 
         terminalManager.preferencesPath = sessionStore.preferencesFileURL.path
 
@@ -109,6 +120,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         isTerminating = true
         refreshTimer?.invalidate()
         refreshTimer = nil
+        toolboxContainer.flushAndStopForTermination()
         containerController.bottomBar.stopTimers()
         window?.orderOut(nil)
     }
@@ -150,6 +162,10 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
 
     @objc func toggleAppearanceInspector(_ sender: Any?) {
         toggleInspector(.appearance)
+    }
+
+    @objc func toggleToolboxInspector(_ sender: Any?) {
+        toggleInspector(.toolbox)
     }
 
     @objc func selectSessionByIndex(_ sender: NSMenuItem) {
@@ -201,7 +217,10 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
     func sidebarDidRequestRemoveWorkspace(_ path: String) {
         sidebarController.handleWorkspaceRemoved(path)
         sessionStore.removeCustomWorkspace(path: path)
+        toolboxContainer.handleWorkspaceRemovedOrDeleted(path: path)
         refreshSidebar()
+        refreshFloatingTodos()
+        syncToolboxWorkspaceContext()
     }
 
     func sidebarDidRequestRenameWorkspace(_ path: String) {
@@ -233,6 +252,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
                 if newPath != path {
                     self.sidebarController.handleWorkspaceRenamed(from: path, to: newPath)
                     self.sessionStore.handleWorkspaceRenamed(from: path, to: newPath)
+                    self.toolboxContainer.handleWorkspaceRenamed(from: path, to: newPath)
                     self.refreshAllUI(wakeSelectedIfNeeded: false)
                 }
             case .failure(let error):
@@ -304,6 +324,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
                         case .success:
                             self.sidebarController.handleWorkspaceRemoved(path)
                             let conversationsToClean = self.sessionStore.handleWorkspaceDeleted(path: path)
+                            self.toolboxContainer.handleWorkspaceRemovedOrDeleted(path: path)
                             self.refreshWorkspace(wakeSelectedIfNeeded: false)
 
                             if !conversationsToClean.isEmpty {
@@ -539,7 +560,39 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         }
     }
 
+    func workspaceDidToggleFloatingTodoCollapsed() {
+        sessionStore.setTodoFloatingCardCollapsed(!sessionStore.isTodoFloatingCardCollapsed)
+        refreshFloatingTodos()
+        workspaceController.focusActiveTerminal(from: terminalManager.allMountedTerminalViews())
+    }
+
+    func workspaceDidCompleteFloatingTodo(id: String) {
+        toolboxContainer.todoStore.toggleComplete(id: id)
+        workspaceController.focusActiveTerminal(from: terminalManager.allMountedTerminalViews())
+    }
+
+    func workspaceDidRequestOpenTodoPanel() {
+        openToolboxTab(.todo)
+    }
+
     // MARK: - Inspector Expand / Collapse
+
+    private func openToolboxTab(_ tab: ToolboxTab) {
+        inspectorState.activeToolboxTab = tab
+        if inspectorItem.isCollapsed || activeInspectorTab != .toolbox {
+            activeInspectorTab = .toolbox
+            inspectorState.activeTab = .toolbox
+            inspectorState.isVisible = true
+            syncInspectorStateFromStore()
+            if inspectorItem.isCollapsed {
+                ensureWindowWidthForInspector()
+                inspectorItem.animator().isCollapsed = false
+            }
+        }
+        syncToolboxWorkspaceContext()
+        updateBottomBarPomodoro()
+        updateSidebarInspectorBadges()
+    }
 
     private func toggleInspector(_ tab: RightInspectorTab) {
         if !inspectorItem.isCollapsed && activeInspectorTab == tab {
@@ -559,7 +612,10 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
 
         if tab == .tokens {
             refreshTokenMetrics(force: true)
+        } else if tab == .toolbox {
+            syncToolboxWorkspaceContext()
         }
+        updateBottomBarPomodoro()
         updateSidebarInspectorBadges()
     }
 
@@ -567,6 +623,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         activeInspectorTab = nil
         inspectorState.isVisible = false
         inspectorItem.animator().isCollapsed = true
+        updateBottomBarPomodoro()
         updateSidebarInspectorBadges()
         workspaceController.focusActiveTerminal(from: terminalManager.allMountedTerminalViews())
     }
@@ -603,6 +660,34 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
 
         inspectorState.onClose = { [weak self] in
             self?.collapseInspector()
+        }
+        inspectorState.onSelectToolboxTab = { [weak self] tab in
+            guard let self else { return }
+            self.inspectorState.activeToolboxTab = tab
+            self.updateBottomBarPomodoro()
+            self.updateSidebarInspectorBadges()
+        }
+        toolboxContainer.onTodoStoreChanged = { [weak self] in
+            guard let self, !self.isTerminating else { return }
+            self.refreshFloatingTodos()
+            self.updateSidebarInspectorBadges()
+        }
+        toolboxContainer.onPomodoroStatusChanged = { [weak self] _ in
+            guard let self, !self.isTerminating else { return }
+            self.updateBottomBarPomodoro()
+            self.updateSidebarInspectorBadges()
+        }
+        containerController.bottomBar.onWindowOcclusionChanged = { [weak self] visible in
+            self?.toolboxContainer.setWindowVisible(visible)
+        }
+        containerController.bottomBar.onPomodoroTogglePause = { [weak self] in
+            self?.toolboxContainer.pomodoroStoreIfLoaded?.toggleStartPause()
+        }
+        containerController.bottomBar.onPomodoroCancel = { [weak self] in
+            self?.toolboxContainer.pomodoroStoreIfLoaded?.cancelSession()
+        }
+        containerController.bottomBar.onPomodoroOpenPanel = { [weak self] in
+            self?.openToolboxTab(.pomodoro)
         }
         inspectorState.onSetPresetMode = { [weak self] mode in
             guard let self else { return }
@@ -793,11 +878,71 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         }
 
         let themeName = sessionStore.presetMode == "default" ? "默认" : sessionStore.selectedThemeId.displayName
+        let toolboxBadgeInfo: (text: String, accent: Bool) = {
+            if let snap = toolboxContainer.pomodoroStoreIfLoaded?.currentSnapshot, snap.isActiveSession {
+                let prefix = (snap.runState == .paused) ? "⏸" : "🍅"
+                return ("\(prefix) \(snap.formattedTime)", snap.runState == .running)
+            }
+            if let todoStore = toolboxContainer.todoStoreIfLoaded {
+                let pending = todoStore.totalIncompleteCount()
+                if pending > 0 {
+                    return ("\(pending) 待办", false)
+                }
+            }
+            return ("打开", false)
+        }()
         sidebarController.updateInspectorButtons(
             activeTab: activeInspectorTab,
             tokenBadge: tokenBadge,
             tokenBadgeAccent: isActiveGen,
-            themeBadge: themeName
+            themeBadge: themeName,
+            toolboxBadge: toolboxBadgeInfo.text,
+            toolboxBadgeAccent: toolboxBadgeInfo.accent
+        )
+    }
+
+    private func updateBottomBarPomodoro() {
+        let suppressed = (activeInspectorTab == .toolbox && inspectorState.activeToolboxTab == .pomodoro)
+        containerController.bottomBar.updatePomodoro(
+            snapshot: toolboxContainer.pomodoroStoreIfLoaded?.currentSnapshot,
+            suppressedByPanel: suppressed
+        )
+    }
+
+    private func syncToolboxWorkspaceContext() {
+        let selectedSession = sessionStore.session(withId: sessionStore.selectedSessionId)
+        let wsPath = TodoStore.normalizeWorkspacePath(selectedSession?.workspacePath)
+        let wsName = wsPath.map { URL(fileURLWithPath: $0).lastPathComponent }
+        let known = sessionStore.workspaceGroups.map {
+            ToolboxWorkspaceOption(path: $0.path, name: $0.name)
+        }
+        if inspectorState.currentWorkspacePath != wsPath {
+            inspectorState.currentWorkspacePath = wsPath
+        }
+        if inspectorState.currentWorkspaceName != wsName {
+            inspectorState.currentWorkspaceName = wsName
+        }
+        if inspectorState.knownWorkspaces != known {
+            inspectorState.knownWorkspaces = known
+        }
+    }
+
+    private func refreshFloatingTodos() {
+        let selectedSession = sessionStore.session(withId: sessionStore.selectedSessionId)
+        let wsPath = TodoStore.normalizeWorkspacePath(selectedSession?.workspacePath)
+        guard let wsPath else {
+            workspaceController.updateFloatingTodos(
+                items: [],
+                hasWorkspace: false,
+                isCollapsed: sessionStore.isTodoFloatingCardCollapsed
+            )
+            return
+        }
+        let items = toolboxContainer.loadTodoStoreIfPersisted()?.incompleteItems(forWorkspace: wsPath) ?? []
+        workspaceController.updateFloatingTodos(
+            items: items,
+            hasWorkspace: true,
+            isCollapsed: sessionStore.isTodoFloatingCardCollapsed
         )
     }
 
@@ -897,6 +1042,8 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
                 allMountedViews: terminalManager.allMountedTerminalViews(),
                 totalDiscoveredCount: totalCount
             )
+            syncToolboxWorkspaceContext()
+            refreshFloatingTodos()
             return
         }
 
@@ -914,6 +1061,8 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
             allMountedViews: terminalManager.allMountedTerminalViews(),
             totalDiscoveredCount: totalCount
         )
+        syncToolboxWorkspaceContext()
+        refreshFloatingTodos()
     }
 
     private func hibernateSession(id: String) {

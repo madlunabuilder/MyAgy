@@ -52,15 +52,22 @@ final class SidebarViewController: NSViewController,
     private let tokenNavButton = SidebarNavButtonView(
         symbolName: "gauge.with.dots.needle.67percent",
         fallbackSymbol: "chart.bar",
-        title: "Token 统计",
+        title: "统计",
         badge: "查看"
     )
     private let actionsDivider = NSView()
     private let themeNavButton = SidebarNavButtonView(
         symbolName: "paintbrush",
         fallbackSymbol: "paintbrush",
-        title: "主题设置",
+        title: "主题",
         badge: "Claude Code"
+    )
+    private let toolboxDivider = NSView()
+    private let toolboxNavButton = SidebarNavButtonView(
+        symbolName: "square.grid.2x2",
+        fallbackSymbol: "wrench.and.screwdriver",
+        title: "工具箱",
+        badge: "打开"
     )
 
     // Section 2: Workspaces + Sessions
@@ -175,8 +182,10 @@ final class SidebarViewController: NSViewController,
         accountDivider.layer?.backgroundColor = theme.borderColor.cgColor
 
         actionsDivider.layer?.backgroundColor = theme.borderColor.cgColor
+        toolboxDivider.layer?.backgroundColor = theme.borderColor.cgColor
         tokenNavButton.applyTheme(theme, isActive: activeInspectorTab == .tokens)
         themeNavButton.applyTheme(theme, isActive: activeInspectorTab == .appearance)
+        toolboxNavButton.applyTheme(theme, isActive: activeInspectorTab == .toolbox)
 
         workspacesHeaderLabel.textColor = theme.primaryText
         refreshWorkspacesButton.applyTheme(theme)
@@ -262,17 +271,21 @@ final class SidebarViewController: NSViewController,
         activeTab: RightInspectorTab?,
         tokenBadge: String,
         tokenBadgeAccent: Bool,
-        themeBadge: String
+        themeBadge: String,
+        toolboxBadge: String = "打开",
+        toolboxBadgeAccent: Bool = false
     ) {
-        let sig = "\(String(describing: activeTab))|\(tokenBadge)|\(tokenBadgeAccent)|\(themeBadge)|\(currentTheme.id.rawValue)|\(AppFonts.uiFamily)|\(AppFonts.uiSize)"
+        let sig = "\(String(describing: activeTab))|\(tokenBadge)|\(tokenBadgeAccent)|\(themeBadge)|\(toolboxBadge)|\(toolboxBadgeAccent)|\(currentTheme.id.rawValue)|\(AppFonts.uiFamily)|\(AppFonts.uiSize)"
         guard sig != lastBadgeSignature else { return }
         lastBadgeSignature = sig
 
         self.activeInspectorTab = activeTab
         tokenNavButton.setBadge(tokenBadge, highlighted: tokenBadgeAccent)
         themeNavButton.setBadge(themeBadge, highlighted: false)
+        toolboxNavButton.setBadge(toolboxBadge, highlighted: toolboxBadgeAccent)
         tokenNavButton.applyTheme(currentTheme, isActive: activeTab == .tokens)
         themeNavButton.applyTheme(currentTheme, isActive: activeTab == .appearance)
+        toolboxNavButton.applyTheme(currentTheme, isActive: activeTab == .toolbox)
     }
 
     func reloadSessions(
@@ -615,11 +628,21 @@ final class SidebarViewController: NSViewController,
             self?.delegate?.sidebarDidRequestToggleInspector(.appearance)
         }
 
+        toolboxDivider.translatesAutoresizingMaskIntoConstraints = false
+        toolboxDivider.wantsLayer = true
+
+        toolboxNavButton.translatesAutoresizingMaskIntoConstraints = false
+        toolboxNavButton.onTap = { [weak self] in
+            self?.delegate?.sidebarDidRequestToggleInspector(.toolbox)
+        }
+
         actionsCard.addSubview(accountRowView)
         actionsCard.addSubview(accountDivider)
         actionsCard.addSubview(tokenNavButton)
         actionsCard.addSubview(actionsDivider)
         actionsCard.addSubview(themeNavButton)
+        actionsCard.addSubview(toolboxDivider)
+        actionsCard.addSubview(toolboxNavButton)
 
         NSLayoutConstraint.activate([
             accountRowView.topAnchor.constraint(equalTo: actionsCard.topAnchor),
@@ -662,7 +685,17 @@ final class SidebarViewController: NSViewController,
             themeNavButton.leadingAnchor.constraint(equalTo: actionsCard.leadingAnchor),
             themeNavButton.trailingAnchor.constraint(equalTo: actionsCard.trailingAnchor),
             themeNavButton.heightAnchor.constraint(equalToConstant: 38),
-            themeNavButton.bottomAnchor.constraint(equalTo: actionsCard.bottomAnchor),
+
+            toolboxDivider.topAnchor.constraint(equalTo: themeNavButton.bottomAnchor),
+            toolboxDivider.leadingAnchor.constraint(equalTo: actionsCard.leadingAnchor, constant: 10),
+            toolboxDivider.trailingAnchor.constraint(equalTo: actionsCard.trailingAnchor),
+            toolboxDivider.heightAnchor.constraint(equalToConstant: 1),
+
+            toolboxNavButton.topAnchor.constraint(equalTo: toolboxDivider.bottomAnchor),
+            toolboxNavButton.leadingAnchor.constraint(equalTo: actionsCard.leadingAnchor),
+            toolboxNavButton.trailingAnchor.constraint(equalTo: actionsCard.trailingAnchor),
+            toolboxNavButton.heightAnchor.constraint(equalToConstant: 38),
+            toolboxNavButton.bottomAnchor.constraint(equalTo: actionsCard.bottomAnchor),
         ])
     }
 

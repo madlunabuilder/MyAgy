@@ -67,8 +67,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         sessionMenu.addItem(NSMenuItem.separator())
         sessionMenu.addItem(withTitle: "切换侧边栏", action: #selector(MainWindowController.toggleSidebar(_:)), keyEquivalent: "b")
-        sessionMenu.addItem(withTitle: "Token 仪表盘", action: #selector(MainWindowController.toggleTokensInspector(_:)), keyEquivalent: "k")
-        sessionMenu.addItem(withTitle: "外观与主题面板", action: #selector(MainWindowController.toggleAppearanceInspector(_:)), keyEquivalent: ",")
+        sessionMenu.addItem(withTitle: "统计", action: #selector(MainWindowController.toggleTokensInspector(_:)), keyEquivalent: "k")
+        sessionMenu.addItem(withTitle: "主题", action: #selector(MainWindowController.toggleAppearanceInspector(_:)), keyEquivalent: ",")
+        sessionMenu.addItem(withTitle: "工具箱", action: #selector(MainWindowController.toggleToolboxInspector(_:)), keyEquivalent: "j")
         sessionMenu.addItem(NSMenuItem.separator())
 
         for idx in 1...9 {

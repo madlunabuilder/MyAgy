@@ -733,6 +733,279 @@ enum SelfTestRunner {
             return 1
         }
 
+        // 7a. Test Toolbox Lazy Container & Preferences Persistence
+        let toolboxDir = baseTemp.appendingPathComponent("toolbox-data", isDirectory: true)
+        let lazyContainer = ToolboxContainer(
+            storageDirectoryURL: toolboxDir,
+            pomodoroConfigProvider: { PomodoroConfig() },
+            onPomodoroConfigChanged: { _ in }
+        )
+        guard lazyContainer.todoStoreIfLoaded == nil,
+              lazyContainer.pomodoroStoreIfLoaded == nil,
+              lazyContainer.exchangeRateStoreIfLoaded == nil,
+              lazyContainer.loadTodoStoreIfPersisted() == nil,
+              lazyContainer.todoStoreIfLoaded == nil else {
+            fputs("FAIL: ToolboxContainer must remain zero-cost lazy before user opens it\n", stderr)
+            return 1
+        }
+
+        let prefStore1 = SessionStore(dataDirectoryOverride: toolboxDir.path, agyDirectoryOverride: agyDir.path)
+        prefStore1.load()
+        prefStore1.setTodoFloatingCardCollapsed(true)
+        prefStore1.setPomodoroConfig(PomodoroConfig(focusMinutes: 30, shortBreakMinutes: 7, longBreakMinutes: 20, soundEnabled: false))
+        prefStore1.flushPendingWrites()
+
+        let prefStore2 = SessionStore(dataDirectoryOverride: toolboxDir.path, agyDirectoryOverride: agyDir.path)
+        prefStore2.load()
+        guard prefStore2.isTodoFloatingCardCollapsed == true,
+              prefStore2.pomodoroConfig == PomodoroConfig(focusMinutes: 30, shortBreakMinutes: 7, longBreakMinutes: 20, soundEnabled: false) else {
+            fputs("FAIL: toolbox preferences did not persist across SessionStore reload\n", stderr)
+            return 1
+        }
+
+        // 7b. Test TodoStore (CRUD, pinning, filtering, persistence, workspace rename & delete downgrade)
+        let todoStore1 = TodoStore(storageDirectoryURL: toolboxDir)
+        let wsA = "/tmp/myagy-todo-ws-a"
+        let wsARenamed = "/tmp/myagy-todo-ws-a-renamed"
+        guard let tGlobal = todoStore1.add(title: "全局待办", workspacePath: nil),
+              let tWs1 = todoStore1.add(title: "项目任务 1", workspacePath: wsA),
+              let tWs2 = todoStore1.add(title: "项目任务 2", workspacePath: wsA),
+              todoStore1.add(title: "   ", workspacePath: wsA) == nil else {
+            fputs("FAIL: TodoStore add/validation mismatch\n", stderr)
+            return 1
+        }
+        todoStore1.updateTitle(id: tWs1.id, newTitle: "项目任务 1（已编辑）")
+        todoStore1.togglePin(id: tWs1.id)
+        todoStore1.toggleComplete(id: tWs2.id)
+
+        let wsIncomplete = todoStore1.incompleteItems(forWorkspace: wsA)
+        guard wsIncomplete.count == 1,
+              wsIncomplete[0].id == tWs1.id,
+              wsIncomplete[0].title == "项目任务 1（已编辑）",
+              wsIncomplete[0].isPinned == true else {
+            fputs("FAIL: TodoStore workspace incomplete filtering/pinning mismatch\n", stderr)
+            return 1
+        }
+
+        todoStore1.activeFilter = .global
+        let globalFiltered = todoStore1.filteredItems(currentWorkspacePath: wsA)
+        guard globalFiltered.incomplete.map(\.id) == [tGlobal.id],
+              globalFiltered.completed.isEmpty else {
+            fputs("FAIL: TodoStore global filter mismatch\n", stderr)
+            return 1
+        }
+        todoStore1.activeFilter = .currentWorkspace
+        let currentFiltered = todoStore1.filteredItems(currentWorkspacePath: wsA)
+        guard currentFiltered.incomplete.map(\.id) == [tWs1.id],
+              currentFiltered.completed.map(\.id) == [tWs2.id] else {
+            fputs("FAIL: TodoStore currentWorkspace filter mismatch\n", stderr)
+            return 1
+        }
+
+        todoStore1.flushPendingWrites()
+        guard FileManager.default.fileExists(atPath: todoStore1.storageFileURL.path) else {
+            fputs("FAIL: todos.json was not written on flushPendingWrites\n", stderr)
+            return 1
+        }
+
+        let todoStore2 = TodoStore(storageDirectoryURL: toolboxDir)
+        todoStore2.ensureLoaded()
+        guard todoStore2.items.count == 3,
+              todoStore2.incompleteItems(forWorkspace: wsA).first?.id == tWs1.id else {
+            fputs("FAIL: TodoStore reload mismatch\n", stderr)
+            return 1
+        }
+
+        // Workspace rename migrates path
+        todoStore2.handleWorkspaceRenamed(from: wsA, to: wsARenamed)
+        guard todoStore2.incompleteItems(forWorkspace: wsA).isEmpty,
+              todoStore2.incompleteItems(forWorkspace: wsARenamed).map(\.id) == [tWs1.id] else {
+            fputs("FAIL: TodoStore workspace rename migration mismatch\n", stderr)
+            return 1
+        }
+
+        // Workspace delete downgrades Todos to Global without deleting them
+        todoStore2.handleWorkspaceRemovedOrDeleted(path: wsARenamed)
+        guard todoStore2.incompleteItems(forWorkspace: wsARenamed).isEmpty,
+              todoStore2.items.count == 3,
+              todoStore2.items.allSatisfy({ $0.workspacePath == nil }) else {
+            fputs("FAIL: TodoStore workspace delete did not downgrade to global\n", stderr)
+            return 1
+        }
+
+        todoStore2.delete(id: tGlobal.id)
+        guard todoStore2.items.count == 2 else {
+            fputs("FAIL: TodoStore delete failed\n", stderr)
+            return 1
+        }
+        todoStore2.flushPendingWrites()
+
+        // 7c. Test PomodoroStore (3 phases, 4-round longBreak, targetEndDate pause/resume/cancel & completion)
+        let pomo = PomodoroStore(
+            config: PomodoroConfig(focusMinutes: 25, shortBreakMinutes: 5, longBreakMinutes: 15, soundEnabled: false),
+            suppressSystemAlerts: true
+        )
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        pomo.start(now: t0)
+        guard pomo.runState == .running,
+              pomo.phase == .focus,
+              pomo.remainingSeconds == 25 * 60 else {
+            fputs("FAIL: PomodoroStore initial start mismatch\n", stderr)
+            return 1
+        }
+        pomo.reconcile(now: t0.addingTimeInterval(120))
+        guard pomo.remainingSeconds == 23 * 60 else {
+            fputs("FAIL: PomodoroStore timestamp reconcile mismatch: got \(pomo.remainingSeconds)\n", stderr)
+            return 1
+        }
+        pomo.pause(now: t0.addingTimeInterval(125))
+        guard pomo.runState == .paused,
+              pomo.remainingSeconds == 25 * 60 - 125 else {
+            fputs("FAIL: PomodoroStore pause mismatch\n", stderr)
+            return 1
+        }
+        let tResume = t0.addingTimeInterval(600)
+        pomo.start(now: tResume)
+        guard pomo.runState == .running,
+              pomo.remainingSeconds == 25 * 60 - 125 else {
+            fputs("FAIL: PomodoroStore resume mismatch\n", stderr)
+            return 1
+        }
+        // Expire focus round 1 -> shortBreak
+        pomo.reconcile(now: tResume.addingTimeInterval(TimeInterval(25 * 60)))
+        guard pomo.runState == .idle,
+              pomo.phase == .shortBreak,
+              pomo.completedFocusRounds == 1,
+              pomo.remainingSeconds == 5 * 60 else {
+            fputs("FAIL: PomodoroStore focus->shortBreak transition mismatch\n", stderr)
+            return 1
+        }
+        // Advance through rounds 2, 3, 4 -> longBreak after 4th focus round
+        pomo.skip() // shortBreak -> focus (round 2)
+        guard pomo.phase == .focus else { fputs("FAIL: expected focus round 2\n", stderr); return 1 }
+        pomo.skip() // round 2 -> shortBreak (completed=2)
+        pomo.skip() // -> focus (round 3)
+        pomo.skip() // round 3 -> shortBreak (completed=3)
+        pomo.skip() // -> focus (round 4)
+        pomo.skip() // round 4 -> longBreak (completed=4)
+        guard pomo.phase == .longBreak,
+              pomo.completedFocusRounds == 4,
+              pomo.remainingSeconds == 15 * 60 else {
+            fputs("FAIL: PomodoroStore 4th-round longBreak mismatch: phase=\(pomo.phase) rounds=\(pomo.completedFocusRounds)\n", stderr)
+            return 1
+        }
+        pomo.start(now: t0)
+        pomo.cancelSession()
+        guard pomo.runState == .idle,
+              pomo.phase == .focus,
+              pomo.remainingSeconds == 25 * 60 else {
+            fputs("FAIL: PomodoroStore cancelSession mismatch\n", stderr)
+            return 1
+        }
+
+        // 7d. Test ExchangeRateService & ExchangeRateStore (8 currencies, dual providers, conversion, strict cache policy)
+        let primaryJSON = """
+        {
+          "result": "success",
+          "base_code": "CNY",
+          "rates": {
+            "CNY": 1.0,
+            "USD": 0.14,
+            "JPY": 21.0,
+            "AUD": 0.21,
+            "EUR": 0.128,
+            "HKD": 1.09,
+            "TRY": 4.85,
+            "ARS": 140.0,
+            "GBP": 0.11
+          }
+        }
+        """
+        guard let parsedPrimary = ExchangeRateService.parsePrimaryJSON(Data(primaryJSON.utf8)),
+              parsedPrimary.rates.count == 8,
+              parsedPrimary.rates["GBP"] == nil,
+              parsedPrimary.rate(for: .usd) == 0.14,
+              parsedPrimary.rate(for: .ars) == 140.0 else {
+            fputs("FAIL: ExchangeRateService primary JSON parsing mismatch\n", stderr)
+            return 1
+        }
+
+        let fallbackJSON = """
+        {
+          "date": "2026-12-04",
+          "cny": {
+            "usd": 0.14,
+            "jpy": 21.0,
+            "aud": 0.21,
+            "eur": 0.128,
+            "hkd": 1.09,
+            "try": 4.85,
+            "ars": 140.0
+          }
+        }
+        """
+        guard let parsedFallback = ExchangeRateService.parseFallbackJSON(Data(fallbackJSON.utf8)),
+              parsedFallback.rates.count == 8,
+              parsedFallback.rate(for: .tryLira) == 4.85,
+              parsedFallback.rate(for: .cny) == 1.0 else {
+            fputs("FAIL: ExchangeRateService fallback JSON parsing mismatch\n", stderr)
+            return 1
+        }
+
+        guard let cnyToUsd = ExchangeRateService.convert(amount: 100, from: .cny, to: .usd, rates: parsedPrimary.rates),
+              abs(cnyToUsd - 14.0) < 0.0001,
+              let usdToJpy = ExchangeRateService.convert(amount: 10, from: .usd, to: .jpy, rates: parsedPrimary.rates),
+              abs(usdToJpy - 1500.0) < 0.0001,
+              let arsToCny = ExchangeRateService.convert(amount: 1400, from: .ars, to: .cny, rates: parsedPrimary.rates),
+              abs(arsToCny - 10.0) < 0.0001 else {
+            fputs("FAIL: ExchangeRateService conversion accuracy mismatch\n", stderr)
+            return 1
+        }
+
+        // Strict cache policy: no cache -> auto-fetch once; existing cache -> 0ms load, NO fetch
+        let fxDir = baseTemp.appendingPathComponent("fx-test", isDirectory: true)
+        var fetchCalls = 0
+        let fxStoreNoCache = ExchangeRateStore(storageDirectoryURL: fxDir) { completion in
+            fetchCalls += 1
+            completion(.success(parsedPrimary))
+        }
+        let didTriggerFirstFetch = fxStoreNoCache.onPanelOpened()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        guard didTriggerFirstFetch == true, fetchCalls == 1, fxStoreNoCache.cache != nil else {
+            fputs("FAIL: ExchangeRateStore should auto-fetch once when no cache exists\n", stderr)
+            return 1
+        }
+
+        // Persist cache synchronously and reopen with a fresh store -> must NOT fetch
+        do {
+            try fxStoreNoCache.saveCacheSyncForTesting(parsedPrimary)
+        } catch {
+            fputs("FAIL: ExchangeRateStore saveCacheSync failed: \(error)\n", stderr)
+            return 1
+        }
+        var cachedFetchCalls = 0
+        let fxStoreWithCache = ExchangeRateStore(storageDirectoryURL: fxDir) { completion in
+            cachedFetchCalls += 1
+            completion(.success(parsedPrimary))
+        }
+        let didTriggerSecondFetch = fxStoreWithCache.onPanelOpened()
+        guard didTriggerSecondFetch == false,
+              cachedFetchCalls == 0,
+              fxStoreWithCache.cache?.rate(for: .usd) == 0.14 else {
+            fputs("FAIL: ExchangeRateStore must NOT auto-fetch when fx_cache.json exists\n", stderr)
+            return 1
+        }
+        fxStoreWithCache.updateSourceAmount("200")
+        guard fxStoreWithCache.targetAmountText == "28" else {
+            fputs("FAIL: ExchangeRateStore source->target conversion mismatch: got \(fxStoreWithCache.targetAmountText)\n", stderr)
+            return 1
+        }
+        fxStoreWithCache.updateTargetAmount("14")
+        guard fxStoreWithCache.sourceAmountText == "100" else {
+            fputs("FAIL: ExchangeRateStore target->source conversion mismatch: got \(fxStoreWithCache.sourceAmountText)\n", stderr)
+            return 1
+        }
+
         print("SELF_TEST_PASSED")
         return 0
     }

@@ -3,6 +3,7 @@ import AppKit
 final class BottomStatusBarView: NSView {
     private let topBorder = NSView()
     private let infoLabel = NSTextField(labelWithString: "")
+    private let pomodoroCapsule = PomodoroStatusCapsuleView()
     private let metricsLabel = NSTextField(labelWithString: "")
 
     private var currentTheme: AppTheme = ThemeID.claudeCode.theme
@@ -17,7 +18,15 @@ final class BottomStatusBarView: NSView {
     private var isSamplingMetrics = false
     private var lastRenderedClockKey: String = ""
     private var lastRenderedMetricsKey: String = ""
+    private var lastRenderedPomodoroKey: String = ""
+    private var latestPomodoroSnapshot: PomodoroStatusSnapshot?
+    private var isPomodoroSuppressedByPanel: Bool = false
     private var occlusionObserver: NSObjectProtocol?
+
+    var onWindowOcclusionChanged: ((Bool) -> Void)?
+    var onPomodoroTogglePause: (() -> Void)?
+    var onPomodoroCancel: (() -> Void)?
+    var onPomodoroOpenPanel: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -49,7 +58,9 @@ final class BottomStatusBarView: NSView {
                 queue: .main
             ) { [weak self] _ in
                 guard let self, let w = self.window else { return }
-                if w.occlusionState.contains(.visible) {
+                let visible = w.occlusionState.contains(.visible)
+                self.onWindowOcclusionChanged?(visible)
+                if visible {
                     self.refresh()
                     self.triggerMetricsSample()
                 }
@@ -65,8 +76,16 @@ final class BottomStatusBarView: NSView {
         topBorder.layer?.backgroundColor = theme.borderColor.cgColor
         lastRenderedClockKey = ""
         lastRenderedMetricsKey = ""
+        lastRenderedPomodoroKey = ""
         refresh()
         renderMetrics()
+        renderPomodoro()
+    }
+
+    func updatePomodoro(snapshot: PomodoroStatusSnapshot?, suppressedByPanel: Bool) {
+        latestPomodoroSnapshot = snapshot
+        isPomodoroSuppressedByPanel = suppressedByPanel
+        renderPomodoro()
     }
 
     func refresh() {
@@ -121,9 +140,33 @@ final class BottomStatusBarView: NSView {
         metricsLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         metricsLabel.setContentHuggingPriority(.required, for: .horizontal)
 
+        pomodoroCapsule.translatesAutoresizingMaskIntoConstraints = false
+        pomodoroCapsule.isHidden = true
+        pomodoroCapsule.onLeftClick = { [weak self] in
+            self?.onPomodoroTogglePause?()
+        }
+        pomodoroCapsule.onCancel = { [weak self] in
+            self?.onPomodoroCancel?()
+        }
+        pomodoroCapsule.onOpenPanel = { [weak self] in
+            self?.onPomodoroOpenPanel?()
+        }
+
         addSubview(topBorder)
         addSubview(infoLabel)
+        addSubview(pomodoroCapsule)
         addSubview(metricsLabel)
+
+        let infoBeforePomodoro = infoLabel.trailingAnchor.constraint(
+            lessThanOrEqualTo: pomodoroCapsule.leadingAnchor,
+            constant: -10
+        )
+        infoBeforePomodoro.priority = .defaultHigh
+        let pomodoroBeforeMetrics = pomodoroCapsule.trailingAnchor.constraint(
+            lessThanOrEqualTo: metricsLabel.leadingAnchor,
+            constant: -10
+        )
+        pomodoroBeforeMetrics.priority = .defaultHigh
 
         NSLayoutConstraint.activate([
             topBorder.topAnchor.constraint(equalTo: topAnchor),
@@ -135,11 +178,41 @@ final class BottomStatusBarView: NSView {
             infoLabel.trailingAnchor.constraint(lessThanOrEqualTo: metricsLabel.leadingAnchor, constant: -12),
             infoLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
 
+            pomodoroCapsule.centerXAnchor.constraint(equalTo: centerXAnchor),
+            pomodoroCapsule.centerYAnchor.constraint(equalTo: centerYAnchor),
+            infoBeforePomodoro,
+            pomodoroBeforeMetrics,
+
             metricsLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             metricsLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
 
         applyTheme(currentTheme)
+    }
+
+    private func renderPomodoro() {
+        let shouldShow: Bool
+        if let snap = latestPomodoroSnapshot, snap.isActiveSession, !isPomodoroSuppressedByPanel {
+            shouldShow = true
+        } else {
+            shouldShow = false
+        }
+
+        let key: String
+        if shouldShow, let snap = latestPomodoroSnapshot {
+            key = "show|\(snap.runState)|\(snap.phase.rawValue)|\(snap.formattedTime)|\(currentTheme.id.rawValue)|\(AppFonts.uiFamily)|\(AppFonts.uiSize)"
+        } else {
+            key = "hidden"
+        }
+        guard key != lastRenderedPomodoroKey else { return }
+        lastRenderedPomodoroKey = key
+
+        guard shouldShow, let snap = latestPomodoroSnapshot else {
+            pomodoroCapsule.isHidden = true
+            return
+        }
+        pomodoroCapsule.isHidden = false
+        pomodoroCapsule.render(snapshot: snap, theme: currentTheme)
     }
 
     private func renderMetrics() {
@@ -288,5 +361,121 @@ final class BottomStatusBarView: NSView {
         }
         stopClockTimers()
         stopMetricsTimers()
+    }
+}
+
+private final class PomodoroStatusCapsuleView: NSView {
+    private let label = NSTextField(labelWithString: "")
+    private var currentTheme: AppTheme = ThemeID.claudeCode.theme
+    private var currentSnapshot: PomodoroStatusSnapshot?
+    private var isHovered = false
+    private var trackingArea: NSTrackingArea?
+
+    var onLeftClick: (() -> Void)?
+    var onCancel: (() -> Void)?
+    var onOpenPanel: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 9
+
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.alignment = .center
+        label.lineBreakMode = .byClipping
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
+        addSubview(label)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 18),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateColors()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateColors()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onLeftClick?()
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        let menu = NSMenu()
+        let cancelItem = NSMenuItem(title: "取消本次计时", action: #selector(handleCancel), keyEquivalent: "")
+        cancelItem.target = self
+        menu.addItem(cancelItem)
+
+        let openItem = NSMenuItem(title: "打开番茄钟面板", action: #selector(handleOpenPanel), keyEquivalent: "")
+        openItem.target = self
+        menu.addItem(openItem)
+
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+
+    func render(snapshot: PomodoroStatusSnapshot, theme: AppTheme) {
+        currentSnapshot = snapshot
+        currentTheme = theme
+        let prefix = (snapshot.runState == .paused) ? "⏸" : "🍅"
+        label.stringValue = "\(prefix) \(snapshot.formattedTime)"
+        let actionHint = (snapshot.runState == .paused) ? "左键继续 · 右键取消或打开面板" : "左键暂停 · 右键取消或打开面板"
+        toolTip = "番茄钟（\(snapshot.phase.displayName)）· \(actionHint)"
+        updateColors()
+    }
+
+    private func updateColors() {
+        guard let snap = currentSnapshot else { return }
+        let isRunning = (snap.runState == .running)
+        label.font = AppFonts.uiMonoDigit(11, weight: isRunning ? .semibold : .regular)
+        if isRunning {
+            let tint: NSColor = (snap.phase == .focus) ? currentTheme.accentColor : currentTheme.runningColor
+            label.textColor = tint
+            layer?.backgroundColor = tint.withAlphaComponent(isHovered ? 0.22 : 0.13).cgColor
+        } else {
+            label.textColor = isHovered ? currentTheme.primaryText : currentTheme.secondaryText
+            layer?.backgroundColor = isHovered
+                ? currentTheme.primaryText.withAlphaComponent(0.08).cgColor
+                : NSColor.clear.cgColor
+        }
+    }
+
+    @objc private func handleCancel() {
+        onCancel?()
+    }
+
+    @objc private func handleOpenPanel() {
+        onOpenPanel?()
     }
 }
