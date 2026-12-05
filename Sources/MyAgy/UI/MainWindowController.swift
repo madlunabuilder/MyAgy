@@ -101,6 +101,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         wireCallbacks()
         syncInspectorStateFromStore()
         applyCurrentAppearance()
+        syncMetricsSessionTitle(applyImmediately: false)
         refreshAllUI(wakeSelectedIfNeeded: false)
         refreshTokenMetrics(force: true)
         refreshAccount()
@@ -184,7 +185,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         sessionStore.selectSession(id: id, notify: false)
         if let item = sessionStore.session(withId: id) {
             metricsStore.selectedSessionId = item.agyConversationId
-            metricsStore.selectedSessionTitle = item.title
+            metricsStore.updateDisplayedSessionTitle(effectiveMetricsTitle(for: item))
         }
         refreshWorkspace(wakeSelectedIfNeeded: true)
         if activeInspectorTab == .tokens {
@@ -196,7 +197,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         let created = sessionStore.createNewAgySession(workspacePath: workspacePath)
         explicitlyHibernatedIds.remove(created.id)
         metricsStore.selectedSessionId = nil
-        metricsStore.selectedSessionTitle = created.title
+        metricsStore.updateDisplayedSessionTitle(effectiveMetricsTitle(for: created))
         if let workspacePath {
             sidebarController.revealWorkspace(workspacePath)
         } else {
@@ -547,6 +548,51 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         reloadFromCLIAsync(force: true)
         refreshTokenMetrics(force: true)
         refreshAccount(forceCLIVersion: true)
+    }
+
+    func sidebarDidToggleGlobalPrivacy() {
+        sessionStore.toggleGlobalPrivacy()
+        handlePrivacyStateChanged()
+    }
+
+    func sidebarDidToggleWorkspacePrivacy(_ path: String) {
+        sessionStore.toggleWorkspacePrivacy(path: path)
+        handlePrivacyStateChanged()
+    }
+
+    func sidebarDidToggleArchiveFolderPrivacy(_ folderId: String) {
+        sessionStore.toggleArchiveFolderPrivacy(folderId: folderId)
+        handlePrivacyStateChanged()
+    }
+
+    func sidebarDidToggleSessionPrivacy(_ id: String) {
+        sessionStore.toggleSessionPrivacy(id: id)
+        handlePrivacyStateChanged()
+    }
+
+    private func handlePrivacyStateChanged() {
+        syncMetricsSessionTitle(applyImmediately: true)
+        refreshWorkspace(wakeSelectedIfNeeded: false)
+        workspaceController.focusActiveTerminal(from: terminalManager.allMountedTerminalViews())
+    }
+
+    private func effectiveMetricsTitle(for session: SessionItem?) -> String? {
+        if let session {
+            return sessionStore.isSessionPrivate(session) ? SessionStore.privacyMask : session.title
+        }
+        return sessionStore.isGlobalPrivacyEnabled ? SessionStore.privacyMask : nil
+    }
+
+    private func syncMetricsSessionTitle(applyImmediately: Bool) {
+        let selected = sessionStore.session(withId: sessionStore.selectedSessionId)
+        let title = effectiveMetricsTitle(for: selected)
+        if applyImmediately {
+            if metricsStore.selectedSessionTitle != title {
+                metricsStore.updateDisplayedSessionTitle(title)
+            }
+        } else {
+            metricsStore.selectedSessionTitle = title
+        }
     }
 
     // MARK: - TerminalWorkspaceViewControllerDelegate
@@ -912,9 +958,22 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
     private func syncToolboxWorkspaceContext() {
         let selectedSession = sessionStore.session(withId: sessionStore.selectedSessionId)
         let wsPath = TodoStore.normalizeWorkspacePath(selectedSession?.workspacePath)
-        let wsName = wsPath.map { URL(fileURLWithPath: $0).lastPathComponent }
-        let known = sessionStore.workspaceGroups.map {
-            ToolboxWorkspaceOption(path: $0.path, name: $0.name)
+        let wsName: String? = wsPath.map { path in
+            sessionStore.isWorkspacePrivate(path)
+                ? SessionStore.privacyMask
+                : URL(fileURLWithPath: path).lastPathComponent
+        }
+        let known = sessionStore.workspaceGroups.map { group in
+            ToolboxWorkspaceOption(
+                path: group.path,
+                name: sessionStore.isWorkspacePrivate(group.path) ? SessionStore.privacyMask : group.name
+            )
+        }
+        if inspectorState.isGlobalPrivacyEnabled != sessionStore.isGlobalPrivacyEnabled {
+            inspectorState.isGlobalPrivacyEnabled = sessionStore.isGlobalPrivacyEnabled
+        }
+        if inspectorState.privateWorkspacePaths != sessionStore.privateWorkspacePaths {
+            inspectorState.privateWorkspacePaths = sessionStore.privateWorkspacePaths
         }
         if inspectorState.currentWorkspacePath != wsPath {
             inspectorState.currentWorkspacePath = wsPath
@@ -929,6 +988,14 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
 
     private func refreshFloatingTodos() {
         let selectedSession = sessionStore.session(withId: sessionStore.selectedSessionId)
+        if let selectedSession, sessionStore.isSessionPrivate(selectedSession) {
+            workspaceController.updateFloatingTodos(
+                items: [],
+                hasWorkspace: false,
+                isCollapsed: sessionStore.isTodoFloatingCardCollapsed
+            )
+            return
+        }
         let wsPath = TodoStore.normalizeWorkspacePath(selectedSession?.workspacePath)
         guard let wsPath else {
             workspaceController.updateFloatingTodos(
@@ -974,7 +1041,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
                 changed = true
                 if sessionStore.selectedSessionId == cid, let item = sessionStore.session(withId: cid) {
                     metricsStore.selectedSessionId = cid
-                    metricsStore.selectedSessionTitle = item.title
+                    metricsStore.updateDisplayedSessionTitle(effectiveMetricsTitle(for: item))
                 }
             } else {
                 claimed.remove(cid)
@@ -1011,7 +1078,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
 
     private func sidebarSignature() -> String {
         let minuteBucket = Int(Date().timeIntervalSince1970 / 60)
-        var parts: [String] = ["\(minuteBucket)"]
+        var parts: [String] = ["\(minuteBucket)", sessionStore.privacySignature]
         for id in terminalManager.runningSessionIds().sorted() {
             parts.append("\(id):\(activity(for: id))")
         }
@@ -1026,6 +1093,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
             archiveFolders: sessionStore.archiveFolderGroups,
             unfiledArchivedSessions: sessionStore.unfiledArchivedSessions,
             selectedSessionId: sessionStore.selectedSessionId,
+            privacyState: sessionStore.privacyState,
             activityProvider: { [weak self] id in
                 self?.activity(for: id) ?? .hibernated
             }
@@ -1040,8 +1108,10 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
                 terminalView: nil,
                 runtimeState: .hibernated,
                 allMountedViews: terminalManager.allMountedTerminalViews(),
-                totalDiscoveredCount: totalCount
+                totalDiscoveredCount: totalCount,
+                isPrivate: false
             )
+            syncMetricsSessionTitle(applyImmediately: true)
             syncToolboxWorkspaceContext()
             refreshFloatingTodos()
             return
@@ -1054,13 +1124,16 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
         }
 
         let latestState = terminalManager.runtimeState(for: session.id)
+        let isPrivate = sessionStore.isSessionPrivate(session)
         workspaceController.showSession(
             session,
             terminalView: viewToShow,
             runtimeState: latestState,
             allMountedViews: terminalManager.allMountedTerminalViews(),
-            totalDiscoveredCount: totalCount
+            totalDiscoveredCount: totalCount,
+            isPrivate: isPrivate
         )
+        syncMetricsSessionTitle(applyImmediately: true)
         syncToolboxWorkspaceContext()
         refreshFloatingTodos()
     }
@@ -1133,7 +1206,7 @@ final class MainWindowController: NSWindowController, SidebarViewControllerDeleg
             self.sessionStore.renameSession(id: sessionId, newTitle: value)
             if let updated = self.sessionStore.session(withId: sessionId),
                self.sessionStore.selectedSessionId == sessionId {
-                self.metricsStore.selectedSessionTitle = updated.title
+                self.metricsStore.updateDisplayedSessionTitle(self.effectiveMetricsTitle(for: updated))
                 if self.activeInspectorTab == .tokens {
                     self.refreshTokenMetrics(force: false)
                 }

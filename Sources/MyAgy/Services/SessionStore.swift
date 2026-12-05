@@ -30,6 +30,10 @@ private struct UserPreferences: Codable {
     var pomodoroShortBreakMinutes: Int = 5
     var pomodoroLongBreakMinutes: Int = 15
     var pomodoroSoundEnabled: Bool = true
+    var isGlobalPrivacyEnabled: Bool = false
+    var privateWorkspacePaths: Set<String> = []
+    var privateArchiveFolderIds: Set<String> = []
+    var privateSessionIds: Set<String> = []
 
     enum CodingKeys: String, CodingKey {
         case theme, presetMode, terminalFontSize
@@ -39,6 +43,7 @@ private struct UserPreferences: Codable {
         case collapsedWorkspacePaths, collapsedArchiveFolderIds, defaultCardCollapsed, archiveCardCollapsed
         case todoFloatingCardCollapsed
         case pomodoroFocusMinutes, pomodoroShortBreakMinutes, pomodoroLongBreakMinutes, pomodoroSoundEnabled
+        case isGlobalPrivacyEnabled, privateWorkspacePaths, privateArchiveFolderIds, privateSessionIds
     }
 
     init() {}
@@ -70,10 +75,75 @@ private struct UserPreferences: Codable {
         pomodoroShortBreakMinutes = max(1, min(30, (try? c.decode(Int.self, forKey: .pomodoroShortBreakMinutes)) ?? 5))
         pomodoroLongBreakMinutes = max(1, min(60, (try? c.decode(Int.self, forKey: .pomodoroLongBreakMinutes)) ?? 15))
         pomodoroSoundEnabled = (try? c.decode(Bool.self, forKey: .pomodoroSoundEnabled)) ?? true
+        isGlobalPrivacyEnabled = (try? c.decode(Bool.self, forKey: .isGlobalPrivacyEnabled)) ?? false
+        let rawPrivateWorkspaces = (try? c.decode(Set<String>.self, forKey: .privateWorkspacePaths)) ?? []
+        privateWorkspacePaths = Set(rawPrivateWorkspaces.compactMap { AgyDataService.normalizeWorkspacePath($0) })
+        privateArchiveFolderIds = (try? c.decode(Set<String>.self, forKey: .privateArchiveFolderIds)) ?? []
+        privateSessionIds = (try? c.decode(Set<String>.self, forKey: .privateSessionIds)) ?? []
+    }
+}
+
+enum SessionInheritedPrivacyReason: Equatable {
+    case workspace
+    case archiveFolder
+}
+
+struct PrivacyState: Equatable {
+    var isGlobalPrivacyEnabled: Bool = false
+    var privateWorkspacePaths: Set<String> = []
+    var privateArchiveFolderIds: Set<String> = []
+    var privateSessionIds: Set<String> = []
+    var archiveAssignments: [String: String] = [:]
+
+    func isAccountPrivate() -> Bool {
+        isGlobalPrivacyEnabled
+    }
+
+    func isWorkspaceExplicitlyPrivate(_ path: String) -> Bool {
+        guard let normalized = AgyDataService.normalizeWorkspacePath(path) else { return false }
+        return privateWorkspacePaths.contains(normalized)
+    }
+
+    func isWorkspacePrivate(_ path: String) -> Bool {
+        isGlobalPrivacyEnabled || isWorkspaceExplicitlyPrivate(path)
+    }
+
+    func isArchiveFolderExplicitlyPrivate(_ folderId: String) -> Bool {
+        privateArchiveFolderIds.contains(folderId)
+    }
+
+    func isArchiveFolderPrivate(_ folderId: String) -> Bool {
+        isGlobalPrivacyEnabled || isArchiveFolderExplicitlyPrivate(folderId)
+    }
+
+    func isSessionExplicitlyPrivate(_ sessionId: String) -> Bool {
+        privateSessionIds.contains(sessionId)
+    }
+
+    func sessionInheritedPrivacyReason(_ session: SessionItem) -> SessionInheritedPrivacyReason? {
+        if session.isArchived,
+           let folderId = archiveAssignments[session.id],
+           privateArchiveFolderIds.contains(folderId) {
+            return .archiveFolder
+        }
+        if let wsPath = session.workspacePath,
+           let normalized = AgyDataService.normalizeWorkspacePath(wsPath),
+           privateWorkspacePaths.contains(normalized) {
+            return .workspace
+        }
+        return nil
+    }
+
+    func isSessionPrivate(_ session: SessionItem) -> Bool {
+        if isGlobalPrivacyEnabled { return true }
+        if privateSessionIds.contains(session.id) { return true }
+        return sessionInheritedPrivacyReason(session) != nil
     }
 }
 
 final class SessionStore {
+    static let privacyMask = "******"
+
     private let fileManager = FileManager.default
     private let agyDataService: AgyDataService
     private let encoder: JSONEncoder
@@ -161,6 +231,128 @@ final class SessionStore {
 
     var isTodoFloatingCardCollapsed: Bool {
         preferences.todoFloatingCardCollapsed
+    }
+
+    var isGlobalPrivacyEnabled: Bool {
+        preferences.isGlobalPrivacyEnabled
+    }
+
+    var privateWorkspacePaths: Set<String> {
+        preferences.privateWorkspacePaths
+    }
+
+    var privateArchiveFolderIds: Set<String> {
+        preferences.privateArchiveFolderIds
+    }
+
+    var privateSessionIds: Set<String> {
+        preferences.privateSessionIds
+    }
+
+    var privacyState: PrivacyState {
+        PrivacyState(
+            isGlobalPrivacyEnabled: preferences.isGlobalPrivacyEnabled,
+            privateWorkspacePaths: preferences.privateWorkspacePaths,
+            privateArchiveFolderIds: preferences.privateArchiveFolderIds,
+            privateSessionIds: preferences.privateSessionIds,
+            archiveAssignments: preferences.archiveAssignments
+        )
+    }
+
+    var privacySignature: String {
+        let globalPart = preferences.isGlobalPrivacyEnabled ? "1" : "0"
+        let wsPart = preferences.privateWorkspacePaths.sorted().joined(separator: ",")
+        let folderPart = preferences.privateArchiveFolderIds.sorted().joined(separator: ",")
+        let sessionPart = preferences.privateSessionIds.sorted().joined(separator: ",")
+        return "P:\(globalPart)|W:\(wsPart)|F:\(folderPart)|S:\(sessionPart)"
+    }
+
+    func isAccountPrivate() -> Bool {
+        preferences.isGlobalPrivacyEnabled
+    }
+
+    func isWorkspaceExplicitlyPrivate(_ path: String) -> Bool {
+        guard let normalized = AgyDataService.normalizeWorkspacePath(path) else { return false }
+        return preferences.privateWorkspacePaths.contains(normalized)
+    }
+
+    func isWorkspacePrivate(_ path: String) -> Bool {
+        preferences.isGlobalPrivacyEnabled || isWorkspaceExplicitlyPrivate(path)
+    }
+
+    func isArchiveFolderExplicitlyPrivate(_ folderId: String) -> Bool {
+        preferences.privateArchiveFolderIds.contains(folderId)
+    }
+
+    func isArchiveFolderPrivate(_ folderId: String) -> Bool {
+        preferences.isGlobalPrivacyEnabled || isArchiveFolderExplicitlyPrivate(folderId)
+    }
+
+    func isSessionExplicitlyPrivate(_ sessionId: String) -> Bool {
+        preferences.privateSessionIds.contains(sessionId)
+    }
+
+    func sessionInheritedPrivacyReason(_ session: SessionItem) -> SessionInheritedPrivacyReason? {
+        if session.isArchived,
+           let folderId = preferences.archiveAssignments[session.id],
+           preferences.privateArchiveFolderIds.contains(folderId) {
+            return .archiveFolder
+        }
+        if let wsPath = session.workspacePath,
+           let normalized = AgyDataService.normalizeWorkspacePath(wsPath),
+           preferences.privateWorkspacePaths.contains(normalized) {
+            return .workspace
+        }
+        return nil
+    }
+
+    func isSessionPrivate(_ session: SessionItem) -> Bool {
+        if preferences.isGlobalPrivacyEnabled { return true }
+        if preferences.privateSessionIds.contains(session.id) { return true }
+        return sessionInheritedPrivacyReason(session) != nil
+    }
+
+    func toggleGlobalPrivacy() {
+        setGlobalPrivacyEnabled(!preferences.isGlobalPrivacyEnabled)
+    }
+
+    func setGlobalPrivacyEnabled(_ enabled: Bool) {
+        guard preferences.isGlobalPrivacyEnabled != enabled else { return }
+        preferences.isGlobalPrivacyEnabled = enabled
+        savePreferences()
+        notifyChanged()
+    }
+
+    func toggleWorkspacePrivacy(path: String) {
+        guard let normalized = AgyDataService.normalizeWorkspacePath(path) else { return }
+        if preferences.privateWorkspacePaths.contains(normalized) {
+            preferences.privateWorkspacePaths.remove(normalized)
+        } else {
+            preferences.privateWorkspacePaths.insert(normalized)
+        }
+        savePreferences()
+        notifyChanged()
+    }
+
+    func toggleArchiveFolderPrivacy(folderId: String) {
+        guard preferences.archiveFolders.contains(where: { $0.id == folderId }) else { return }
+        if preferences.privateArchiveFolderIds.contains(folderId) {
+            preferences.privateArchiveFolderIds.remove(folderId)
+        } else {
+            preferences.privateArchiveFolderIds.insert(folderId)
+        }
+        savePreferences()
+        notifyChanged()
+    }
+
+    func toggleSessionPrivacy(id: String) {
+        if preferences.privateSessionIds.contains(id) {
+            preferences.privateSessionIds.remove(id)
+        } else {
+            preferences.privateSessionIds.insert(id)
+        }
+        savePreferences()
+        notifyChanged()
     }
 
     var pomodoroConfig: PomodoroConfig {
@@ -320,7 +512,8 @@ final class SessionStore {
         pendingRenamedIds.remove(id)
         let removedArchive = preferences.archivedIds.remove(id) != nil
         let removedAssign = preferences.archiveAssignments.removeValue(forKey: id) != nil
-        if removedArchive || removedAssign {
+        let removedPrivacy = preferences.privateSessionIds.remove(id) != nil
+        if removedArchive || removedAssign || removedPrivacy {
             savePreferences()
         }
         if pendingSessions.count != before {
@@ -375,6 +568,9 @@ final class SessionStore {
         }
         if let assignedFolderId = preferences.archiveAssignments.removeValue(forKey: pendingId) {
             preferences.archiveAssignments[conversationId] = assignedFolderId
+        }
+        if preferences.privateSessionIds.remove(pendingId) != nil {
+            preferences.privateSessionIds.insert(conversationId)
         }
 
         pendingSessions.remove(at: idx)
@@ -440,6 +636,7 @@ final class SessionStore {
 
     func markDeleted(id: String) {
         preferences.deletedIds.insert(id)
+        preferences.privateSessionIds.remove(id)
         if selectedSessionId == id {
             selectedSessionId = nil
         }
@@ -541,6 +738,9 @@ final class SessionStore {
         if preferences.collapsedArchiveFolderIds.remove(id) != nil {
             changed = true
         }
+        if preferences.privateArchiveFolderIds.remove(id) != nil {
+            changed = true
+        }
         guard changed else { return }
         savePreferences()
         rebuildGroupedSessions()
@@ -559,6 +759,7 @@ final class SessionStore {
         guard let normalized = AgyDataService.normalizeWorkspacePath(path) else { return }
         preferences.customWorkspaces.removeAll(where: { $0 == normalized })
         preferences.collapsedWorkspacePaths.remove(normalized)
+        preferences.privateWorkspacePaths.remove(normalized)
         preferences.hiddenWorkspaces.insert(normalized)
         savePreferences()
         rebuildGroupedSessions()
@@ -601,6 +802,9 @@ final class SessionStore {
         if preferences.collapsedWorkspacePaths.remove(oldNorm) != nil {
             preferences.collapsedWorkspacePaths.insert(newNorm)
         }
+        if preferences.privateWorkspacePaths.remove(oldNorm) != nil {
+            preferences.privateWorkspacePaths.insert(newNorm)
+        }
 
         for idx in pendingSessions.indices where pendingSessions[idx].workspacePath == oldNorm {
             pendingSessions[idx].workspacePath = newNorm
@@ -622,6 +826,7 @@ final class SessionStore {
 
         for session in folderSessions {
             deletedIdsSet.insert(session.id)
+            preferences.privateSessionIds.remove(session.id)
             if session.id.hasPrefix("pending-") {
                 pendingSessions.removeAll(where: { $0.id == session.id })
                 pendingBaselines.removeValue(forKey: session.id)
@@ -640,11 +845,13 @@ final class SessionStore {
 
         preferences.customWorkspaces.removeAll(where: { $0 == normalized })
         preferences.collapsedWorkspacePaths.remove(normalized)
+        preferences.privateWorkspacePaths.remove(normalized)
         preferences.hiddenWorkspaces.insert(normalized)
 
         let aliasedSources = preferences.workspacePathAliases.compactMap { ($0.value == normalized) ? $0.key : nil }
         for source in aliasedSources {
             preferences.hiddenWorkspaces.insert(source)
+            preferences.privateWorkspacePaths.remove(source)
             preferences.workspacePathAliases.removeValue(forKey: source)
         }
         preferences.workspacePathAliases.removeValue(forKey: normalized)

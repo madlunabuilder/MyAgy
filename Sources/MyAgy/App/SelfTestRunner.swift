@@ -1006,6 +1006,186 @@ enum SelfTestRunner {
             return 1
         }
 
+        // 8. Test Privacy Mode (Global / Workspace / Archive Folder / Session + Inheritance + Lifecycle Migration)
+        let privacyDir = baseTemp.appendingPathComponent("privacy-data", isDirectory: true)
+        let privStore = SessionStore(dataDirectoryOverride: privacyDir.path, agyDirectoryOverride: agyDir.path)
+        privStore.load()
+
+        let wsAlphaPath = "/tmp/proj-alpha"
+        let wsBetaPath = "/tmp/proj-beta"
+        privStore.addCustomWorkspace(path: wsBetaPath)
+        let betaPending = privStore.createNewAgySession(workspacePath: wsBetaPath, title: "Beta 任务")
+        let alphaSessionId = "11111111-1111-1111-1111-111111111111"
+        let defaultSessionId = "22222222-2222-2222-2222-222222222222"
+
+        guard SessionStore.privacyMask == "******",
+              let alphaSession = privStore.session(withId: alphaSessionId),
+              let defaultSession = privStore.session(withId: defaultSessionId),
+              let betaSession = privStore.session(withId: betaPending.id),
+              let privFolder = privStore.createArchiveFolder(name: "机密归档") else {
+            fputs("FAIL: privacy test fixture setup failed\n", stderr)
+            return 1
+        }
+
+        // 8a. Global privacy toggle & persistence
+        guard !privStore.isGlobalPrivacyEnabled,
+              !privStore.isAccountPrivate(),
+              !privStore.isWorkspacePrivate(wsAlphaPath),
+              !privStore.isArchiveFolderPrivate(privFolder.id),
+              !privStore.isSessionPrivate(alphaSession),
+              !privStore.isSessionPrivate(defaultSession) else {
+            fputs("FAIL: privacy mode should default to off\n", stderr)
+            return 1
+        }
+
+        privStore.toggleGlobalPrivacy()
+        guard privStore.isGlobalPrivacyEnabled,
+              privStore.isAccountPrivate(),
+              privStore.isWorkspacePrivate(wsAlphaPath),
+              privStore.isWorkspacePrivate(wsBetaPath),
+              privStore.isArchiveFolderPrivate(privFolder.id),
+              privStore.isSessionPrivate(alphaSession),
+              privStore.isSessionPrivate(defaultSession),
+              privStore.isSessionPrivate(betaSession) else {
+            fputs("FAIL: global privacy did not mask all entities\n", stderr)
+            return 1
+        }
+        privStore.flushPendingWrites()
+
+        let privReloaded1 = SessionStore(dataDirectoryOverride: privacyDir.path, agyDirectoryOverride: agyDir.path)
+        privReloaded1.load()
+        guard privReloaded1.isGlobalPrivacyEnabled,
+              privReloaded1.isAccountPrivate(),
+              privReloaded1.isWorkspacePrivate(wsAlphaPath) else {
+            fputs("FAIL: global privacy did not persist across reload\n", stderr)
+            return 1
+        }
+
+        privStore.toggleGlobalPrivacy()
+        guard !privStore.isGlobalPrivacyEnabled,
+              !privStore.isAccountPrivate(),
+              !privStore.isWorkspacePrivate(wsAlphaPath),
+              !privStore.isSessionPrivate(alphaSession) else {
+            fputs("FAIL: disabling global privacy did not restore visibility\n", stderr)
+            return 1
+        }
+
+        // 8b. Three-layer independent stacking (local flags preserved across global on -> off)
+        privStore.toggleWorkspacePrivacy(path: wsAlphaPath)
+        privStore.toggleSessionPrivacy(id: defaultSessionId)
+        guard privStore.isWorkspaceExplicitlyPrivate(wsAlphaPath),
+              privStore.isSessionExplicitlyPrivate(defaultSessionId) else {
+            fputs("FAIL: local privacy flags were not set\n", stderr)
+            return 1
+        }
+        privStore.setGlobalPrivacyEnabled(true)
+        guard privStore.isWorkspacePrivate(wsBetaPath),
+              privStore.isSessionPrivate(betaSession) else {
+            fputs("FAIL: global privacy should mask non-local items while enabled\n", stderr)
+            return 1
+        }
+        privStore.setGlobalPrivacyEnabled(false)
+        guard privStore.isWorkspaceExplicitlyPrivate(wsAlphaPath),
+              privStore.isWorkspacePrivate(wsAlphaPath),
+              privStore.isSessionExplicitlyPrivate(defaultSessionId),
+              privStore.isSessionPrivate(defaultSession),
+              !privStore.isWorkspacePrivate(wsBetaPath),
+              !privStore.isSessionPrivate(betaSession) else {
+            fputs("FAIL: local privacy flags did not survive global privacy on->off cycle\n", stderr)
+            return 1
+        }
+
+        // 8c. Parent-child inheritance rules
+        // Workspace privacy -> child session inherits .workspace; other workspace & sibling unaffected
+        guard privStore.isSessionPrivate(alphaSession),
+              privStore.sessionInheritedPrivacyReason(alphaSession) == .workspace,
+              !privStore.isSessionExplicitlyPrivate(alphaSessionId),
+              !privStore.isWorkspacePrivate(wsBetaPath),
+              !privStore.isSessionPrivate(betaSession) else {
+            fputs("FAIL: workspace privacy inheritance mismatch\n", stderr)
+            return 1
+        }
+
+        // Single session privacy -> only that session is private; parent workspace & sibling in same workspace unaffected
+        let betaPending2 = privStore.createNewAgySession(workspacePath: wsBetaPath, title: "Beta 公开任务")
+        privStore.toggleSessionPrivacy(id: betaPending.id)
+        guard let beta1Now = privStore.session(withId: betaPending.id),
+              let beta2Now = privStore.session(withId: betaPending2.id),
+              privStore.isSessionPrivate(beta1Now),
+              privStore.sessionInheritedPrivacyReason(beta1Now) == nil,
+              !privStore.isWorkspacePrivate(wsBetaPath),
+              !privStore.isSessionPrivate(beta2Now) else {
+            fputs("FAIL: single session privacy isolation mismatch\n", stderr)
+            return 1
+        }
+
+        // Archive folder privacy -> folder + sessions inside inherit .archiveFolder; unfiled archived session unaffected
+        let arcPendingInFolder = privStore.createNewAgySession(workspacePath: nil, title: "归档内会话")
+        let arcPendingUnfiled = privStore.createNewAgySession(workspacePath: nil, title: "未分类归档会话")
+        privStore.archiveSession(id: arcPendingInFolder.id, folderId: privFolder.id)
+        privStore.archiveSession(id: arcPendingUnfiled.id, folderId: nil)
+        privStore.toggleArchiveFolderPrivacy(folderId: privFolder.id)
+        guard let inFolderItem = privStore.session(withId: arcPendingInFolder.id),
+              let unfiledItem = privStore.session(withId: arcPendingUnfiled.id),
+              privStore.isArchiveFolderPrivate(privFolder.id),
+              privStore.isSessionPrivate(inFolderItem),
+              privStore.sessionInheritedPrivacyReason(inFolderItem) == .archiveFolder,
+              !privStore.isSessionPrivate(unfiledItem) else {
+            fputs("FAIL: archive folder privacy inheritance mismatch\n", stderr)
+            return 1
+        }
+
+        // 8d. Lifecycle migration & cleanup
+        // 1) Delete private archive folder -> cleans privateArchiveFolderIds & unmasks moved session (unless explicitly private)
+        privStore.deleteArchiveFolder(id: privFolder.id)
+        guard !privStore.privateArchiveFolderIds.contains(privFolder.id),
+              let unfiledAfterDelete = privStore.session(withId: arcPendingInFolder.id),
+              !privStore.isSessionPrivate(unfiledAfterDelete) else {
+            fputs("FAIL: deleteArchiveFolder did not clean archive folder privacy\n", stderr)
+            return 1
+        }
+
+        // 2) Pending session marked private -> adopts real conversation ID -> privacy migrates
+        let pendingForAdopt = privStore.createNewAgySession(workspacePath: wsBetaPath, title: "待绑定隐私会话")
+        privStore.toggleSessionPrivacy(id: pendingForAdopt.id)
+        privStore.toggleWorkspacePrivacy(path: wsAlphaPath) // turn off wsAlpha so alphaSession privacy is tested via explicit ID
+        guard privStore.adoptPendingSession(pendingId: pendingForAdopt.id, conversationId: alphaSessionId),
+              !privStore.isSessionExplicitlyPrivate(pendingForAdopt.id),
+              privStore.isSessionExplicitlyPrivate(alphaSessionId),
+              let adoptedAlpha = privStore.session(withId: alphaSessionId),
+              privStore.isSessionPrivate(adoptedAlpha) else {
+            fputs("FAIL: adoptPendingSession did not migrate session privacy\n", stderr)
+            return 1
+        }
+
+        // 3) Workspace rename migrates privateWorkspacePaths & persists across reload
+        privStore.toggleWorkspacePrivacy(path: wsAlphaPath)
+        guard privStore.isWorkspaceExplicitlyPrivate(wsAlphaPath) else {
+            fputs("FAIL: expected wsAlphaPath to be explicitly private before rename\n", stderr)
+            return 1
+        }
+        let wsAlphaRenamed = "/tmp/proj-alpha-priv-renamed"
+        privStore.handleWorkspaceRenamed(from: wsAlphaPath, to: wsAlphaRenamed)
+        privStore.flushPendingWrites()
+        let privReloaded2 = SessionStore(dataDirectoryOverride: privacyDir.path, agyDirectoryOverride: agyDir.path)
+        privReloaded2.load()
+        guard !privReloaded2.isWorkspaceExplicitlyPrivate(wsAlphaPath),
+              privReloaded2.isWorkspaceExplicitlyPrivate(wsAlphaRenamed),
+              privReloaded2.isWorkspacePrivate(wsAlphaRenamed),
+              privReloaded2.isSessionExplicitlyPrivate(alphaSessionId) else {
+            fputs("FAIL: workspace rename did not migrate and persist privateWorkspacePaths\n", stderr)
+            return 1
+        }
+
+        // 4) Deleting session & removing workspace cleans privacy sets
+        privReloaded2.markDeleted(id: alphaSessionId)
+        privReloaded2.removeCustomWorkspace(path: wsAlphaRenamed)
+        guard !privReloaded2.isSessionExplicitlyPrivate(alphaSessionId),
+              !privReloaded2.isWorkspaceExplicitlyPrivate(wsAlphaRenamed) else {
+            fputs("FAIL: markDeleted/removeCustomWorkspace did not clean privacy flags\n", stderr)
+            return 1
+        }
+
         print("SELF_TEST_PASSED")
         return 0
     }

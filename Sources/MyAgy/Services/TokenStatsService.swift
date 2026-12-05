@@ -537,6 +537,25 @@ final class TokenMetricsStore: ObservableObject {
 
     var liveStateFilePath: String { livePath }
 
+    func updateDisplayedSessionTitle(_ title: String?) {
+        selectedSessionTitle = title
+        let resolved: String
+        if let title, !title.isEmpty {
+            resolved = title
+        } else {
+            let live = readCachedJSONDict(at: livePath)
+            let liveTitle = (live["conversation_title"] as? String) ?? ""
+            resolved = liveTitle.isEmpty ? "当前会话" : liveTitle
+        }
+        if var curSnap = snapshotsByScope[.currentSession], curSnap.sessionTitle != resolved {
+            curSnap.sessionTitle = resolved
+            snapshotsByScope[.currentSession] = curSnap
+        }
+        if scope == .currentSession && snapshot.sessionTitle != resolved {
+            snapshot.sessionTitle = resolved
+        }
+    }
+
     func updateLiveSpeedOnly() {
         let live = readJSONDict(at: livePath)
         applyLiveState(live)

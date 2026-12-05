@@ -44,6 +44,8 @@ final class RightInspectorState: ObservableObject {
     @Published var currentWorkspacePath: String? = nil
     @Published var currentWorkspaceName: String? = nil
     @Published var knownWorkspaces: [ToolboxWorkspaceOption] = []
+    @Published var isGlobalPrivacyEnabled: Bool = false
+    @Published var privateWorkspacePaths: Set<String> = []
     @Published var presetMode: String = "custom"
     @Published var selectedThemeId: ThemeID = .claudeCode
     @Published var terminalFontSize: Int = 13

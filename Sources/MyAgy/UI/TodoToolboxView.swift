@@ -5,12 +5,27 @@ struct TodoToolboxView: View {
     let currentWorkspacePath: String?
     let currentWorkspaceName: String?
     let knownWorkspaces: [ToolboxWorkspaceOption]
+    let isGlobalPrivacyEnabled: Bool
+    let privateWorkspacePaths: Set<String>
 
     @State private var editingId: String? = nil
     @State private var editingText: String = ""
 
     private var normalizedCurrentPath: String? {
         TodoStore.normalizeWorkspacePath(currentWorkspacePath)
+    }
+
+    private func isWorkspacePathPrivate(_ path: String) -> Bool {
+        if isGlobalPrivacyEnabled { return true }
+        guard let normalized = TodoStore.normalizeWorkspacePath(path) else { return false }
+        return privateWorkspacePaths.contains(normalized)
+    }
+
+    private func displayWorkspaceName(for path: String) -> String {
+        if isWorkspacePathPrivate(path) {
+            return SessionStore.privacyMask
+        }
+        return URL(fileURLWithPath: path).lastPathComponent
     }
 
     private var effectiveAssignPath: String? {
@@ -24,14 +39,20 @@ struct TodoToolboxView: View {
         var map: [String: String] = [:]
         for opt in knownWorkspaces {
             if let norm = TodoStore.normalizeWorkspacePath(opt.path) {
-                map[norm] = opt.name
+                map[norm] = isWorkspacePathPrivate(norm) ? SessionStore.privacyMask : opt.name
             }
         }
         for path in store.distinctWorkspacePaths() where map[path] == nil {
-            map[path] = URL(fileURLWithPath: path).lastPathComponent
+            map[path] = displayWorkspaceName(for: path)
         }
         return map.map { ToolboxWorkspaceOption(path: $0.key, name: $0.value) }
-            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            .sorted {
+                let lhsName = URL(fileURLWithPath: $0.path).lastPathComponent
+                let rhsName = URL(fileURLWithPath: $1.path).lastPathComponent
+                let cmp = lhsName.localizedCaseInsensitiveCompare(rhsName)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return $0.path < $1.path
+            }
     }
 
     var body: some View {
@@ -96,7 +117,7 @@ struct TodoToolboxView: View {
     private var workspaceFilterMenu: some View {
         let selectedWorkspaceLabel: String = {
             if case .workspace(let path) = store.activeFilter {
-                return URL(fileURLWithPath: path).lastPathComponent
+                return displayWorkspaceName(for: path)
             }
             return "按工作区"
         }()
@@ -348,7 +369,7 @@ struct TodoToolboxView: View {
     private func todoMetaLine(_ item: TodoItem) -> some View {
         let scopeLabel: String = {
             if let ws = item.workspacePath {
-                return URL(fileURLWithPath: ws).lastPathComponent
+                return displayWorkspaceName(for: ws)
             }
             return "全局"
         }()

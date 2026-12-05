@@ -225,7 +225,8 @@ final class TerminalWorkspaceViewController: NSViewController {
         terminalView: LocalProcessTerminalView?,
         runtimeState: SessionRuntimeState,
         allMountedViews: [LocalProcessTerminalView],
-        totalDiscoveredCount: Int
+        totalDiscoveredCount: Int,
+        isPrivate: Bool = false
     ) {
         self.currentSession = session
         self.totalDiscoveredCount = totalDiscoveredCount
@@ -246,8 +247,8 @@ final class TerminalWorkspaceViewController: NSViewController {
             return
         }
 
-        titleLabel.stringValue = session.title
-        titleLabel.toolTip = session.effectiveWorkingDirectory
+        titleLabel.stringValue = isPrivate ? SessionStore.privacyMask : session.title
+        titleLabel.toolTip = isPrivate ? SessionStore.privacyMask : session.effectiveWorkingDirectory
 
         if let terminalView {
             if terminalView.superview !== terminalContainer {
@@ -293,7 +294,7 @@ final class TerminalWorkspaceViewController: NSViewController {
             }
         } else {
             placeholderTitle.stringValue = "当前会话已休眠，后台内存已释放"
-            placeholderSubtitle.stringValue = session.displayPath
+            placeholderSubtitle.stringValue = isPrivate ? SessionStore.privacyMask : session.displayPath
             placeholderActionButton.title = "恢复此会话"
             placeholderActionButton.isHidden = false
             placeholderView.isHidden = false

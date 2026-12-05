@@ -97,7 +97,9 @@ struct ToolboxInspectorView: View {
                     store: container.todoStore,
                     currentWorkspacePath: state.currentWorkspacePath,
                     currentWorkspaceName: state.currentWorkspaceName,
-                    knownWorkspaces: state.knownWorkspaces
+                    knownWorkspaces: state.knownWorkspaces,
+                    isGlobalPrivacyEnabled: state.isGlobalPrivacyEnabled,
+                    privateWorkspacePaths: state.privateWorkspacePaths
                 )
             case .pomodoro:
                 PomodoroToolboxView(store: container.pomodoroStore)

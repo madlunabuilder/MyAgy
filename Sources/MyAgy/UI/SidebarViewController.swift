@@ -24,6 +24,10 @@ protocol SidebarViewControllerDelegate: AnyObject {
     func sidebarDidChangeArchiveCardCollapsed(_ collapsed: Bool)
     func sidebarDidRequestToggleInspector(_ tab: RightInspectorTab)
     func sidebarDidRequestRefreshSessions()
+    func sidebarDidToggleGlobalPrivacy()
+    func sidebarDidToggleWorkspacePrivacy(_ path: String)
+    func sidebarDidToggleArchiveFolderPrivacy(_ folderId: String)
+    func sidebarDidToggleSessionPrivacy(_ id: String)
 }
 
 final class SidebarViewController: NSViewController,
@@ -44,8 +48,7 @@ final class SidebarViewController: NSViewController,
 
     // Section 1: Account + Token & Theme buttons (open right inspector panel)
     private let accountRowView = NSView()
-    private let accountAvatarView = NSView()
-    private let accountAvatarLabel = NSTextField(labelWithString: "?")
+    private let accountAvatarView = AccountAvatarView()
     private let accountNameLabel = NSTextField(labelWithString: "未检测到账户")
     private let accountSubtitleLabel = NSTextField(labelWithString: "Antigravity CLI")
     private let accountDivider = NSView()
@@ -120,6 +123,9 @@ final class SidebarViewController: NSViewController,
     private var archiveFolderGroups: [ArchiveFolderGroup] = []
     private var unfiledArchivedSessions: [SessionItem] = []
     private var selectedSessionId: String?
+    private var privacyState: PrivacyState = PrivacyState()
+    private var rawAccountName: String = ""
+    private var rawCLIVersionLabel: String = "Antigravity CLI"
     private var activityProvider: (String) -> SessionActivity = { _ in .hibernated }
 
     private var workspaceNodes: [WorkspaceOutlineItem] = []
@@ -175,8 +181,7 @@ final class SidebarViewController: NSViewController,
         defaultWorkspaceCard.applyTheme(theme)
         archiveCard.applyTheme(theme)
 
-        accountAvatarView.layer?.backgroundColor = theme.accentColor.cgColor
-        accountAvatarLabel.textColor = .white
+        accountAvatarView.applyTheme(theme)
         accountNameLabel.textColor = theme.primaryText
         accountSubtitleLabel.textColor = theme.secondaryText
         accountDivider.layer?.backgroundColor = theme.borderColor.cgColor
@@ -230,7 +235,7 @@ final class SidebarViewController: NSViewController,
     }
 
     private func applyFonts() {
-        accountAvatarLabel.font = AppFonts.ui(11, weight: .bold)
+        accountAvatarView.applyTheme(currentTheme)
         accountNameLabel.font = AppFonts.ui(12.5, weight: .semibold)
         accountSubtitleLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
         workspacesHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
@@ -246,25 +251,38 @@ final class SidebarViewController: NSViewController,
     func updateAccount(name: String?, cliVersion: String? = nil) {
         let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let versionLabel = AccountService.formatCLIVersionLabel(cliVersion)
-        let sig = "\(trimmed)|\(versionLabel)"
+        let isPrivate = privacyState.isAccountPrivate()
+        let sig = "\(trimmed)|\(versionLabel)|\(isPrivate)"
         guard sig != lastAccountSignature else { return }
+        rawAccountName = trimmed
+        rawCLIVersionLabel = versionLabel
+        refreshAccountRow()
+    }
+
+    private func refreshAccountRow() {
+        let isPrivate = privacyState.isAccountPrivate()
+        let sig = "\(rawAccountName)|\(rawCLIVersionLabel)|\(isPrivate)"
         lastAccountSignature = sig
 
-        if trimmed.isEmpty {
+        let initial = rawAccountName.first.map { String($0).uppercased() } ?? "?"
+        accountAvatarView.configure(initialLetter: initial, isPrivacyMode: isPrivate, theme: currentTheme)
+
+        if isPrivate {
+            accountNameLabel.stringValue = SessionStore.privacyMask
+            accountNameLabel.toolTip = SessionStore.privacyMask
+            accountRowView.toolTip = "\(SessionStore.privacyMask)\n\(rawCLIVersionLabel)"
+        } else if rawAccountName.isEmpty {
             accountNameLabel.stringValue = "未检测到账户"
             accountNameLabel.toolTip = "未检测到账户"
-            accountAvatarLabel.stringValue = "?"
+            accountRowView.toolTip = "未检测到账户\n\(rawCLIVersionLabel)"
         } else {
-            accountNameLabel.stringValue = trimmed
-            accountNameLabel.toolTip = trimmed
-            let initial = trimmed.first.map { String($0).uppercased() } ?? "A"
-            accountAvatarLabel.stringValue = initial
+            accountNameLabel.stringValue = rawAccountName
+            accountNameLabel.toolTip = rawAccountName
+            accountRowView.toolTip = "\(rawAccountName)\n\(rawCLIVersionLabel)"
         }
 
-        accountSubtitleLabel.stringValue = versionLabel
-        accountSubtitleLabel.toolTip = versionLabel
-        let accountSummary = trimmed.isEmpty ? "未检测到账户" : trimmed
-        accountRowView.toolTip = "\(accountSummary)\n\(versionLabel)"
+        accountSubtitleLabel.stringValue = rawCLIVersionLabel
+        accountSubtitleLabel.toolTip = rawCLIVersionLabel
     }
 
     func updateInspectorButtons(
@@ -294,15 +312,22 @@ final class SidebarViewController: NSViewController,
         archiveFolders: [ArchiveFolderGroup],
         unfiledArchivedSessions: [SessionItem],
         selectedSessionId: String?,
+        privacyState: PrivacyState,
         activityProvider: @escaping (String) -> SessionActivity
     ) {
         let selectionChanged = (self.selectedSessionId != selectedSessionId)
+        let privacyChanged = (self.privacyState != privacyState)
         self.workspaceGroups = workspaceGroups
         self.defaultSessions = defaultSessions
         self.archiveFolderGroups = archiveFolders
         self.unfiledArchivedSessions = unfiledArchivedSessions
         self.selectedSessionId = selectedSessionId
+        self.privacyState = privacyState
         self.activityProvider = activityProvider
+
+        if privacyChanged {
+            refreshAccountRow()
+        }
 
         let nextWorkspaceKey = workspaceStructureKey(workspaceGroups)
         let nextDefaultKey = defaultSessions.map(\.id)
@@ -318,7 +343,7 @@ final class SidebarViewController: NSViewController,
         outlineEmptyLabel.isHidden = !workspaceNodes.isEmpty
 
         if isDefaultCollapsed {
-            if nextDefaultKey != lastDefaultStructureKey {
+            if nextDefaultKey != lastDefaultStructureKey || privacyChanged {
                 lastDefaultStructureKey = nextDefaultKey
                 defaultTableNeedsReload = true
             }
@@ -333,7 +358,7 @@ final class SidebarViewController: NSViewController,
 
         rebuildArchiveOutlineNodes()
         if isArchiveCollapsed {
-            if nextArchiveKey != lastArchiveStructureKey {
+            if nextArchiveKey != lastArchiveStructureKey || privacyChanged {
                 lastArchiveStructureKey = nextArchiveKey
                 archiveOutlineNeedsReload = true
             }
@@ -404,13 +429,21 @@ final class SidebarViewController: NSViewController,
                   let cellView = rowView.view(atColumn: 0) else { return }
             if let groupNode = item as? WorkspaceOutlineItem,
                let groupCell = cellView as? WorkspaceGroupCellView {
-                groupCell.configure(group: groupNode.group, theme: self.currentTheme) { [weak self] path in
+                let isPrivate = self.privacyState.isWorkspacePrivate(groupNode.group.path)
+                groupCell.configure(group: groupNode.group, theme: self.currentTheme, isPrivate: isPrivate) { [weak self] path in
                     self?.delegate?.sidebarDidRequestNewSession(workspacePath: path)
                 }
             } else if let sessionNode = item as? SessionOutlineItem,
                       let sessionCell = cellView as? SessionItemCellView {
                 let activity = self.activityProvider(sessionNode.session.id)
-                sessionCell.configure(session: sessionNode.session, activity: activity, theme: self.currentTheme, now: now)
+                let isPrivate = self.privacyState.isSessionPrivate(sessionNode.session)
+                sessionCell.configure(
+                    session: sessionNode.session,
+                    activity: activity,
+                    theme: self.currentTheme,
+                    isPrivate: isPrivate,
+                    now: now
+                )
             }
         }
     }
@@ -421,7 +454,8 @@ final class SidebarViewController: NSViewController,
                   let sessionCell = rowView.view(atColumn: 0) as? SessionItemCellView else { return }
             let session = self.defaultSessions[row]
             let activity = self.activityProvider(session.id)
-            sessionCell.configure(session: session, activity: activity, theme: self.currentTheme, now: now)
+            let isPrivate = self.privacyState.isSessionPrivate(session)
+            sessionCell.configure(session: session, activity: activity, theme: self.currentTheme, isPrivate: isPrivate, now: now)
         }
     }
 
@@ -431,12 +465,21 @@ final class SidebarViewController: NSViewController,
                   let cellView = rowView.view(atColumn: 0) else { return }
             if let folderNode = item as? ArchiveFolderOutlineItem,
                let folderCell = cellView as? ArchiveFolderCellView {
-                folderCell.configure(group: folderNode.group, theme: self.currentTheme)
+                let isPrivate = self.privacyState.isArchiveFolderPrivate(folderNode.group.folder.id)
+                folderCell.configure(group: folderNode.group, theme: self.currentTheme, isPrivate: isPrivate)
             } else if let sessionNode = item as? SessionOutlineItem,
                       let sessionCell = cellView as? SessionItemCellView {
                 let session = sessionNode.session
                 let activity = self.activityProvider(session.id)
-                sessionCell.configure(session: session, activity: activity, theme: self.currentTheme, origin: session.displayPath, now: now)
+                let isPrivate = self.privacyState.isSessionPrivate(session)
+                sessionCell.configure(
+                    session: session,
+                    activity: activity,
+                    theme: self.currentTheme,
+                    isPrivate: isPrivate,
+                    origin: session.displayPath,
+                    now: now
+                )
             }
         }
     }
@@ -588,16 +631,9 @@ final class SidebarViewController: NSViewController,
         accountRowView.translatesAutoresizingMaskIntoConstraints = false
 
         accountAvatarView.translatesAutoresizingMaskIntoConstraints = false
-        accountAvatarView.wantsLayer = true
-        accountAvatarView.layer?.cornerRadius = 11
-        accountAvatarView.layer?.masksToBounds = true
-
-        accountAvatarLabel.translatesAutoresizingMaskIntoConstraints = false
-        accountAvatarLabel.font = AppFonts.ui(11, weight: .bold)
-        accountAvatarLabel.alignment = .center
-        accountAvatarLabel.textColor = .white
-
-        accountAvatarView.addSubview(accountAvatarLabel)
+        accountAvatarView.onTap = { [weak self] in
+            self?.delegate?.sidebarDidToggleGlobalPrivacy()
+        }
 
         accountNameLabel.translatesAutoresizingMaskIntoConstraints = false
         accountNameLabel.font = AppFonts.ui(12.5, weight: .semibold)
@@ -654,9 +690,6 @@ final class SidebarViewController: NSViewController,
             accountAvatarView.centerYAnchor.constraint(equalTo: accountRowView.centerYAnchor),
             accountAvatarView.widthAnchor.constraint(equalToConstant: 22),
             accountAvatarView.heightAnchor.constraint(equalToConstant: 22),
-
-            accountAvatarLabel.centerXAnchor.constraint(equalTo: accountAvatarView.centerXAnchor),
-            accountAvatarLabel.centerYAnchor.constraint(equalTo: accountAvatarView.centerYAnchor),
 
             accountNameLabel.leadingAnchor.constraint(equalTo: accountAvatarView.trailingAnchor, constant: 8),
             accountNameLabel.trailingAnchor.constraint(lessThanOrEqualTo: accountRowView.trailingAnchor, constant: -10),
@@ -1342,7 +1375,11 @@ final class SidebarViewController: NSViewController,
                     v.identifier = identifier
                     return v
                 }()
-                cell.configure(group: folderNode.group, theme: currentTheme)
+                cell.configure(
+                    group: folderNode.group,
+                    theme: currentTheme,
+                    isPrivate: privacyState.isArchiveFolderPrivate(folderNode.group.folder.id)
+                )
                 return cell
             }
 
@@ -1355,7 +1392,14 @@ final class SidebarViewController: NSViewController,
                     return v
                 }()
                 let activity = activityProvider(session.id)
-                cell.configure(session: session, activity: activity, theme: currentTheme, origin: session.displayPath)
+                let isPrivate = privacyState.isSessionPrivate(session)
+                cell.configure(
+                    session: session,
+                    activity: activity,
+                    theme: currentTheme,
+                    isPrivate: isPrivate,
+                    origin: session.displayPath
+                )
                 return cell
             }
 
@@ -1369,7 +1413,8 @@ final class SidebarViewController: NSViewController,
                 v.identifier = identifier
                 return v
             }()
-            cell.configure(group: groupNode.group, theme: currentTheme) { [weak self] path in
+            let isPrivate = privacyState.isWorkspacePrivate(groupNode.group.path)
+            cell.configure(group: groupNode.group, theme: currentTheme, isPrivate: isPrivate) { [weak self] path in
                 self?.delegate?.sidebarDidRequestNewSession(workspacePath: path)
             }
             return cell
@@ -1384,7 +1429,8 @@ final class SidebarViewController: NSViewController,
                 return v
             }()
             let activity = activityProvider(session.id)
-            cell.configure(session: session, activity: activity, theme: currentTheme)
+            let isPrivate = privacyState.isSessionPrivate(session)
+            cell.configure(session: session, activity: activity, theme: currentTheme, isPrivate: isPrivate)
             return cell
         }
 
@@ -1490,7 +1536,8 @@ final class SidebarViewController: NSViewController,
             return v
         }()
         let activity = activityProvider(session.id)
-        cell.configure(session: session, activity: activity, theme: currentTheme)
+        let isPrivate = privacyState.isSessionPrivate(session)
+        cell.configure(session: session, activity: activity, theme: currentTheme, isPrivate: isPrivate)
         return cell
     }
 
@@ -1564,6 +1611,15 @@ final class SidebarViewController: NSViewController,
 
         menu.addItem(NSMenuItem.separator())
 
+        let isWorkspacePrivate = privacyState.isWorkspaceExplicitlyPrivate(group.path)
+        let privacyItem = menu.addItem(
+            withTitle: isWorkspacePrivate ? "取消隐私模式" : "隐私模式",
+            action: #selector(handleCtxToggleWorkspacePrivacy),
+            keyEquivalent: ""
+        )
+        privacyItem.target = self
+        privacyItem.isEnabled = true
+
         let renameItem = menu.addItem(withTitle: "更改名称…", action: #selector(handleCtxRenameWorkspace), keyEquivalent: "")
         renameItem.target = self
         renameItem.isEnabled = exists && !isProtected
@@ -1583,6 +1639,13 @@ final class SidebarViewController: NSViewController,
 
     private func buildArchiveFolderMenu(_ menu: NSMenu, group: ArchiveFolderGroup) {
         menu.autoenablesItems = true
+        let isFolderPrivate = privacyState.isArchiveFolderExplicitlyPrivate(group.folder.id)
+        menu.addItem(
+            withTitle: isFolderPrivate ? "取消隐私模式" : "隐私模式",
+            action: #selector(handleCtxToggleArchiveFolderPrivacy),
+            keyEquivalent: ""
+        ).target = self
+        menu.addItem(NSMenuItem.separator())
         menu.addItem(withTitle: "重命名文件夹…", action: #selector(handleCtxRenameArchiveFolder), keyEquivalent: "").target = self
         menu.addItem(withTitle: "删除文件夹…", action: #selector(handleCtxDeleteArchiveFolder), keyEquivalent: "").target = self
         menu.addItem(NSMenuItem.separator())
@@ -1598,6 +1661,23 @@ final class SidebarViewController: NSViewController,
 
         let pinItem = menu.addItem(withTitle: session.isPinned ? "取消置顶" : "置顶", action: #selector(handleCtxTogglePin), keyEquivalent: "")
         pinItem.target = self
+
+        if let inheritedReason = privacyState.sessionInheritedPrivacyReason(session) {
+            let reasonTitle: String = (inheritedReason == .workspace)
+                ? "所属工作区已启用隐私模式"
+                : "所属文件夹已启用隐私模式"
+            let privacyItem = menu.addItem(withTitle: reasonTitle, action: nil, keyEquivalent: "")
+            privacyItem.isEnabled = false
+        } else {
+            let isSessionPrivate = privacyState.isSessionExplicitlyPrivate(session.id)
+            let privacyItem = menu.addItem(
+                withTitle: isSessionPrivate ? "取消隐私模式" : "隐私模式",
+                action: #selector(handleCtxToggleSessionPrivacy),
+                keyEquivalent: ""
+            )
+            privacyItem.target = self
+            privacyItem.isEnabled = true
+        }
 
         let hibernateItem = menu.addItem(withTitle: "休眠", action: #selector(handleCtxHibernate), keyEquivalent: "")
         hibernateItem.target = self
@@ -1625,7 +1705,10 @@ final class SidebarViewController: NSViewController,
                 sub.addItem(NSMenuItem.separator())
 
                 for group in archiveFolderGroups {
-                    let fItem = sub.addItem(withTitle: group.folder.name, action: #selector(handleCtxArchiveToFolder(_:)), keyEquivalent: "")
+                    let folderTitle = privacyState.isArchiveFolderPrivate(group.folder.id)
+                        ? SessionStore.privacyMask
+                        : group.folder.name
+                    let fItem = sub.addItem(withTitle: folderTitle, action: #selector(handleCtxArchiveToFolder(_:)), keyEquivalent: "")
                     fItem.target = self
                     fItem.representedObject = group.folder.id
                 }
@@ -1654,7 +1737,10 @@ final class SidebarViewController: NSViewController,
 
             for group in archiveFolderGroups {
                 let isCurrent = (currentFolderId == group.folder.id)
-                let fItem = sub.addItem(withTitle: group.folder.name, action: #selector(handleCtxArchiveToFolder(_:)), keyEquivalent: "")
+                let folderTitle = privacyState.isArchiveFolderPrivate(group.folder.id)
+                    ? SessionStore.privacyMask
+                    : group.folder.name
+                let fItem = sub.addItem(withTitle: folderTitle, action: #selector(handleCtxArchiveToFolder(_:)), keyEquivalent: "")
                 fItem.target = self
                 fItem.representedObject = group.folder.id
                 fItem.state = isCurrent ? .on : .off
@@ -1813,9 +1899,210 @@ final class SidebarViewController: NSViewController,
             delegate?.sidebarDidRequestDeleteArchiveFolder(group.folder.id)
         }
     }
+
+    @objc private func handleCtxToggleWorkspacePrivacy() {
+        if case .workspace(let group) = contextTarget {
+            delegate?.sidebarDidToggleWorkspacePrivacy(group.path)
+        }
+    }
+
+    @objc private func handleCtxToggleArchiveFolderPrivacy() {
+        if case .archiveFolder(let group) = contextTarget {
+            delegate?.sidebarDidToggleArchiveFolderPrivacy(group.folder.id)
+        }
+    }
+
+    @objc private func handleCtxToggleSessionPrivacy() {
+        if case .session(let session) = contextTarget {
+            delegate?.sidebarDidToggleSessionPrivacy(session.id)
+        }
+    }
 }
 
 // MARK: - Helper Views & Outline Items
+
+private final class AccountAvatarView: NSView {
+    private let initialLabel = NSTextField(labelWithString: "?")
+    private var theme: AppTheme = ThemeID.claudeCode.theme
+    private var isPrivacyMode: Bool = false
+    private var isHovered: Bool = false
+    private var trackingAreaRef: NSTrackingArea?
+
+    var onTap: (() -> Void)?
+
+    override var isFlipped: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 11
+        layer?.masksToBounds = true
+
+        initialLabel.translatesAutoresizingMaskIntoConstraints = false
+        initialLabel.font = AppFonts.ui(11, weight: .bold)
+        initialLabel.alignment = .center
+        initialLabel.textColor = .white
+        addSubview(initialLabel)
+
+        NSLayoutConstraint.activate([
+            initialLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
+            initialLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        toolTip = "点击开启隐私模式"
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onTap?()
+        }
+    }
+
+    func applyTheme(_ theme: AppTheme) {
+        self.theme = theme
+        initialLabel.font = AppFonts.ui(11, weight: .bold)
+        initialLabel.textColor = .white
+        needsDisplay = true
+    }
+
+    func configure(initialLetter: String, isPrivacyMode: Bool, theme: AppTheme) {
+        self.theme = theme
+        self.isPrivacyMode = isPrivacyMode
+        initialLabel.stringValue = initialLetter
+        initialLabel.isHidden = isPrivacyMode
+        toolTip = isPrivacyMode ? "隐私模式已开启，点击关闭" : "点击开启隐私模式"
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = bounds
+        guard rect.width > 0, rect.height > 0 else { return }
+
+        let circlePath = NSBezierPath(ovalIn: rect)
+        if isPrivacyMode {
+            let bgColor = theme.isDark
+                ? NSColor(calibratedRed: 0.08, green: 0.09, blue: 0.11, alpha: 1.0)
+                : NSColor(calibratedRed: 0.12, green: 0.14, blue: 0.17, alpha: 1.0)
+            bgColor.setFill()
+            circlePath.fill()
+
+            let borderRect = rect.insetBy(dx: 0.6, dy: 0.6)
+            let borderPath = NSBezierPath(ovalIn: borderRect)
+            borderPath.lineWidth = isHovered ? 1.3 : 1.0
+            let borderAlpha: CGFloat = isHovered ? 0.55 : (theme.isDark ? 0.30 : 0.20)
+            NSColor.white.withAlphaComponent(borderAlpha).setStroke()
+            borderPath.stroke()
+
+            drawIncognitoSilhouette(in: rect)
+        } else {
+            theme.accentColor.setFill()
+            circlePath.fill()
+
+            if isHovered {
+                NSColor.white.withAlphaComponent(0.16).setFill()
+                circlePath.fill()
+            }
+        }
+    }
+
+    private func drawIncognitoSilhouette(in rect: NSRect) {
+        // Pure vector Chrome-Incognito-inspired silhouette (wide-brimmed fedora + dual circular glasses)
+        // Normalized to a 22x22 coordinate grid so it scales crisply on any backing scale.
+        let sx: CGFloat = rect.width / 22.0
+        let sy: CGFloat = rect.height / 22.0
+        let ox: CGFloat = rect.minX
+        let oy: CGFloat = rect.minY
+        func pt(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
+            NSPoint(x: ox + x * sx, y: oy + y * sy)
+        }
+
+        let ink = NSColor(calibratedRed: 0.95, green: 0.96, blue: 0.98, alpha: 1.0)
+        ink.setFill()
+        ink.setStroke()
+
+        // 1. Fedora crown with subtle center crease
+        let crown = NSBezierPath()
+        crown.move(to: pt(6.8, 9.4))
+        crown.line(to: pt(8.1, 4.7))
+        crown.curve(to: pt(11.0, 5.35), controlPoint1: pt(9.0, 4.55), controlPoint2: pt(10.1, 5.35))
+        crown.curve(to: pt(13.9, 4.7), controlPoint1: pt(11.9, 5.35), controlPoint2: pt(13.0, 4.55))
+        crown.line(to: pt(15.2, 9.4))
+        crown.close()
+        crown.fill()
+
+        // 2. Wide hat brim
+        let brim = NSBezierPath()
+        brim.move(to: pt(4.3, 10.45))
+        brim.line(to: pt(17.7, 10.45))
+        brim.lineWidth = 1.5 * sx
+        brim.lineCapStyle = .round
+        brim.stroke()
+
+        // 3. Dual circular glasses + bridge
+        let r: CGFloat = 2.25
+        let lensLineW: CGFloat = 1.35 * sx
+        let leftRect = NSRect(
+            x: ox + (7.8 - r) * sx,
+            y: oy + (15.0 - r) * sy,
+            width: (r * 2.0) * sx,
+            height: (r * 2.0) * sy
+        )
+        let rightRect = NSRect(
+            x: ox + (14.2 - r) * sx,
+            y: oy + (15.0 - r) * sy,
+            width: (r * 2.0) * sx,
+            height: (r * 2.0) * sy
+        )
+        let leftLens = NSBezierPath(ovalIn: leftRect)
+        leftLens.lineWidth = lensLineW
+        leftLens.stroke()
+
+        let rightLens = NSBezierPath(ovalIn: rightRect)
+        rightLens.lineWidth = lensLineW
+        rightLens.stroke()
+
+        let bridge = NSBezierPath()
+        bridge.move(to: pt(10.0, 14.7))
+        bridge.curve(to: pt(12.0, 14.7), controlPoint1: pt(10.6, 13.85), controlPoint2: pt(11.4, 13.85))
+        bridge.lineWidth = 1.25 * sx
+        bridge.lineCapStyle = .round
+        bridge.stroke()
+    }
+}
 
 private final class SidebarNavButtonView: NSView {
     private let iconView = NSImageView()
@@ -2115,14 +2402,14 @@ private final class WorkspaceGroupCellView: NSTableCellView {
         ])
     }
 
-    func configure(group: WorkspaceGroup, theme: AppTheme, onAdd: @escaping (String) -> Void) {
+    func configure(group: WorkspaceGroup, theme: AppTheme, isPrivate: Bool, onAdd: @escaping (String) -> Void) {
         self.workspacePath = group.path
         self.onAddSession = onAdd
         folderLabel.font = AppFonts.ui(12, weight: .semibold)
         countLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
-        folderLabel.stringValue = "📁 \(group.name)"
+        folderLabel.stringValue = isPrivate ? "📁 \(SessionStore.privacyMask)" : "📁 \(group.name)"
         folderLabel.textColor = theme.primaryText
-        folderLabel.toolTip = group.displayPath
+        folderLabel.toolTip = isPrivate ? SessionStore.privacyMask : group.displayPath
         countLabel.stringValue = "(\(group.sessions.count))"
         countLabel.textColor = theme.secondaryText
         addButton.applyTheme(theme)
@@ -2171,12 +2458,12 @@ private final class ArchiveFolderCellView: NSTableCellView {
         ])
     }
 
-    func configure(group: ArchiveFolderGroup, theme: AppTheme) {
+    func configure(group: ArchiveFolderGroup, theme: AppTheme, isPrivate: Bool) {
         folderLabel.font = AppFonts.ui(12, weight: .semibold)
         countLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
-        folderLabel.stringValue = "🗂 \(group.folder.name)"
+        folderLabel.stringValue = isPrivate ? "🗂 \(SessionStore.privacyMask)" : "🗂 \(group.folder.name)"
         folderLabel.textColor = theme.primaryText
-        folderLabel.toolTip = group.folder.name
+        folderLabel.toolTip = isPrivate ? SessionStore.privacyMask : group.folder.name
         countLabel.stringValue = "(\(group.sessions.count))"
         countLabel.textColor = theme.secondaryText
     }
@@ -2427,7 +2714,14 @@ private final class SessionItemCellView: NSTableCellView {
         ])
     }
 
-    func configure(session: SessionItem, activity: SessionActivity, theme: AppTheme, origin: String? = nil, now: Date = Date()) {
+    func configure(
+        session: SessionItem,
+        activity: SessionActivity,
+        theme: AppTheme,
+        isPrivate: Bool,
+        origin: String? = nil,
+        now: Date = Date()
+    ) {
         iconView.configure(activity: activity, theme: theme)
 
         let fontKey = "\(AppFonts.uiFamily)|\(AppFonts.uiSize)"
@@ -2443,14 +2737,17 @@ private final class SessionItemCellView: NSTableCellView {
             timeLabel.textColor = theme.secondaryText
         }
 
-        let displayTitle = session.isPinned ? ("📌 " + session.title) : session.title
+        let effectiveTitle = isPrivate ? SessionStore.privacyMask : session.title
+        let displayTitle = session.isPinned ? ("📌 " + effectiveTitle) : effectiveTitle
         if lastTitleText != displayTitle {
             lastTitleText = displayTitle
             titleLabel.stringValue = displayTitle
         }
 
         let nextTooltip: String
-        if let origin, !origin.isEmpty {
+        if isPrivate {
+            nextTooltip = SessionStore.privacyMask
+        } else if let origin, !origin.isEmpty {
             nextTooltip = "\(session.title)\n来自：\(origin)"
         } else {
             nextTooltip = session.title
