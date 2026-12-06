@@ -1691,6 +1691,11 @@ enum SelfTestRunner {
             return 1
         }
 
+        // 20. Workspace Bulk Archive, Archive Folder Unarchive & Non-Auto-Expand Suite
+        if runWorkspaceArchiveSelfTests(baseTemp: baseTemp) != 0 {
+            return 1
+        }
+
         print("SELF_TEST_PASSED")
         return 0
     }
@@ -1922,6 +1927,7 @@ enum SelfTestRunner {
         func sidebarDidRequestAddWorkspace() {}
         func sidebarDidRequestRemoveWorkspace(_ path: String) {}
         func sidebarDidRequestRenameWorkspace(_ path: String) {}
+        func sidebarDidRequestArchiveWorkspace(_ path: String) {}
         func sidebarDidRequestDeleteWorkspace(_ path: String) {}
         func sidebarDidRequestOpenWorkspaceInFinder(_ path: String) {}
         func sidebarDidRequestRenameSession(_ id: String) {}
@@ -1932,6 +1938,7 @@ enum SelfTestRunner {
         func sidebarDidRequestArchiveSession(_ id: String, folderId: String?) {}
         func sidebarDidRequestUnarchiveSession(_ id: String) {}
         func sidebarDidRequestCreateArchiveFolder(assigningSessionId: String?) {}
+        func sidebarDidRequestUnarchiveFolder(_ folderId: String) {}
         func sidebarDidRequestRenameArchiveFolder(_ folderId: String) {}
         func sidebarDidRequestDeleteArchiveFolder(_ folderId: String) {}
         func sidebarDidChangeCollapsedWorkspaces(_ paths: Set<String>) {}
@@ -3111,5 +3118,215 @@ enum SelfTestRunner {
 
         let cliLogContent = "2026-12-03T10:00:00Z INFO applyAuthResult: email=tester@example.com, ok=true\n"
         try cliLogContent.write(to: agyDir.appendingPathComponent("cli.log"), atomically: true, encoding: .utf8)
+    }
+
+    private static func runWorkspaceArchiveSelfTests(baseTemp: URL) -> Int32 {
+        let fm = FileManager.default
+        let suiteDir = baseTemp.appendingPathComponent("ws-archive-suite", isDirectory: true)
+        let dataDir = suiteDir.appendingPathComponent("app-data", isDirectory: true)
+        let agyDir = suiteDir.appendingPathComponent("agy-data", isDirectory: true)
+
+        let wsMultiURL = suiteDir.appendingPathComponent("proj-multi", isDirectory: true)
+        let wsEmptyURL = suiteDir.appendingPathComponent("proj-empty", isDirectory: true)
+        let wsVanishURL = suiteDir.appendingPathComponent("proj-vanish", isDirectory: true)
+        let wsLiveAURL = suiteDir.appendingPathComponent("proj-live-a", isDirectory: true)
+        let wsHiddenBURL = suiteDir.appendingPathComponent("proj-hidden-b", isDirectory: true)
+        let wsSingleVanishURL = suiteDir.appendingPathComponent("proj-single-vanish", isDirectory: true)
+
+        let cMulti1 = "a1000000-0000-0000-0000-000000000001"
+        let cMulti2 = "a1000000-0000-0000-0000-000000000002"
+        let cVanish1 = "a1000000-0000-0000-0000-000000000003"
+        let cLiveA = "a1000000-0000-0000-0000-000000000004"
+        let cHiddenB = "a1000000-0000-0000-0000-000000000005"
+        let cDefault = "a1000000-0000-0000-0000-000000000006"
+        let cSingleVanish = "a1000000-0000-0000-0000-000000000007"
+
+        do {
+            for dir in [agyDir, wsMultiURL, wsEmptyURL, wsVanishURL, wsLiveAURL, wsHiddenBURL, wsSingleVanishURL] {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            let dbPath = agyDir.appendingPathComponent("conversation_summaries.db").path
+            var db: OpaquePointer?
+            guard sqlite3_open(dbPath, &db) == SQLITE_OK, let db else {
+                fputs("FAIL: 20 open db failed\n", stderr)
+                return 1
+            }
+            let sql = """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                step_count INTEGER NOT NULL DEFAULT 0,
+                last_modified_time DATETIME NOT NULL,
+                workspace_uris TEXT NOT NULL,
+                project_id TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0,
+                killed NUMERIC NOT NULL DEFAULT false,
+                app_data_dir TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO conversation_summaries VALUES
+            ('\(cMulti1)', 'Multi 1', 'M1', 3, '2026-12-06 10:00:00+00:00', '["file://\(wsMultiURL.path)"]', 'p', '', 0, 0, 'antigravity-cli'),
+            ('\(cMulti2)', 'Multi 2', 'M2', 4, '2026-12-06 09:00:00+00:00', '["file://\(wsMultiURL.path)"]', 'p', '', 0, 0, 'antigravity-cli'),
+            ('\(cVanish1)', 'Vanish 1', 'V1', 2, '2026-12-06 08:00:00+00:00', '["file://\(wsVanishURL.path)"]', 'p', '', 0, 0, 'antigravity-cli'),
+            ('\(cLiveA)', 'Live A', 'LA', 2, '2026-12-06 07:00:00+00:00', '["file://\(wsLiveAURL.path)"]', 'p', '', 0, 0, 'antigravity-cli'),
+            ('\(cHiddenB)', 'Hidden B', 'HB', 2, '2026-12-06 06:00:00+00:00', '["file://\(wsHiddenBURL.path)"]', 'p', '', 0, 0, 'antigravity-cli'),
+            ('\(cDefault)', 'Default One', 'D1', 2, '2026-12-06 05:00:00+00:00', '', 'outside-of-project', '', 0, 0, 'antigravity-cli'),
+            ('\(cSingleVanish)', 'Single Vanish', 'SV', 2, '2026-12-06 04:00:00+00:00', '["file://\(wsSingleVanishURL.path)"]', 'p', '', 0, 0, 'antigravity-cli');
+            """
+            if sqlite3_exec(db, sql, nil, nil, nil) != SQLITE_OK {
+                sqlite3_close(db)
+                fputs("FAIL: 20 create table failed\n", stderr)
+                return 1
+            }
+            sqlite3_close(db)
+        } catch {
+            fputs("FAIL: 20 fixture setup error: \(error)\n", stderr)
+            return 1
+        }
+
+        // Legacy ArchiveFolder JSON without sourceWorkspacePath must decode with nil
+        let legacyFolderJSON = #"{"id":"legacy-1","name":"旧文件夹","createdAt":100}"#
+        guard let decodedLegacy = try? JSONDecoder().decode(ArchiveFolder.self, from: Data(legacyFolderJSON.utf8)),
+              decodedLegacy.sourceWorkspacePath == nil else {
+            fputs("FAIL: 20 legacy ArchiveFolder decode compatibility mismatch\n", stderr)
+            return 1
+        }
+
+        let store = SessionStore(dataDirectoryOverride: dataDir.path, agyDirectoryOverride: agyDir.path)
+        store.load()
+        store.addCustomWorkspace(path: wsEmptyURL.path)
+        store.setArchiveCardCollapsed(true)
+
+        // Create a user virtual folder with the SAME name as proj-multi to verify it is NOT merged
+        guard let sameNameVirtual = store.createArchiveFolder(name: "proj-multi"),
+              sameNameVirtual.sourceWorkspacePath == nil else {
+            fputs("FAIL: 20 create same-name virtual folder failed\n", stderr)
+            return 1
+        }
+
+        // 20a. Bulk archive workspace (multi-session + privacy migration + empty workspace) & persistence
+        store.toggleWorkspacePrivacy(path: wsMultiURL.path)
+        guard store.isWorkspaceExplicitlyPrivate(wsMultiURL.path),
+              let archivedMultiFolder = store.archiveWorkspace(path: wsMultiURL.path),
+              archivedMultiFolder.id != sameNameVirtual.id,
+              archivedMultiFolder.name == "proj-multi",
+              archivedMultiFolder.sourceWorkspacePath == wsMultiURL.path,
+              !store.workspaceGroups.contains(where: { $0.path == wsMultiURL.path }),
+              !store.isWorkspaceExplicitlyPrivate(wsMultiURL.path),
+              store.isArchiveFolderExplicitlyPrivate(archivedMultiFolder.id),
+              store.archiveFolderGroups.first(where: { $0.folder.id == archivedMultiFolder.id })?.sessions.count == 2,
+              store.archiveFolderGroups.first(where: { $0.folder.id == sameNameVirtual.id })?.sessions.isEmpty == true,
+              store.isArchiveCardCollapsed == true else {
+            fputs("FAIL: 20a bulk archive multi-session workspace or privacy migration mismatch\n", stderr)
+            return 1
+        }
+
+        guard let archivedEmptyFolder = store.archiveWorkspace(path: wsEmptyURL.path),
+              archivedEmptyFolder.sourceWorkspacePath == wsEmptyURL.path,
+              !store.workspaceGroups.contains(where: { $0.path == wsEmptyURL.path }),
+              store.archiveFolderGroups.first(where: { $0.folder.id == archivedEmptyFolder.id })?.sessions.isEmpty == true,
+              store.isArchiveCardCollapsed == true else {
+            fputs("FAIL: 20a bulk archive empty workspace mismatch\n", stderr)
+            return 1
+        }
+        store.flushPendingWrites()
+
+        // Verify sourceWorkspacePath & privacy persist across reload
+        let reloaded = SessionStore(dataDirectoryOverride: dataDir.path, agyDirectoryOverride: agyDir.path)
+        reloaded.load()
+        guard reloaded.archiveFolders.first(where: { $0.id == archivedMultiFolder.id })?.sourceWorkspacePath == wsMultiURL.path,
+              reloaded.archiveFolders.first(where: { $0.id == archivedEmptyFolder.id })?.sourceWorkspacePath == wsEmptyURL.path,
+              reloaded.isArchiveFolderExplicitlyPrivate(archivedMultiFolder.id),
+              reloaded.isArchiveCardCollapsed == true else {
+            fputs("FAIL: 20a sourceWorkspacePath or archive privacy did not persist across reload\n", stderr)
+            return 1
+        }
+
+        // 20b. Unarchive workspace folder when directory EXISTS -> restores workspace, sessions & privacy
+        reloaded.unarchiveFolder(id: archivedMultiFolder.id)
+        guard reloaded.workspaceGroups.contains(where: { $0.path == wsMultiURL.path && $0.sessions.count == 2 }),
+              !reloaded.archiveFolders.contains(where: { $0.id == archivedMultiFolder.id }),
+              reloaded.isWorkspaceExplicitlyPrivate(wsMultiURL.path),
+              !reloaded.isArchiveFolderExplicitlyPrivate(archivedMultiFolder.id) else {
+            fputs("FAIL: 20b unarchive existing workspace folder mismatch\n", stderr)
+            return 1
+        }
+
+        // Unarchive empty workspace folder -> restores empty workspace
+        reloaded.unarchiveFolder(id: archivedEmptyFolder.id)
+        guard reloaded.workspaceGroups.contains(where: { $0.path == wsEmptyURL.path && $0.sessions.isEmpty }),
+              !reloaded.archiveFolders.contains(where: { $0.id == archivedEmptyFolder.id }) else {
+            fputs("FAIL: 20b unarchive empty workspace folder mismatch\n", stderr)
+            return 1
+        }
+
+        // 20c. Unarchive workspace folder when directory has VANISHED on disk -> fallback to default workspace, NO ghost workspace
+        guard let vanishFolder = reloaded.archiveWorkspace(path: wsVanishURL.path) else {
+            fputs("FAIL: 20c archive wsVanish failed\n", stderr)
+            return 1
+        }
+        try? fm.removeItem(at: wsVanishURL)
+        reloaded.unarchiveFolder(id: vanishFolder.id)
+        reloaded.flushPendingWrites()
+        let reloadedAfterVanish = SessionStore(dataDirectoryOverride: dataDir.path, agyDirectoryOverride: agyDir.path)
+        reloadedAfterVanish.load()
+        guard !reloadedAfterVanish.workspaceGroups.contains(where: { $0.path == wsVanishURL.path }),
+              reloadedAfterVanish.defaultWorkspaceSessions.contains(where: { $0.id == cVanish1 }),
+              !reloadedAfterVanish.archiveFolders.contains(where: { $0.id == vanishFolder.id }) else {
+            fputs("FAIL: 20c vanished workspace unarchive did not fallback cleanly to default workspace\n", stderr)
+            return 1
+        }
+
+        // 20d. Unarchive user-created virtual folder with mixed sessions (live A + hidden/removed B + default)
+        guard let mixedVirtual = reloadedAfterVanish.createArchiveFolder(name: "混合虚拟文件夹") else {
+            fputs("FAIL: 20d create mixed virtual folder failed\n", stderr)
+            return 1
+        }
+        reloadedAfterVanish.archiveSession(id: cLiveA, folderId: mixedVirtual.id)
+        reloadedAfterVanish.archiveSession(id: cHiddenB, folderId: mixedVirtual.id)
+        reloadedAfterVanish.archiveSession(id: cDefault, folderId: mixedVirtual.id)
+        // Remove wsHiddenB from sidebar (hidden) so it is no longer an active workspace
+        reloadedAfterVanish.removeCustomWorkspace(path: wsHiddenBURL.path)
+        guard !reloadedAfterVanish.workspaceGroups.contains(where: { $0.path == wsHiddenBURL.path }),
+              reloadedAfterVanish.isArchiveCardCollapsed == true else {
+            fputs("FAIL: 20d pre-condition for hidden B or collapsed archive failed\n", stderr)
+            return 1
+        }
+
+        reloadedAfterVanish.unarchiveFolder(id: mixedVirtual.id)
+        guard reloadedAfterVanish.workspaceGroups.contains(where: { $0.path == wsLiveAURL.path && $0.sessions.contains(where: { $0.id == cLiveA }) }),
+              !reloadedAfterVanish.workspaceGroups.contains(where: { $0.path == wsHiddenBURL.path }),
+              reloadedAfterVanish.defaultWorkspaceSessions.contains(where: { $0.id == cHiddenB }),
+              reloadedAfterVanish.defaultWorkspaceSessions.contains(where: { $0.id == cDefault }),
+              !reloadedAfterVanish.archiveFolders.contains(where: { $0.id == mixedVirtual.id }) else {
+            fputs("FAIL: 20d mixed virtual folder unarchive routing mismatch\n", stderr)
+            return 1
+        }
+
+        // 20e. Single-session unarchive fallback when directory vanished on disk
+        reloadedAfterVanish.archiveSession(id: cSingleVanish, folderId: nil)
+        try? fm.removeItem(at: wsSingleVanishURL)
+        reloadedAfterVanish.unarchiveSession(id: cSingleVanish)
+        guard !reloadedAfterVanish.workspaceGroups.contains(where: { $0.path == wsSingleVanishURL.path }),
+              reloadedAfterVanish.defaultWorkspaceSessions.contains(where: { $0.id == cSingleVanish }) else {
+            fputs("FAIL: 20e single-session unarchive fallback mismatch\n", stderr)
+            return 1
+        }
+
+        // 20f. handleWorkspaceRenamed syncs ArchiveFolder.sourceWorkspacePath
+        guard let renamedTrackFolder = reloadedAfterVanish.archiveWorkspace(path: wsLiveAURL.path) else {
+            fputs("FAIL: 20f archive wsLiveA failed\n", stderr)
+            return 1
+        }
+        let wsLiveARenamedPath = suiteDir.appendingPathComponent("proj-live-a-v2", isDirectory: true).path
+        reloadedAfterVanish.handleWorkspaceRenamed(from: wsLiveAURL.path, to: wsLiveARenamedPath)
+        guard reloadedAfterVanish.archiveFolders.first(where: { $0.id == renamedTrackFolder.id })?.sourceWorkspacePath == wsLiveARenamedPath else {
+            fputs("FAIL: 20f handleWorkspaceRenamed did not update ArchiveFolder.sourceWorkspacePath\n", stderr)
+            return 1
+        }
+
+        return 0
     }
 }

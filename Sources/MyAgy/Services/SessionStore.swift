@@ -595,9 +595,145 @@ final class SessionStore {
     }
 
     func unarchiveSession(id: String) {
+        let targetSession = session(withId: id)
         let removedArchive = preferences.archivedIds.remove(id) != nil
         let removedAssign = preferences.archiveAssignments.removeValue(forKey: id) != nil
         guard removedArchive || removedAssign else { return }
+
+        if let rawWs = targetSession?.workspacePath,
+           let ws = AgyDataService.normalizeWorkspacePath(rawWs) {
+            if WorkspaceFileService.directoryExists(at: ws) {
+                preferences.hiddenWorkspaces.remove(ws)
+            } else {
+                preferences.workspaceOverrides[id] = "__default__"
+                repository.updateSharedOverride(cid: id, title: nil, workspaceOverride: "__default__")
+            }
+        }
+
+        commitPreferences(rebuild: true)
+    }
+
+    @discardableResult
+    func archiveWorkspace(path: String) -> ArchiveFolder? {
+        guard let normalized = AgyDataService.normalizeWorkspacePath(path) else { return nil }
+
+        let folder: ArchiveFolder
+        if let existing = preferences.archiveFolders.first(where: {
+            guard let src = $0.sourceWorkspacePath else { return false }
+            return AgyDataService.normalizeWorkspacePath(src) == normalized
+        }) {
+            folder = existing
+        } else {
+            let rawName = URL(fileURLWithPath: normalized).lastPathComponent
+            let folderName = rawName.isEmpty ? normalized : rawName
+            let created = ArchiveFolder(
+                id: UUID().uuidString,
+                name: folderName,
+                createdAt: Date().timeIntervalSince1970,
+                sourceWorkspacePath: normalized
+            )
+            preferences.archiveFolders.append(created)
+            folder = created
+        }
+
+        let workspaceSessions = allSessions.filter { !$0.isArchived && $0.workspacePath == normalized }
+        for session in workspaceSessions {
+            preferences.archivedIds.insert(session.id)
+            preferences.archiveAssignments[session.id] = folder.id
+        }
+
+        preferences.hiddenWorkspaces.insert(normalized)
+        preferences.customWorkspaces.removeAll(where: { $0 == normalized })
+        preferences.collapsedWorkspacePaths.remove(normalized)
+
+        if preferences.privateWorkspacePaths.remove(normalized) != nil {
+            preferences.privateArchiveFolderIds.insert(folder.id)
+        }
+
+        commitPreferences(rebuild: true)
+        return folder
+    }
+
+    func unarchiveFolder(id: String) {
+        guard let folder = preferences.archiveFolders.first(where: { $0.id == id }) else { return }
+        let folderSessions = archiveFolderGroups.first(where: { $0.folder.id == id })?.sessions ?? []
+        let normalizedSource = folder.sourceWorkspacePath.flatMap { AgyDataService.normalizeWorkspacePath($0) }
+
+        // User-created virtual folder with no sessions is a no-op.
+        if normalizedSource == nil && folderSessions.isEmpty {
+            return
+        }
+
+        var liveWorkspaces = Set(
+            workspaceGroups
+                .map(\.path)
+                .filter { !preferences.hiddenWorkspaces.contains($0) && WorkspaceFileService.directoryExists(at: $0) }
+        )
+
+        var overrideBatch: [SharedOverrideMutation] = []
+
+        if let sourcePath = normalizedSource {
+            let sourceExists = WorkspaceFileService.directoryExists(at: sourcePath)
+            if sourceExists {
+                preferences.hiddenWorkspaces.remove(sourcePath)
+                if !preferences.customWorkspaces.contains(sourcePath) {
+                    preferences.customWorkspaces.append(sourcePath)
+                }
+                if preferences.privateArchiveFolderIds.contains(folder.id) {
+                    preferences.privateWorkspacePaths.insert(sourcePath)
+                }
+                liveWorkspaces.insert(sourcePath)
+            }
+
+            for session in folderSessions {
+                preferences.archivedIds.remove(session.id)
+                preferences.archiveAssignments.removeValue(forKey: session.id)
+
+                let sessionWs = session.workspacePath.flatMap { AgyDataService.normalizeWorkspacePath($0) }
+                let origWs = session.originalWorkspacePath.flatMap { AgyDataService.normalizeWorkspacePath($0) }
+                let belongsToSource = (sessionWs == sourcePath) || (session.isWorkspaceOverridden && origWs == sourcePath)
+
+                if belongsToSource {
+                    if sourceExists {
+                        if preferences.workspaceOverrides[session.id] == "__default__" || session.isWorkspaceOverridden {
+                            preferences.workspaceOverrides.removeValue(forKey: session.id)
+                            overrideBatch.append(SharedOverrideMutation(cid: session.id, title: nil, workspaceOverride: ""))
+                        }
+                    } else {
+                        preferences.workspaceOverrides[session.id] = "__default__"
+                        overrideBatch.append(SharedOverrideMutation(cid: session.id, title: nil, workspaceOverride: "__default__"))
+                    }
+                } else if let ws = sessionWs {
+                    if !liveWorkspaces.contains(ws) {
+                        preferences.workspaceOverrides[session.id] = "__default__"
+                        overrideBatch.append(SharedOverrideMutation(cid: session.id, title: nil, workspaceOverride: "__default__"))
+                    }
+                }
+            }
+        } else {
+            for session in folderSessions {
+                preferences.archivedIds.remove(session.id)
+                preferences.archiveAssignments.removeValue(forKey: session.id)
+
+                if let ws = session.workspacePath.flatMap({ AgyDataService.normalizeWorkspacePath($0) }),
+                   !liveWorkspaces.contains(ws) {
+                    preferences.workspaceOverrides[session.id] = "__default__"
+                    overrideBatch.append(SharedOverrideMutation(cid: session.id, title: nil, workspaceOverride: "__default__"))
+                }
+            }
+        }
+
+        preferences.archiveFolders.removeAll(where: { $0.id == id })
+        let remainingKeys = preferences.archiveAssignments.compactMap { ($0.value == id) ? $0.key : nil }
+        for key in remainingKeys {
+            preferences.archiveAssignments.removeValue(forKey: key)
+        }
+        preferences.collapsedArchiveFolderIds.remove(id)
+        preferences.privateArchiveFolderIds.remove(id)
+
+        if !overrideBatch.isEmpty {
+            repository.updateSharedOverrides(overrideBatch)
+        }
         commitPreferences(rebuild: true)
     }
 
@@ -700,6 +836,13 @@ final class SessionStore {
         }
         if preferences.privateWorkspacePaths.remove(oldNorm) != nil {
             preferences.privateWorkspacePaths.insert(newNorm)
+        }
+
+        for idx in preferences.archiveFolders.indices {
+            if let src = preferences.archiveFolders[idx].sourceWorkspacePath,
+               AgyDataService.normalizeWorkspacePath(src) == oldNorm {
+                preferences.archiveFolders[idx].sourceWorkspacePath = newNorm
+            }
         }
 
         for idx in pendingSessions.indices where pendingSessions[idx].originalWorkspacePath == oldNorm || pendingSessions[idx].workspacePath == oldNorm {

@@ -569,16 +569,38 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         toggleInspector(tab)
     }
 
+    func sidebarDidRequestArchiveWorkspace(_ path: String) {
+        guard let normalized = AgyDataService.normalizeWorkspacePath(path) else { return }
+        let targetSessions = sessionStore.allSessions.filter { !$0.isArchived && $0.workspacePath == normalized }
+        isSuppressingStateChangeWorkspaceRefresh = true
+        for session in targetSessions {
+            if terminalManager.runtimeState(for: session.id) != .hibernated {
+                explicitlyHibernatedIds.insert(session.id)
+                terminalManager.hibernateSession(id: session.id)
+            }
+        }
+        isSuppressingStateChangeWorkspaceRefresh = false
+
+        sidebarController.handleWorkspaceRemoved(normalized)
+        sessionStore.archiveWorkspace(path: normalized)
+        refreshWorkspace(wakeSelectedIfNeeded: false)
+        workspaceController.focusActiveTerminal(from: terminalManager.allMountedTerminalViews())
+    }
+
     func sidebarDidRequestArchiveSession(_ id: String, folderId: String?) {
         sessionStore.archiveSession(id: id, folderId: folderId)
-        sidebarController.revealArchive()
-        sidebarController.revealArchiveFolder(folderId)
         refreshWorkspace(wakeSelectedIfNeeded: false)
     }
 
     func sidebarDidRequestUnarchiveSession(_ id: String) {
         sessionStore.unarchiveSession(id: id)
         refreshWorkspace(wakeSelectedIfNeeded: false)
+    }
+
+    func sidebarDidRequestUnarchiveFolder(_ folderId: String) {
+        sessionStore.unarchiveFolder(id: folderId)
+        refreshWorkspace(wakeSelectedIfNeeded: false)
+        workspaceController.focusActiveTerminal(from: terminalManager.allMountedTerminalViews())
     }
 
     func sidebarDidRequestCreateArchiveFolder(assigningSessionId: String?) {
@@ -594,8 +616,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
                     let resolvedSid = self.sessionStore.resolveLatestSessionId(sid)
                     self.sessionStore.archiveSession(id: resolvedSid, folderId: folder.id)
                 }
-                self.sidebarController.revealArchive()
-                self.sidebarController.revealArchiveFolder(folder.id)
                 self.refreshWorkspace(wakeSelectedIfNeeded: false)
             }
         }

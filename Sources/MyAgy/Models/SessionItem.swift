@@ -138,6 +138,27 @@ struct ArchiveFolder: Codable, Equatable, Identifiable {
     var id: String
     var name: String
     var createdAt: Double
+    var sourceWorkspacePath: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, createdAt, sourceWorkspacePath
+    }
+
+    init(id: String, name: String, createdAt: Double, sourceWorkspacePath: String? = nil) {
+        self.id = id
+        self.name = name
+        self.createdAt = createdAt
+        self.sourceWorkspacePath = sourceWorkspacePath.flatMap { AgyDataService.normalizeWorkspacePath($0) }
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        createdAt = try c.decode(Double.self, forKey: .createdAt)
+        let rawSource = try? c.decodeIfPresent(String.self, forKey: .sourceWorkspacePath)
+        sourceWorkspacePath = rawSource.flatMap { AgyDataService.normalizeWorkspacePath($0) }
+    }
 }
 
 struct ArchiveFolderGroup: Equatable, Identifiable {

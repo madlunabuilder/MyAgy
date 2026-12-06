@@ -5,10 +5,12 @@ enum SidebarMenuAction {
     case openWorkspaceInFinder(String)
     case toggleWorkspacePrivacy(String)
     case renameWorkspace(String)
+    case archiveWorkspace(String)
     case removeWorkspace(String)
     case deleteWorkspace(String)
 
     case toggleArchiveFolderPrivacy(String)
+    case unarchiveFolder(String)
     case renameArchiveFolder(String)
     case deleteArchiveFolder(String)
     case newArchiveFolder(assigningSessionId: String?)
@@ -50,6 +52,7 @@ enum SidebarContextMenuBuilder {
         let isWorkspacePrivate = privacyState.isWorkspaceExplicitlyPrivate(group.path)
         addItem(menu, title: isWorkspacePrivate ? "取消隐私模式" : "隐私模式", action: .toggleWorkspacePrivacy(group.path), enabled: true, target: target, selector: selector)
         addItem(menu, title: "更改名称…", action: .renameWorkspace(group.path), enabled: exists && !isProtected, target: target, selector: selector)
+        addItem(menu, title: "归档文件夹", action: .archiveWorkspace(group.path), enabled: true, target: target, selector: selector)
 
         if group.sessions.isEmpty {
             addItem(menu, title: "从列表移除", action: .removeWorkspace(group.path), enabled: true, target: target, selector: selector)
@@ -78,6 +81,8 @@ enum SidebarContextMenuBuilder {
         menu.autoenablesItems = false
         let isFolderPrivate = privacyState.isArchiveFolderExplicitlyPrivate(group.folder.id)
         addItem(menu, title: isFolderPrivate ? "取消隐私模式" : "隐私模式", action: .toggleArchiveFolderPrivacy(group.folder.id), enabled: true, target: target, selector: selector)
+        let canUnarchiveFolder = (group.folder.sourceWorkspacePath != nil) || !group.sessions.isEmpty
+        addItem(menu, title: "取消归档", action: .unarchiveFolder(group.folder.id), enabled: canUnarchiveFolder, target: target, selector: selector)
         menu.addItem(NSMenuItem.separator())
         addItem(menu, title: "重命名文件夹…", action: .renameArchiveFolder(group.folder.id), enabled: true, target: target, selector: selector)
         addItem(menu, title: "删除文件夹…", action: .deleteArchiveFolder(group.folder.id), enabled: true, target: target, selector: selector)

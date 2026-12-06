@@ -6,6 +6,7 @@ protocol SidebarViewControllerDelegate: AnyObject {
     func sidebarDidRequestAddWorkspace()
     func sidebarDidRequestRemoveWorkspace(_ path: String)
     func sidebarDidRequestRenameWorkspace(_ path: String)
+    func sidebarDidRequestArchiveWorkspace(_ path: String)
     func sidebarDidRequestDeleteWorkspace(_ path: String)
     func sidebarDidRequestOpenWorkspaceInFinder(_ path: String)
     func sidebarDidRequestRenameSession(_ id: String)
@@ -16,6 +17,7 @@ protocol SidebarViewControllerDelegate: AnyObject {
     func sidebarDidRequestArchiveSession(_ id: String, folderId: String?)
     func sidebarDidRequestUnarchiveSession(_ id: String)
     func sidebarDidRequestCreateArchiveFolder(assigningSessionId: String?)
+    func sidebarDidRequestUnarchiveFolder(_ folderId: String)
     func sidebarDidRequestRenameArchiveFolder(_ folderId: String)
     func sidebarDidRequestDeleteArchiveFolder(_ folderId: String)
     func sidebarDidChangeCollapsedWorkspaces(_ paths: Set<String>)
@@ -992,12 +994,16 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
             delegate?.sidebarDidToggleWorkspacePrivacy(path)
         case .renameWorkspace(let path):
             delegate?.sidebarDidRequestRenameWorkspace(path)
+        case .archiveWorkspace(let path):
+            delegate?.sidebarDidRequestArchiveWorkspace(path)
         case .removeWorkspace(let path):
             delegate?.sidebarDidRequestRemoveWorkspace(path)
         case .deleteWorkspace(let path):
             delegate?.sidebarDidRequestDeleteWorkspace(path)
         case .toggleArchiveFolderPrivacy(let folderId):
             delegate?.sidebarDidToggleArchiveFolderPrivacy(folderId)
+        case .unarchiveFolder(let folderId):
+            delegate?.sidebarDidRequestUnarchiveFolder(folderId)
         case .renameArchiveFolder(let folderId):
             delegate?.sidebarDidRequestRenameArchiveFolder(folderId)
         case .deleteArchiveFolder(let folderId):
