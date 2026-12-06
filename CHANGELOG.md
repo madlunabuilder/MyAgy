@@ -2,6 +2,29 @@
 
 本项目所有重要变更都会记录在此文件中。
 
+## [0.4.0] - 2026-12-06
+
+### 新增
+- **每会话独立模型隔离与持久化**：`bin/agy-statusline` 将各会话的 `model_id`、`model_name`、`model_effort` 与上下文进度独立写入 `conv_state/<cid>.json`（及 `pending_map/<sid>.json`）；`SessionStore` 与 `TerminalSessionManager` 启动/恢复会话时按 `conv_state → preferences.sessionModels → transcript.jsonl 尾部 PLANNER_RESPONSE → settings.json（只读）` 顺序解析模型并显式通过 `--model` 传入 `agy`，彻底避免切换模型后串扰到其他运行中或休眠会话。
+- **退出记录并恢复窗口尺寸与位置**：在 `preferences.json` 中新增 `mainWindowFrame`，在窗口缩放、移动、关闭及退出前自动记录，下次打开时在挂载视图后按当前屏幕可见区域与最小尺寸（`820×520`）安全恢复。
+- **异常退出会话快捷管理**：侧边栏右键菜单对异常退出（`exitCode != 0`）会话同时提供「重新启动」与「休眠」（清除残留画面并释放内存），并支持在侧边栏双击异常退出会话直接重启。
+
+### 优化
+- **正常退出自动休眠与已选中行即点即唤起**：在会话内输入 `/exit` / `Ctrl+D` 正常退出（`exitCode == 0`）后自动回收终端视图与内存并转为休眠态（未产生对话的空白新建会话自动清理），与重启应用后的体验一致；同步支持在侧边栏左键点击已选中的休眠会话直接唤起，顶部标题栏保持只读状态胶囊。
+- **全项目模块化架构重构**：
+  - 拆分出 `StatuslineIPCPolicy`、`SessionPreferencesRepository`、`SubprocessRunner`、`HoverClickableView`、`SidebarViews`、`SidebarCollapsibleCardController`、`SidebarContextMenuBuilder`、`SidebarOutlineAdapters`、`TokenInspectorView` 等高内聚模块，大幅降低单文件复杂度。
+  - 启动首屏改为异步执行外部 CLI 数据发现，消除启动期主线程 SQLite 阻塞；右侧工具箱、Token 统计、侧边栏旋转动画、底部状态栏与 3 秒后台轮询全面接入窗口不可见（`occlusionState`）降耗与零空闲唤醒策略。
+  - `TokenStatsService` 对历史日期文件执行原始步骤内存淘汰（仅保留预聚合 Rollup），并对 SwiftUI 复杂视图拆分小组件与显式 `CGFloat` 标注以保障 M4 `arm64` 编译稳定性。
+  - `bin/agy-statusline` 合并单遍 transcript 解析，并将 `speed_cache.json` 升级为多会话独立缓存（保留最近 16 个会话并自动迁移旧格式）。
+
+### 修复
+- **修复多会话切换模型串扰与统计面板串模型显示**：隔离未落盘 `pending-...` 新会话与历史会话的 Token 统计上下文，不再回退显示上一个活跃会话的模型与速度。
+- **修复数据层与进程生命周期边界问题**：修复 `AgyDataService` SQLite `SQLITE_DONE` 校验、临时只读快照句柄泄漏与 `.pbtxt` 八进制/十六进制 UTF-8 转义解析；修复并发新建待定会话被误领养、删除失败回滚泄露隐私标记、工作区按真实最新时间排序、损坏 `preferences.json`/`todos.json` 自动备份 `.corrupt.<ts>`；修复 SwiftTerm `waitpid` 原始状态字解码、快休眠快唤起 PID 文件隔离、DEC 2026 未闭合流 16ms 强制冲刷与拖放路径控制字符过滤。
+- **修复 UI 与工具箱边界问题**：修复右侧抽屉手势折叠状态不同步、工作区待办浮卡右侧宽度约束冲突、系统睡眠唤醒后番茄钟与底栏时钟对齐、默认工作区清理已完成待办筛选异常、汇率取消竞态与单独小数点清空、以及 `bin/agy-statusline` 在 Python 3.9 下解析 RFC3339Nano 时间戳异常。
+
+### 其他
+- 内置自检（`--self-test`）新增第 `12`～`19` 组全量回归测试，覆盖核心数据层、侧边栏离屏集成、Token 统计、PTY 进程退出与重开、三合一工具箱、终端/状态栏、原生系统服务、每会话模型隔离与窗口尺寸持久化。
+
 ## [0.3.4] - 2026-12-05
 
 ### 新增

@@ -70,7 +70,6 @@ enum SidebarSessionQuery {
         struct Candidate {
             let session: SessionItem
             let rawSourceLabel: String
-            let workspaceNameForMatch: String?
             let activity: SessionActivity
             let isSessionPrivate: Bool
             let isSourcePrivate: Bool
@@ -121,7 +120,6 @@ enum SidebarSessionQuery {
                 Candidate(
                     session: session,
                     rawSourceLabel: rawSourceLabel,
-                    workspaceNameForMatch: workspaceNameForMatch,
                     activity: activity,
                     isSessionPrivate: isSessionPrivate,
                     isSourcePrivate: isSourcePrivate
@@ -148,17 +146,8 @@ enum SidebarSessionQuery {
         }
 
         if isSearching {
-            for folderGroup in archiveFolders {
-                for session in folderGroup.sessions {
-                    let wsName = session.workspacePath.map { URL(fileURLWithPath: $0).lastPathComponent }
-                    appendIfMatched(
-                        session: session,
-                        rawSourceLabel: "归档",
-                        workspaceNameForMatch: wsName
-                    )
-                }
-            }
-            for session in unfiledArchivedSessions {
+            let archivedPool = archiveFolders.flatMap(\.sessions) + unfiledArchivedSessions
+            for session in archivedPool {
                 let wsName = session.workspacePath.map { URL(fileURLWithPath: $0).lastPathComponent }
                 appendIfMatched(
                     session: session,

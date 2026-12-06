@@ -30,6 +30,8 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
     private var currentPresetMode: String = "custom"
 
     var onStateChange: ((String, SessionRuntimeState) -> Void)?
+    var onSessionExitedCleanly: ((String) -> Void)?
+    var modelProvider: ((SessionItem) -> String?)?
     var preferencesPath: String?
 
     override init() {
@@ -54,7 +56,8 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
     }
 
     func pidFilePath(for sessionId: String) -> String {
-        pidDirectoryURL.appendingPathComponent("\(sessionId).pid").path
+        terminals[sessionId]?.pidFilePath
+            ?? pidDirectoryURL.appendingPathComponent("\(sessionId).pid").path
     }
 
     func runningSessionIds() -> [String] {
@@ -93,7 +96,11 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
     }
 
     @discardableResult
-    func startOrGetTerminal(for session: SessionItem, initialFrame: NSRect? = nil) -> LocalProcessTerminalView {
+    func startOrGetTerminal(
+        for session: SessionItem,
+        initialFrame: NSRect? = nil,
+        launchModelOverride: String? = nil
+    ) -> LocalProcessTerminalView {
         if let existing = terminals[session.id], existing.state == .running {
             return existing.terminalView
         }
@@ -126,10 +133,12 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
             to: terminalView
         )
 
-        let pidFile = pidFilePath(for: session.id)
+        let launchToken = UUID()
+        let pidFile = pidDirectoryURL
+            .appendingPathComponent("\(session.id)-\(launchToken.uuidString.prefix(8)).pid")
+            .path
         try? FileManager.default.removeItem(atPath: pidFile)
 
-        let launchToken = UUID()
         let entry = ManagedTerminal(
             sessionId: session.id,
             launchToken: launchToken,
@@ -142,7 +151,8 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
         )
         terminals[session.id] = entry
 
-        let env = buildEnvironment(for: session, pidFilePath: pidFile)
+        let launchModel = AgyDataService.sanitizeModelSpec(launchModelOverride ?? modelProvider?(session))
+        let env = buildEnvironment(for: session, pidFilePath: pidFile, launchModel: launchModel)
         let launchScript = buildLaunchScript()
         let workingDir = resolveWorkingDirectory(session.effectiveWorkingDirectory)
 
@@ -181,26 +191,50 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
     }
 
     func hibernateSession(id: String) {
-        guard terminals[id] != nil else { return }
-        cleanupEntry(for: id, terminateProcess: true, asyncReap: true)
+        guard let existing = terminals[id] else { return }
+        let shouldTerminate: Bool
+        if case .exited = existing.state {
+            shouldTerminate = false
+        } else {
+            shouldTerminate = true
+        }
+        cleanupEntry(for: id, terminateProcess: shouldTerminate, asyncReap: shouldTerminate)
         onStateChange?(id, .hibernated)
     }
 
-    func rekeySession(from oldId: String, to newId: String) {
-        guard oldId != newId,
-              terminals[newId] == nil,
-              var entry = terminals.removeValue(forKey: oldId) else {
-            return
+    @discardableResult
+    func rekeySession(from oldId: String, to newId: String) -> Bool {
+        guard oldId != newId else { return true }
+        if let existingTarget = terminals[newId] {
+            if case .exited = existingTarget.state {
+                cleanupEntry(for: newId, terminateProcess: false, asyncReap: false)
+            } else {
+                return false
+            }
+        }
+        guard var entry = terminals.removeValue(forKey: oldId) else {
+            return false
         }
         entry.sessionId = newId
         terminals[newId] = entry
+        return true
     }
 
     @discardableResult
-    func restartSession(session: SessionItem, initialFrame: NSRect? = nil) -> LocalProcessTerminalView {
-        cleanupEntry(for: session.id, terminateProcess: true, asyncReap: true)
+    func restartSession(
+        session: SessionItem,
+        initialFrame: NSRect? = nil,
+        launchModelOverride: String? = nil
+    ) -> LocalProcessTerminalView {
+        let shouldTerminate: Bool
+        if case .exited = terminals[session.id]?.state {
+            shouldTerminate = false
+        } else {
+            shouldTerminate = true
+        }
+        cleanupEntry(for: session.id, terminateProcess: shouldTerminate, asyncReap: shouldTerminate)
         onStateChange?(session.id, .hibernated)
-        return startOrGetTerminal(for: session, initialFrame: initialFrame)
+        return startOrGetTerminal(for: session, initialFrame: initialFrame, launchModelOverride: launchModelOverride)
     }
 
     func terminateAll() {
@@ -249,13 +283,40 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
 
     func processTerminated(source: TerminalView, exitCode: Int32?) {
-        guard let sessionId = sessionId(for: source) else { return }
-        let pidFile = terminals[sessionId]?.pidFilePath
-        if let pidFile {
-            try? FileManager.default.removeItem(atPath: pidFile)
+        let decoded = Self.decodeWaitStatus(exitCode)
+        let handle = { [weak self] in
+            guard let self, let sessionId = self.sessionId(for: source) else { return }
+            if decoded == 0 {
+                // Clean exit (/exit, /quit, Ctrl+D): release terminal & memory and transition directly to hibernated.
+                self.cleanupEntry(for: sessionId, terminateProcess: false, asyncReap: false)
+                self.onSessionExitedCleanly?(sessionId)
+                self.onStateChange?(sessionId, .hibernated)
+            } else {
+                // Abnormal exit: keep mounted terminal view so the user can inspect/copy the error output.
+                if let pidFile = self.terminals[sessionId]?.pidFilePath {
+                    try? FileManager.default.removeItem(atPath: pidFile)
+                }
+                self.terminals[sessionId]?.state = .exited(decoded)
+                self.onStateChange?(sessionId, .exited(decoded))
+            }
         }
-        terminals[sessionId]?.state = .exited(exitCode)
-        onStateChange?(sessionId, .exited(exitCode))
+        if Thread.isMainThread {
+            handle()
+        } else {
+            DispatchQueue.main.async(execute: handle)
+        }
+    }
+
+    private static func decodeWaitStatus(_ raw: Int32?) -> Int32? {
+        guard let raw else { return nil }
+        let low7 = raw & 0x7F
+        if low7 == 0 {
+            return (raw >> 8) & 0xFF
+        }
+        if low7 != 0x7F {
+            return 128 + low7
+        }
+        return raw
     }
 
     // MARK: - Private Helpers
@@ -388,7 +449,11 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
         return Self.cachedHomePath
     }
 
-    private func buildEnvironment(for session: SessionItem, pidFilePath: String) -> [String] {
+    private func buildEnvironment(
+        for session: SessionItem,
+        pidFilePath: String,
+        launchModel: String?
+    ) -> [String] {
         var env = ProcessInfo.processInfo.environment
         let home = Self.cachedHomePath
 
@@ -399,7 +464,10 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
         if currentLang.isEmpty || !currentLang.uppercased().contains("UTF-8") {
             env["LANG"] = "zh_CN.UTF-8"
         }
-        env["LC_CTYPE"] = env["LC_CTYPE"] ?? "UTF-8"
+        let currentLCType = env["LC_CTYPE"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if currentLCType.isEmpty || currentLCType == "C" || currentLCType == "POSIX" {
+            env["LC_CTYPE"] = "UTF-8"
+        }
 
         let requiredPaths = [
             "\(home)/.local/bin",
@@ -438,6 +506,12 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
             env.removeValue(forKey: "MYAGY_CONV_ID")
         }
 
+        if let launchModel, !launchModel.isEmpty {
+            env["MYAGY_MODEL"] = launchModel
+        } else {
+            env.removeValue(forKey: "MYAGY_MODEL")
+        }
+
         return env.map { "\($0.key)=\($0.value)" }
     }
 
@@ -452,82 +526,81 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
           printf '\\033[31m[MyAgy] 未找到 agy 可执行文件 (~/.local/bin/agy)。\\033[0m\\n'
           exit 127
         fi
-        if [ -n "${MYAGY_CONV_ID:-}" ] && [ -n "${MYAGY_SETTINGS_JSON:-}" ]; then
-          exec agy --settings "$MYAGY_SETTINGS_JSON" --conversation "$MYAGY_CONV_ID"
-        elif [ -n "${MYAGY_CONV_ID:-}" ]; then
-          exec agy --conversation "$MYAGY_CONV_ID"
-        elif [ -n "${MYAGY_SETTINGS_JSON:-}" ]; then
-          exec agy --settings "$MYAGY_SETTINGS_JSON"
-        else
-          exec agy
+        set --
+        if [ -n "${MYAGY_SETTINGS_JSON:-}" ]; then
+          set -- "$@" --settings "$MYAGY_SETTINGS_JSON"
         fi
+        if [ -n "${MYAGY_MODEL:-}" ]; then
+          set -- "$@" --model "$MYAGY_MODEL"
+        fi
+        if [ -n "${MYAGY_CONV_ID:-}" ]; then
+          set -- "$@" --conversation "$MYAGY_CONV_ID"
+        fi
+        exec agy "$@"
         """
     }
 
-    private func needsFallbackConversationImport(cid: String?) -> Bool {
+    private struct FallbackImportPaths {
+        let srcDBPath: String
+        let dstDBPath: String
+        let srcAnn: String
+        let dstAnn: String
+        let srcBrain: String
+        let dstBrain: String
+    }
+
+    private func resolveFallbackImportPaths(cid: String?) -> FallbackImportPaths? {
         if let envDir = ProcessInfo.processInfo.environment["MYAGY_AGY_DIR"], !envDir.isEmpty {
-            return false
+            return nil
         }
         guard let rawCid = cid?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawCid.isEmpty,
               !rawCid.contains("/"),
               !rawCid.contains("\\"),
               !rawCid.contains("..") else {
-            return false
+            return nil
         }
-        let fm = FileManager.default
         let ideBase = Self.cachedHomePath + "/.gemini/antigravity"
         let cliBase = Self.cachedHomePath + "/.gemini/antigravity-cli"
         let srcDBPath = ideBase + "/conversations/\(rawCid).db"
-        guard fm.fileExists(atPath: srcDBPath) else { return false }
+        guard FileManager.default.fileExists(atPath: srcDBPath) else { return nil }
+        return FallbackImportPaths(
+            srcDBPath: srcDBPath,
+            dstDBPath: cliBase + "/conversations/\(rawCid).db",
+            srcAnn: ideBase + "/annotations/\(rawCid).pbtxt",
+            dstAnn: cliBase + "/annotations/\(rawCid).pbtxt",
+            srcBrain: ideBase + "/brain/\(rawCid)",
+            dstBrain: cliBase + "/brain/\(rawCid)"
+        )
+    }
 
-        let dstDBPath = cliBase + "/conversations/\(rawCid).db"
-        if !fm.fileExists(atPath: dstDBPath) { return true }
-
-        let srcAnn = ideBase + "/annotations/\(rawCid).pbtxt"
-        let dstAnn = cliBase + "/annotations/\(rawCid).pbtxt"
-        if fm.fileExists(atPath: srcAnn) && !fm.fileExists(atPath: dstAnn) { return true }
-
-        let srcBrain = ideBase + "/brain/\(rawCid)"
-        let dstBrain = cliBase + "/brain/\(rawCid)"
+    private func needsFallbackConversationImport(cid: String?) -> Bool {
+        guard let paths = resolveFallbackImportPaths(cid: cid) else { return false }
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: paths.dstDBPath) { return true }
+        if fm.fileExists(atPath: paths.srcAnn) && !fm.fileExists(atPath: paths.dstAnn) { return true }
         var isDir: ObjCBool = false
-        if fm.fileExists(atPath: srcBrain, isDirectory: &isDir), isDir.boolValue, !fm.fileExists(atPath: dstBrain) {
+        if fm.fileExists(atPath: paths.srcBrain, isDirectory: &isDir), isDir.boolValue, !fm.fileExists(atPath: paths.dstBrain) {
             return true
         }
         return false
     }
 
     private func ensureFallbackConversationImported(cid: String?) {
-        if let envDir = ProcessInfo.processInfo.environment["MYAGY_AGY_DIR"], !envDir.isEmpty {
-            return
-        }
-        guard let rawCid = cid?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !rawCid.isEmpty,
-              !rawCid.contains("/"),
-              !rawCid.contains("\\"),
-              !rawCid.contains("..") else {
-            return
-        }
+        guard let paths = resolveFallbackImportPaths(cid: cid) else { return }
         let fm = FileManager.default
-        let home = fm.homeDirectoryForCurrentUser.path
-        let ideBase = home + "/.gemini/antigravity"
-        let cliBase = home + "/.gemini/antigravity-cli"
 
-        let srcDBPath = ideBase + "/conversations/\(rawCid).db"
-        let dstDBPath = cliBase + "/conversations/\(rawCid).db"
-        guard fm.fileExists(atPath: srcDBPath) else { return }
-
-        if !fm.fileExists(atPath: dstDBPath) {
-            let dstDir = (dstDBPath as NSString).deletingLastPathComponent
+        if !fm.fileExists(atPath: paths.dstDBPath) {
+            let dstDir = (paths.dstDBPath as NSString).deletingLastPathComponent
             try? fm.createDirectory(atPath: dstDir, withIntermediateDirectories: true)
-            let tmpPath = dstDBPath + ".tmp.\(getpid())"
+            let tmpPath = paths.dstDBPath + ".tmp.\(getpid())"
             try? fm.removeItem(atPath: tmpPath)
 
             var srcDB: OpaquePointer?
-            if sqlite3_open_v2(srcDBPath, &srcDB, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) != SQLITE_OK {
+            if sqlite3_open_v2(paths.srcDBPath, &srcDB, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) != SQLITE_OK {
                 if let sdb = srcDB { sqlite3_close(sdb) }
                 srcDB = nil
-                let srcURI = URL(fileURLWithPath: srcDBPath).absoluteString + "?immutable=1"
+                let srcURI = URL(fileURLWithPath: paths.srcDBPath).absoluteString + "?immutable=1"
                 _ = sqlite3_open_v2(srcURI, &srcDB, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX, nil)
             }
             var dstDB: OpaquePointer?
@@ -548,36 +621,36 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
 
             if copied {
                 chmod(tmpPath, 0o600)
-                try? fm.removeItem(atPath: dstDBPath)
+                try? fm.removeItem(atPath: paths.dstDBPath)
                 do {
-                    try fm.moveItem(atPath: tmpPath, toPath: dstDBPath)
+                    try fm.moveItem(atPath: tmpPath, toPath: paths.dstDBPath)
                 } catch {
                     try? fm.removeItem(atPath: tmpPath)
                 }
             } else {
                 try? fm.removeItem(atPath: tmpPath)
-                if (try? fm.copyItem(atPath: srcDBPath, toPath: tmpPath)) != nil {
+                if (try? fm.copyItem(atPath: paths.srcDBPath, toPath: tmpPath)) != nil {
                     chmod(tmpPath, 0o600)
-                    try? fm.moveItem(atPath: tmpPath, toPath: dstDBPath)
+                    do {
+                        try fm.moveItem(atPath: tmpPath, toPath: paths.dstDBPath)
+                    } catch {
+                        try? fm.removeItem(atPath: tmpPath)
+                    }
                 } else {
                     try? fm.removeItem(atPath: tmpPath)
                 }
             }
         }
 
-        let srcAnn = ideBase + "/annotations/\(rawCid).pbtxt"
-        let dstAnn = cliBase + "/annotations/\(rawCid).pbtxt"
-        if fm.fileExists(atPath: srcAnn) && !fm.fileExists(atPath: dstAnn) {
-            try? fm.createDirectory(atPath: (dstAnn as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-            try? fm.copyItem(atPath: srcAnn, toPath: dstAnn)
+        if fm.fileExists(atPath: paths.srcAnn) && !fm.fileExists(atPath: paths.dstAnn) {
+            try? fm.createDirectory(atPath: (paths.dstAnn as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            try? fm.copyItem(atPath: paths.srcAnn, toPath: paths.dstAnn)
         }
 
-        let srcBrain = ideBase + "/brain/\(rawCid)"
-        let dstBrain = cliBase + "/brain/\(rawCid)"
         var isDir: ObjCBool = false
-        if fm.fileExists(atPath: srcBrain, isDirectory: &isDir), isDir.boolValue, !fm.fileExists(atPath: dstBrain) {
-            try? fm.createDirectory(atPath: (dstBrain as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-            try? fm.copyItem(atPath: srcBrain, toPath: dstBrain)
+        if fm.fileExists(atPath: paths.srcBrain, isDirectory: &isDir), isDir.boolValue, !fm.fileExists(atPath: paths.dstBrain) {
+            try? fm.createDirectory(atPath: (paths.dstBrain as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            try? fm.copyItem(atPath: paths.srcBrain, toPath: paths.dstBrain)
         }
     }
 

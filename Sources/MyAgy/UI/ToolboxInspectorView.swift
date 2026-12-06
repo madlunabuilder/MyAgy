@@ -4,38 +4,11 @@ struct ToolboxInspectorView: View {
     @ObservedObject var state: RightInspectorState
 
     private var headerBar: some View {
-        let closeSize: CGFloat = 24
-        let minH: CGFloat = 50
-        return HStack(alignment: .center, spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("工具箱")
-                    .font(PanelTheme.sys(size: 15, weight: .semibold))
-                    .foregroundColor(PanelTheme.text)
-                Text("工作区待办 · 番茄时钟 · 汇率速查")
-                    .font(PanelTheme.sys(size: 11))
-                    .foregroundColor(PanelTheme.text2)
-                    .lineLimit(1)
-            }
-
-            Spacer()
-
-            Button {
-                state.onClose?()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(PanelTheme.sys(size: 10.5, weight: .semibold))
-                    .foregroundColor(PanelTheme.text2)
-                    .frame(width: closeSize, height: closeSize)
-                    .background(Circle().fill(PanelTheme.surface))
-                    .overlay(Circle().strokeBorder(PanelTheme.border, lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-            .help("收起面板")
-        }
-        .frame(minHeight: minH)
-        .padding(.horizontal, PanelTheme.pad)
-        .padding(.top, 10)
-        .padding(.bottom, 8)
+        InspectorHeaderBar(
+            title: "工具箱",
+            subtitle: "工作区待办 · 番茄时钟 · 汇率速查",
+            onClose: { state.onClose?() }
+        )
     }
 
     private var tabSegmentBar: some View {

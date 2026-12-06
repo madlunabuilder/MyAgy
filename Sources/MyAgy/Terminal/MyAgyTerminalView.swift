@@ -20,8 +20,13 @@ final class MyAgyTerminalView: LocalProcessTerminalView {
     private var pendingBytes: [UInt8] = []
     private var flushWorkItem: DispatchWorkItem?
     private var waitingForSyncEnd = false
+    private var syncWaitStartedUptime: TimeInterval? = nil
     private var isTerminated = false
     private var lastSyncedSize: (cols: Int, rows: Int) = (0, 0)
+
+    var pendingByteCountForTesting: Int {
+        pendingBytes.count
+    }
 
     deinit {
         flushWorkItem?.cancel()
@@ -144,6 +149,7 @@ final class MyAgyTerminalView: LocalProcessTerminalView {
         flushWorkItem?.cancel()
         flushWorkItem = nil
         waitingForSyncEnd = false
+        syncWaitStartedUptime = nil
         pendingBytes.removeAll(keepingCapacity: false)
     }
 
@@ -152,6 +158,7 @@ final class MyAgyTerminalView: LocalProcessTerminalView {
         flushWorkItem?.cancel()
         flushWorkItem = nil
         waitingForSyncEnd = false
+        syncWaitStartedUptime = nil
         guard !isTerminated, !pendingBytes.isEmpty else {
             pendingBytes.removeAll(keepingCapacity: true)
             return
@@ -191,6 +198,9 @@ final class MyAgyTerminalView: LocalProcessTerminalView {
             } else if shellSpecialChars.contains(ch) {
                 result.append("\\")
                 result.append(ch)
+            } else if ch.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+                // Strip ESC / BEL / NUL / control bytes so pasted filenames cannot inject terminal escape sequences.
+                continue
             } else {
                 result.append(ch)
             }
@@ -230,11 +240,25 @@ final class MyAgyTerminalView: LocalProcessTerminalView {
         let unclosedSync = Self.hasUnclosedSynchronizedUpdate(pendingBytes)
         if unclosedSync {
             waitingForSyncEnd = true
-            scheduleFlush(after: Self.syncPendingCoalesceDelay)
+            let now = ProcessInfo.processInfo.systemUptime
+            if let started = syncWaitStartedUptime {
+                let elapsed = now - started
+                if elapsed >= Self.syncPendingCoalesceDelay {
+                    flushPendingDataNow()
+                    return
+                }
+                if flushWorkItem == nil {
+                    scheduleFlush(after: max(0.001, Self.syncPendingCoalesceDelay - elapsed))
+                }
+            } else {
+                syncWaitStartedUptime = now
+                scheduleFlush(after: Self.syncPendingCoalesceDelay)
+            }
         } else if waitingForSyncEnd {
             // The closing ESC[?2026l just arrived: flush on the next run-loop turn
             // so any remaining chunks in the current drain loop still merge cleanly.
             waitingForSyncEnd = false
+            syncWaitStartedUptime = nil
             scheduleFlush(after: 0)
         } else if flushWorkItem == nil {
             scheduleFlush(after: Self.defaultCoalesceDelay)

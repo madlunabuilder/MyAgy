@@ -36,6 +36,7 @@ final class ToolboxContainer {
         created.onDidChange = { [weak self] in
             self?.onTodoStoreChanged?()
         }
+        created.ensureLoaded()
         _todoStore = created
         return created
     }
@@ -94,5 +95,6 @@ final class ToolboxContainer {
         _todoStore?.flushPendingWrites()
         _pomodoroStore?.stopAllTimers()
         _exchangeRateStore?.cancelInFlight()
+        _exchangeRateStore?.flushPendingWrites()
     }
 }

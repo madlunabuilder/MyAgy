@@ -158,6 +158,7 @@ final class ExchangeRateStore: ObservableObject {
     private var lastEditedSide: EditedSide = .source
     private var activeTask: URLSessionDataTask?
     private var lazySession: URLSession?
+    private var fetchGeneration: UInt64 = 0
     private let fetchOverride: ((@escaping (Result<ExchangeRateCache, Error>) -> Void) -> Void)?
 
     private enum EditedSide {
@@ -241,11 +242,12 @@ final class ExchangeRateStore: ObservableObject {
         guard !isLoading else { return }
         isLoading = true
         errorMessage = nil
+        let gen = fetchGeneration
 
         if let fetchOverride {
             fetchOverride { [weak self] result in
                 DispatchQueue.main.async {
-                    self?.handleFetchResult(result)
+                    self?.handleFetchResult(result, generation: gen)
                 }
             }
             return
@@ -253,40 +255,48 @@ final class ExchangeRateStore: ObservableObject {
 
         let session = obtainSession()
         let task = session.dataTask(with: ExchangeRateService.primaryURL) { [weak self] data, response, error in
+            if let urlErr = error as? URLError, urlErr.code == .cancelled {
+                return
+            }
             if let data,
                let http = response as? HTTPURLResponse,
                (200...299).contains(http.statusCode),
                let parsed = ExchangeRateService.parsePrimaryJSON(data) {
                 DispatchQueue.main.async {
-                    self?.handleFetchResult(.success(parsed))
+                    self?.handleFetchResult(.success(parsed), generation: gen)
                 }
                 return
             }
 
-            // Primary failed -> automatically fall back to secondary provider
-            let fallbackTask = session.dataTask(with: ExchangeRateService.fallbackURL) { [weak self] fbData, fbResponse, fbError in
-                if let fbData,
-                   let http = fbResponse as? HTTPURLResponse,
-                   (200...299).contains(http.statusCode),
-                   let parsed = ExchangeRateService.parseFallbackJSON(fbData) {
-                    DispatchQueue.main.async {
-                        self?.handleFetchResult(.success(parsed))
-                    }
-                    return
-                }
-                let err = fbError ?? error ?? NSError(
-                    domain: "ExchangeRateService",
-                    code: -1,
-                    userInfo: [NSLocalizedDescriptionKey: "汇率拉取失败，请检查网络连接后重试"]
-                )
-                DispatchQueue.main.async {
-                    self?.handleFetchResult(.failure(err))
-                }
-            }
+            // Primary failed -> fall back to secondary provider only if still on the same generation.
             DispatchQueue.main.async { [weak self] in
-                self?.activeTask = fallbackTask
+                guard let self, self.fetchGeneration == gen else { return }
+                let fallbackSession = self.obtainSession()
+                let fallbackTask = fallbackSession.dataTask(with: ExchangeRateService.fallbackURL) { [weak self] fbData, fbResponse, fbError in
+                    if let urlErr = fbError as? URLError, urlErr.code == .cancelled {
+                        return
+                    }
+                    if let fbData,
+                       let http = fbResponse as? HTTPURLResponse,
+                       (200...299).contains(http.statusCode),
+                       let parsed = ExchangeRateService.parseFallbackJSON(fbData) {
+                        DispatchQueue.main.async {
+                            self?.handleFetchResult(.success(parsed), generation: gen)
+                        }
+                        return
+                    }
+                    let err = fbError ?? error ?? NSError(
+                        domain: "ExchangeRateService",
+                        code: -1,
+                        userInfo: [NSLocalizedDescriptionKey: "汇率拉取失败，请检查网络连接后重试"]
+                    )
+                    DispatchQueue.main.async {
+                        self?.handleFetchResult(.failure(err), generation: gen)
+                    }
+                }
+                self.activeTask = fallbackTask
+                fallbackTask.resume()
             }
-            fallbackTask.resume()
         }
         activeTask = task
         task.resume()
@@ -381,10 +391,16 @@ final class ExchangeRateStore: ObservableObject {
     }
 
     func cancelInFlight() {
+        fetchGeneration &+= 1
+        isLoading = false
         activeTask?.cancel()
         activeTask = nil
         lazySession?.invalidateAndCancel()
         lazySession = nil
+    }
+
+    func flushPendingWrites() {
+        persistenceQueue.sync {}
     }
 
     // MARK: - Private
@@ -398,9 +414,12 @@ final class ExchangeRateStore: ObservableObject {
         return created
     }
 
-    private func handleFetchResult(_ result: Result<ExchangeRateCache, Error>) {
+    private func handleFetchResult(_ result: Result<ExchangeRateCache, Error>, generation: UInt64) {
+        guard generation == fetchGeneration else { return }
         activeTask = nil
         isLoading = false
+        lazySession?.finishTasksAndInvalidate()
+        lazySession = nil
         switch result {
         case .success(let newCache):
             cache = newCache
@@ -449,24 +468,24 @@ final class ExchangeRateStore: ObservableObject {
     }
 
     private func recalculateTargetFromSource() {
+        guard let val = parseNumber(sourceAmountText) else {
+            targetAmountText = ""
+            return
+        }
         guard let rates = cache?.rates,
-              let val = parseNumber(sourceAmountText),
               let converted = ExchangeRateService.convert(amount: val, from: sourceCurrency, to: targetCurrency, rates: rates) else {
-            if sourceAmountText.isEmpty {
-                targetAmountText = ""
-            }
             return
         }
         targetAmountText = Self.formatAmount(converted)
     }
 
     private func recalculateSourceFromTarget() {
+        guard let val = parseNumber(targetAmountText) else {
+            sourceAmountText = ""
+            return
+        }
         guard let rates = cache?.rates,
-              let val = parseNumber(targetAmountText),
               let converted = ExchangeRateService.convert(amount: val, from: targetCurrency, to: sourceCurrency, rates: rates) else {
-            if targetAmountText.isEmpty {
-                sourceAmountText = ""
-            }
             return
         }
         sourceAmountText = Self.formatAmount(converted)

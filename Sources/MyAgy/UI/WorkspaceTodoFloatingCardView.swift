@@ -1,21 +1,18 @@
 import AppKit
 
 /// Pure AppKit lightweight header capsule button for toggling the workspace Todo floating card.
-final class WorkspaceTodoCapsuleButton: NSView {
+final class WorkspaceTodoCapsuleButton: HoverClickableView {
     private let label = NSTextField(labelWithString: "")
     private var currentTheme: AppTheme = ThemeID.claudeCode.theme
     private var incompleteCount: Int = 0
     private var isCardExpanded: Bool = true
-    private var isHovered: Bool = false
-    private var trackingArea: NSTrackingArea?
-
-    var onTap: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.cornerRadius = 11
         layer?.borderWidth = 0.8
+        showsPointingHandCursor = true
 
         label.translatesAutoresizingMaskIntoConstraints = false
         label.alignment = .center
@@ -37,36 +34,8 @@ final class WorkspaceTodoCapsuleButton: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let existing = trackingArea {
-            removeTrackingArea(existing)
-        }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        isHovered = true
+    override func hoverStateDidChange() {
         updateAppearance()
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        isHovered = false
-        updateAppearance()
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
-        if bounds.contains(pt) {
-            onTap?()
-        }
     }
 
     func update(count: Int, isExpanded: Bool, theme: AppTheme) {
@@ -125,6 +94,10 @@ final class WorkspaceTodoFloatingCardView: NSView {
     var onOpenTodoPanel: (() -> Void)?
     var onCollapse: (() -> Void)?
 
+    var arrangedRowWidthsForTesting: [CGFloat] {
+        rowsStack.arrangedSubviews.map { $0.frame.width }
+    }
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         setup()
@@ -172,7 +145,7 @@ final class WorkspaceTodoFloatingCardView: NSView {
                 self?.onToggleComplete?(id)
             }
             rowsStack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: rowsStack.widthAnchor).isActive = true
+            row.widthAnchor.constraint(equalTo: rowsStack.widthAnchor, constant: -12).isActive = true
         }
 
         if overflowCount > 0 {
@@ -181,7 +154,7 @@ final class WorkspaceTodoFloatingCardView: NSView {
                 self?.onOpenTodoPanel?()
             }
             rowsStack.addArrangedSubview(moreRow)
-            moreRow.widthAnchor.constraint(equalTo: rowsStack.widthAnchor).isActive = true
+            moreRow.widthAnchor.constraint(equalTo: rowsStack.widthAnchor, constant: -12).isActive = true
         }
     }
 
@@ -270,14 +243,12 @@ final class WorkspaceTodoFloatingCardView: NSView {
     }
 }
 
-private final class FloatingTodoRowView: NSView {
+private final class FloatingTodoRowView: HoverClickableView {
     private let itemId: String
     private let isPinned: Bool
     private let theme: AppTheme
     private let checkImage = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
-    private var isHovered = false
-    private var trackingArea: NSTrackingArea?
 
     var onToggle: ((String) -> Void)?
 
@@ -288,6 +259,11 @@ private final class FloatingTodoRowView: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 5
+        showsPointingHandCursor = true
+        onTap = { [weak self] in
+            guard let self else { return }
+            self.onToggle?(self.itemId)
+        }
 
         let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
         let symbol = item.isPinned ? "pin.circle" : "circle"
@@ -326,58 +302,32 @@ private final class FloatingTodoRowView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let existing = trackingArea {
-            removeTrackingArea(existing)
-        }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        isHovered = true
-        layer?.backgroundColor = theme.primaryText.withAlphaComponent(0.06).cgColor
-        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
-        checkImage.image = NSImage(systemSymbolName: "checkmark.circle", accessibilityDescription: "完成待办")?.withSymbolConfiguration(cfg)
-        checkImage.contentTintColor = theme.runningColor
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        isHovered = false
-        layer?.backgroundColor = NSColor.clear.cgColor
-        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
-        let symbol = isPinned ? "pin.circle" : "circle"
-        checkImage.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "完成待办")?.withSymbolConfiguration(cfg)
-        checkImage.contentTintColor = isPinned ? theme.accentColor : theme.secondaryText
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
-        if bounds.contains(pt) {
-            onToggle?(itemId)
+    override func hoverStateDidChange() {
+        if isHovered {
+            layer?.backgroundColor = theme.primaryText.withAlphaComponent(0.06).cgColor
+            let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
+            checkImage.image = NSImage(systemSymbolName: "checkmark.circle", accessibilityDescription: "完成待办")?.withSymbolConfiguration(cfg)
+            checkImage.contentTintColor = theme.runningColor
+        } else {
+            layer?.backgroundColor = NSColor.clear.cgColor
+            let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
+            let symbol = isPinned ? "pin.circle" : "circle"
+            checkImage.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "完成待办")?.withSymbolConfiguration(cfg)
+            checkImage.contentTintColor = isPinned ? theme.accentColor : theme.secondaryText
         }
     }
 }
 
-private final class FloatingTodoMoreButton: NSView {
+private final class FloatingTodoMoreButton: HoverClickableView {
     private let label = NSTextField(labelWithString: "")
     private let theme: AppTheme
-    private var trackingArea: NSTrackingArea?
-
-    var onTap: (() -> Void)?
 
     init(overflowCount: Int, theme: AppTheme) {
         self.theme = theme
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 5
+        showsPointingHandCursor = true
 
         label.translatesAutoresizingMaskIntoConstraints = false
         label.stringValue = "+\(overflowCount) 更多…"
@@ -398,33 +348,9 @@ private final class FloatingTodoMoreButton: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let existing = trackingArea {
-            removeTrackingArea(existing)
-        }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        layer?.backgroundColor = theme.accentColor.withAlphaComponent(0.10).cgColor
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        layer?.backgroundColor = NSColor.clear.cgColor
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
-        if bounds.contains(pt) {
-            onTap?()
-        }
+    override func hoverStateDidChange() {
+        layer?.backgroundColor = isHovered
+            ? theme.accentColor.withAlphaComponent(0.10).cgColor
+            : NSColor.clear.cgColor
     }
 }

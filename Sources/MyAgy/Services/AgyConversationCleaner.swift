@@ -16,14 +16,7 @@ enum AgyConversationCleaner {
             return
         }
 
-        let fm = FileManager.default
-        let home = fm.homeDirectoryForCurrentUser.path
-        let candidates = [
-            "\(home)/.local/bin/agy",
-            "/opt/homebrew/bin/agy",
-            "/usr/local/bin/agy",
-        ]
-        guard let agyPath = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) else {
+        guard let agyPath = SubprocessRunner.resolveAgyExecutablePath() else {
             DispatchQueue.main.async {
                 completion(false, "未找到 agy 可执行文件")
             }
@@ -31,34 +24,16 @@ enum AgyConversationCleaner {
         }
 
         DispatchQueue.global(qos: .userInitiated).async {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: agyPath)
-            process.arguments = ["conversations", "clean", "--yes", conversationId]
-
-            var env = ProcessInfo.processInfo.environment
-            let localBin = "\(home)/.local/bin"
-            let currentPath = env["PATH"] ?? ""
-            if currentPath.isEmpty {
-                env["PATH"] = "\(localBin):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-            } else if !currentPath.split(separator: ":").contains(Substring(localBin)) {
-                env["PATH"] = "\(localBin):\(currentPath)"
-            }
-            process.environment = env
-
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-
-            let sem = DispatchSemaphore(value: 0)
-            process.terminationHandler = { _ in
-                sem.signal()
-            }
-
-            var collectedData = Data()
-            let readGroup = DispatchGroup()
-
+            let result: SubprocessRunner.Output
             do {
-                try process.run()
+                result = try SubprocessRunner.run(
+                    executablePath: agyPath,
+                    arguments: ["conversations", "clean", "--yes", conversationId],
+                    environment: SubprocessRunner.augmentedEnvironment(),
+                    mergeStderrIntoStdout: true,
+                    timeout: 30.0,
+                    gracePeriod: 2.0
+                )
             } catch {
                 DispatchQueue.main.async {
                     completion(false, "无法启动 agy：\(error.localizedDescription)")
@@ -66,28 +41,10 @@ enum AgyConversationCleaner {
                 return
             }
 
-            readGroup.enter()
-            DispatchQueue.global(qos: .utility).async {
-                collectedData = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
-                try? pipe.fileHandleForReading.close()
-                readGroup.leave()
-            }
-
-            let waitResult = sem.wait(timeout: .now() + 30.0)
-            let timedOut = (waitResult == .timedOut)
-            if timedOut {
-                process.terminate()
-                if sem.wait(timeout: .now() + 2.0) == .timedOut, process.isRunning {
-                    _ = kill(process.processIdentifier, SIGKILL)
-                    _ = sem.wait(timeout: .now() + 1.0)
-                }
-            }
-            _ = readGroup.wait(timeout: .now() + 2.0)
-
-            let output = String(decoding: collectedData, as: UTF8.self)
+            let output = String(decoding: result.stdoutData, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let ok = !timedOut && process.terminationStatus == 0
-            let message = timedOut ? "删除超时（超过 30 秒）" : output
+            let ok = !result.timedOut && result.terminationStatus == 0
+            let message = result.timedOut ? "删除超时（超过 30 秒）" : output
 
             DispatchQueue.main.async {
                 completion(ok, message)

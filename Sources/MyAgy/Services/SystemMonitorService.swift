@@ -219,6 +219,7 @@ private final class AppleSMCTemperatureReader {
     private static let offsetKey = 0
     private static let offsetKeyInfoDataSize = 28
     private static let offsetKeyInfoDataType = 32
+    private static let offsetResult = 40
     private static let offsetData8 = 42
     private static let offsetBytes = 48
 
@@ -375,7 +376,7 @@ private final class AppleSMCTemperatureReader {
                 )
             }
         }
-        return kr == KERN_SUCCESS
+        return kr == KERN_SUCCESS && smcOutputBuf[Self.offsetResult] == 0
     }
 
     private static func fourCC(_ s: String) -> UInt32 {
@@ -441,6 +442,7 @@ private final class IOHIDTemperatureReader {
     }
     private var cachedSensors: [CachedSensor] = []
     private var sensorsRefreshedUptime: TimeInterval = 0
+    private var nextSensorProbeUptime: TimeInterval = 0
 
     func readTemperature(validRange: ClosedRange<Double>) -> (celsius: Double, source: String)? {
         guard ensureInitialized(),
@@ -452,7 +454,9 @@ private final class IOHIDTemperatureReader {
         else { return nil }
 
         let nowUptime = ProcessInfo.processInfo.systemUptime
-        if cachedSensors.isEmpty || (nowUptime - sensorsRefreshedUptime) >= 300.0 {
+        let shouldProbe = (cachedSensors.isEmpty && nowUptime >= nextSensorProbeUptime)
+            || (!cachedSensors.isEmpty && (nowUptime - sensorsRefreshedUptime) >= 300.0)
+        if shouldProbe {
             if let servicesCF = fnCopyServices(client)?.takeRetainedValue() {
                 let count = CFArrayGetCount(servicesCF)
                 var next: [CachedSensor] = []
@@ -473,6 +477,13 @@ private final class IOHIDTemperatureReader {
                 }
                 cachedSensors = next
                 sensorsRefreshedUptime = nowUptime
+                if cachedSensors.isEmpty {
+                    nextSensorProbeUptime = nowUptime + 60.0
+                } else {
+                    nextSensorProbeUptime = 0
+                }
+            } else {
+                nextSensorProbeUptime = nowUptime + 60.0
             }
         }
 
@@ -505,8 +516,9 @@ private final class IOHIDTemperatureReader {
         if fallbackCount > 0 {
             return (fallbackSum / Double(fallbackCount), "传感器")
         }
-        // Force refresh on next call if cached sensors stopped responding
+        // Back off for 60s before re-enumerating if cached sensors stopped returning valid readings.
         cachedSensors.removeAll(keepingCapacity: true)
+        nextSensorProbeUptime = nowUptime + 60.0
         return nil
     }
 
@@ -525,6 +537,7 @@ private final class IOHIDTemperatureReader {
             let symCopyEvent = dlsym(handle, "IOHIDServiceClientCopyEvent"),
             let symGetFloat = dlsym(handle, "IOHIDEventGetFloatValue")
         else {
+            dlclose(handle)
             return false
         }
 
@@ -536,6 +549,7 @@ private final class IOHIDTemperatureReader {
         let getFloatFn = unsafeBitCast(symGetFloat, to: GetFloatValueFn.self)
 
         guard let created = createFn(kCFAllocatorDefault)?.takeRetainedValue() else {
+            dlclose(handle)
             return false
         }
 

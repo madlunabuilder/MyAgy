@@ -82,10 +82,16 @@ final class PomodoroStore: ObservableObject {
 
     private var targetEndDate: Date?
     private var pausedRemaining: TimeInterval?
+    private var activePhaseTotalSeconds: Int?
     private var tickTimer: Timer?
     private var completionWorkItem: DispatchWorkItem?
+    private var wakeObserver: NSObjectProtocol?
     private var isWindowVisible: Bool = true
     private let suppressSystemAlerts: Bool
+
+    var hasArmedCompletionTimerForTesting: Bool {
+        completionWorkItem != nil
+    }
 
     init(config: PomodoroConfig = PomodoroConfig(), suppressSystemAlerts: Bool = false) {
         let clamped = PomodoroConfig.clamped(
@@ -97,14 +103,26 @@ final class PomodoroStore: ObservableObject {
         self.config = clamped
         self.remainingSeconds = clamped.durationSeconds(for: .focus)
         self.suppressSystemAlerts = suppressSystemAlerts
+        if !suppressSystemAlerts {
+            self.wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.reconcile(now: Date())
+            }
+        }
     }
 
     deinit {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
         stopAllTimers()
     }
 
     var totalPhaseSeconds: Int {
-        max(1, config.durationSeconds(for: phase))
+        max(1, max(remainingSeconds, activePhaseTotalSeconds ?? config.durationSeconds(for: phase)))
     }
 
     var progress: Double {
@@ -128,8 +146,13 @@ final class PomodoroStore: ObservableObject {
         let secondsToRun: TimeInterval
         if runState == .paused, let paused = pausedRemaining, paused > 0 {
             secondsToRun = paused
+            if activePhaseTotalSeconds == nil {
+                activePhaseTotalSeconds = max(Int(ceil(paused)), config.durationSeconds(for: phase))
+            }
         } else {
-            secondsToRun = TimeInterval(config.durationSeconds(for: phase))
+            let phaseDuration = config.durationSeconds(for: phase)
+            activePhaseTotalSeconds = phaseDuration
+            secondsToRun = TimeInterval(phaseDuration)
         }
         pausedRemaining = nil
         targetEndDate = now.addingTimeInterval(secondsToRun)
@@ -168,6 +191,7 @@ final class PomodoroStore: ObservableObject {
         stopAllTimers()
         targetEndDate = nil
         pausedRemaining = nil
+        activePhaseTotalSeconds = nil
         lastCompletionBanner = nil
         advancePhase(countCompletedRound: phase == .focus)
         runState = .idle
@@ -179,6 +203,7 @@ final class PomodoroStore: ObservableObject {
         stopAllTimers()
         targetEndDate = nil
         pausedRemaining = nil
+        activePhaseTotalSeconds = nil
         lastCompletionBanner = nil
         runState = .idle
         remainingSeconds = config.durationSeconds(for: phase)
@@ -190,6 +215,7 @@ final class PomodoroStore: ObservableObject {
         stopAllTimers()
         targetEndDate = nil
         pausedRemaining = nil
+        activePhaseTotalSeconds = nil
         lastCompletionBanner = nil
         phase = .focus
         runState = .idle
@@ -202,6 +228,7 @@ final class PomodoroStore: ObservableObject {
         stopAllTimers()
         targetEndDate = nil
         pausedRemaining = nil
+        activePhaseTotalSeconds = nil
         lastCompletionBanner = nil
         phase = newPhase
         runState = .idle
@@ -257,6 +284,9 @@ final class PomodoroStore: ObservableObject {
             remainingSeconds = nextDisplay
             notifyStatusChange()
         }
+        if !isWindowVisible {
+            scheduleCompletionWorkItem(delay: left)
+        }
     }
 
     func stopAllTimers() {
@@ -273,6 +303,7 @@ final class PomodoroStore: ObservableObject {
         stopAllTimers()
         targetEndDate = nil
         pausedRemaining = nil
+        activePhaseTotalSeconds = nil
         advancePhase(countCompletedRound: finishedPhase == .focus)
         runState = .idle
         remainingSeconds = config.durationSeconds(for: phase)
@@ -310,16 +341,21 @@ final class PomodoroStore: ObservableObject {
     private func scheduleTimers(from now: Date) {
         stopAllTimers()
         guard let end = targetEndDate else { return }
-        let delay = max(0.05, end.timeIntervalSince(now))
-        let item = DispatchWorkItem { [weak self] in
-            self?.reconcile(now: Date())
-        }
-        completionWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        scheduleCompletionWorkItem(delay: end.timeIntervalSince(now))
 
         if isWindowVisible {
             startUITickTimer()
         }
+    }
+
+    private func scheduleCompletionWorkItem(delay: TimeInterval) {
+        completionWorkItem?.cancel()
+        let clampedDelay = max(0.05, delay)
+        let item = DispatchWorkItem { [weak self] in
+            self?.reconcile(now: Date())
+        }
+        completionWorkItem = item
+        DispatchQueue.main.asyncAfter(wallDeadline: .now() + clampedDelay, execute: item)
     }
 
     private func startUITickTimer() {

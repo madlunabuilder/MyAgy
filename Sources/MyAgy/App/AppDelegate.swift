@@ -8,7 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMainMenu()
-        sessionStore.load()
+        sessionStore.loadPreferencesOnly()
 
         let controller = MainWindowController(
             sessionStore: sessionStore,
@@ -17,6 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         self.mainWindowController = controller
         controller.showWindow(nil)
+        controller.performInitialDiscoveryAsync()
         NSApp.activate(ignoringOtherApps: true)
     }
 

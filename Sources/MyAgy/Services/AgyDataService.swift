@@ -24,13 +24,14 @@ final class AgyDataService {
     }
 
     let agyDirectoryURL: URL
+    private let usesCustomAgyDirectory: Bool
     private let fileManager = FileManager.default
     private let stateLock = NSLock()
     private var lastSignature: String = ""
     private var lastAnnotationsDirStamp: String = ""
     private var annotationCache: [String: AnnotationCacheEntry] = [:]
 
-    private static let cachedHomePath = FileManager.default.homeDirectoryForCurrentUser.path
+    private static let cachedHomePath = StatuslineIPCPolicy.cachedHomePath
     private static let formatterLock = NSLock()
 
     private static let isoWithFractional: ISO8601DateFormatter = {
@@ -45,20 +46,13 @@ final class AgyDataService {
         return f
     }()
 
-    private static let mmddFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "MM-dd"
-        return f
-    }()
-
     private static let sqliteFormatters: [DateFormatter] = {
         let patterns = [
             "yyyy-MM-dd HH:mm:ss.SSSSSSXXXXX",
             "yyyy-MM-dd HH:mm:ss.SSSXXXXX",
             "yyyy-MM-dd HH:mm:ssXXXXX",
             "yyyy-MM-dd HH:mm:ss.SSSSSS",
-            "yyyy-MM-dd HH:mm:ss"
+            "yyyy-MM-dd HH:mm:ss",
         ]
         return patterns.map { pattern in
             let f = DateFormatter()
@@ -82,128 +76,111 @@ final class AgyDataService {
                 .appendingPathComponent(".gemini/antigravity-cli", isDirectory: true)
                 .path
         }
+        let isOverride = (agyDirectoryOverride?.isEmpty == false) || (envDir?.isEmpty == false)
+        self.usesCustomAgyDirectory = isOverride
         self.agyDirectoryURL = URL(fileURLWithPath: resolved, isDirectory: true)
-    }
-
-    func hasExternalDataChanged() -> Bool {
-        let current = computeChangeSignature()
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        if current != lastSignature {
-            lastSignature = current
-            return true
-        }
-        return false
     }
 
     var databaseFileExists: Bool {
         fileManager.fileExists(atPath: agyDirectoryURL.appendingPathComponent("conversation_summaries.db").path)
     }
 
-    func discover() -> (conversations: [DiscoveredConversation]?, trustedWorkspaces: [String]) {
-        let sig = computeChangeSignature()
-        stateLock.lock()
-        lastSignature = sig
-        stateLock.unlock()
-        let trusted = loadTrustedWorkspaces()
-        let conversations = loadConversationsFromSQLite()
-        return (conversations, trusted)
-    }
-
     /// Thread-safe combined check + discover for background polling.
     /// Returns `nil` if external data has not changed and `force == false`.
+    /// Only advances `lastSignature` after a successful SQLite read so transient failures retry automatically.
     func discoverIfChanged(force: Bool) -> (conversations: [DiscoveredConversation]?, trustedWorkspaces: [String])? {
         let current = computeChangeSignature()
         if !force {
             stateLock.lock()
             let unchanged = (current == lastSignature)
-            if !unchanged {
-                lastSignature = current
-            }
             stateLock.unlock()
             if unchanged {
                 return nil
             }
-        } else {
+        }
+
+        let trusted = loadTrustedWorkspaces()
+        let conversations = loadConversationsFromSQLite(force: force)
+        if conversations != nil || !databaseFileExists {
             stateLock.lock()
             lastSignature = current
             stateLock.unlock()
         }
-        let trusted = loadTrustedWorkspaces()
-        let conversations = loadConversationsFromSQLite()
         return (conversations, trusted)
     }
 
     // MARK: - 3-Tier Read-Only SQLite Open (WAL-safe)
+
+    private static func openValidatedHandle(
+        pathOrURI: String,
+        flags: Int32,
+        busyTimeoutMs: Int32 = 0,
+        cleanupPaths: [String] = []
+    ) -> ReadOnlySQLiteHandle? {
+        var rawDB: OpaquePointer?
+        let rc = sqlite3_open_v2(pathOrURI, &rawDB, flags, nil)
+        guard rc == SQLITE_OK, let db = rawDB else {
+            if let rawDB { sqlite3_close(rawDB) }
+            return nil
+        }
+        if busyTimeoutMs > 0 {
+            sqlite3_busy_timeout(db, busyTimeoutMs)
+        }
+        var probe: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT 1 FROM conversation_summaries LIMIT 1;", -1, &probe, nil) == SQLITE_OK {
+            sqlite3_finalize(probe)
+            return ReadOnlySQLiteHandle(db: db, cleanupPaths: cleanupPaths)
+        }
+        if let probe { sqlite3_finalize(probe) }
+        sqlite3_close(db)
+        return nil
+    }
 
     static func openReadOnlySQLite(dbPath: String) -> ReadOnlySQLiteHandle? {
         let fm = FileManager.default
         guard fm.fileExists(atPath: dbPath) else { return nil }
 
         // 1. Direct read-only open
-        var db: OpaquePointer?
-        if sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
-           let directDB = db {
-            sqlite3_busy_timeout(directDB, 300)
-            var probe: OpaquePointer?
-            if sqlite3_prepare_v2(directDB, "SELECT 1 FROM conversation_summaries LIMIT 1;", -1, &probe, nil) == SQLITE_OK {
-                sqlite3_finalize(probe)
-                return ReadOnlySQLiteHandle(db: directDB, cleanupPaths: [])
-            }
-            if let probe { sqlite3_finalize(probe) }
-            sqlite3_close(directDB)
-        } else if let directDB = db {
-            sqlite3_close(directDB)
+        if let direct = openValidatedHandle(
+            pathOrURI: dbPath,
+            flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX,
+            busyTimeoutMs: 300
+        ) {
+            return direct
         }
 
         // 2. If non-empty -wal exists without usable -shm, copy .db + -wal to isolated /tmp snapshot
         let walPath = dbPath + "-wal"
-        if let attrs = try? fm.attributesOfItem(atPath: walPath),
-           let walSize = (attrs[.size] as? NSNumber)?.uint64Value,
-           walSize > 0 {
+        if let walStamp = StatuslineIPCPolicy.fileStamp(atPath: walPath, fileManager: fm), walStamp.size > 0 {
             let stamp = "\(getpid())_\(UUID().uuidString)"
             let tmpDB = "/tmp/myagy_ro_snap_\(stamp).db"
             let tmpWal = tmpDB + "-wal"
             let tmpShm = tmpDB + "-shm"
+            let cleanupPaths = [tmpDB, tmpWal, tmpShm]
             do {
                 try fm.copyItem(atPath: dbPath, toPath: tmpDB)
                 try fm.copyItem(atPath: walPath, toPath: tmpWal)
-                var snapDB: OpaquePointer?
-                if sqlite3_open_v2(tmpDB, &snapDB, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
-                   let snapDB {
-                    var probe: OpaquePointer?
-                    if sqlite3_prepare_v2(snapDB, "SELECT 1 FROM conversation_summaries LIMIT 1;", -1, &probe, nil) == SQLITE_OK {
-                        sqlite3_finalize(probe)
-                        return ReadOnlySQLiteHandle(db: snapDB, cleanupPaths: [tmpDB, tmpWal, tmpShm])
-                    }
-                    if let probe { sqlite3_finalize(probe) }
-                    sqlite3_close(snapDB)
+                if let snap = openValidatedHandle(
+                    pathOrURI: tmpDB,
+                    flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX,
+                    cleanupPaths: cleanupPaths
+                ) {
+                    return snap
                 }
             } catch {
                 // Fall through to immutable URI
             }
-            try? fm.removeItem(atPath: tmpDB)
-            try? fm.removeItem(atPath: tmpWal)
-            try? fm.removeItem(atPath: tmpShm)
+            for p in cleanupPaths {
+                try? fm.removeItem(atPath: p)
+            }
         }
 
         // 3. Immutable URI fallback
         let encodedURI = URL(fileURLWithPath: dbPath).absoluteString + "?immutable=1"
-        var immDB: OpaquePointer?
-        if sqlite3_open_v2(encodedURI, &immDB, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
-           let immDB {
-            var probe: OpaquePointer?
-            if sqlite3_prepare_v2(immDB, "SELECT 1 FROM conversation_summaries LIMIT 1;", -1, &probe, nil) == SQLITE_OK {
-                sqlite3_finalize(probe)
-                return ReadOnlySQLiteHandle(db: immDB, cleanupPaths: [])
-            }
-            if let probe { sqlite3_finalize(probe) }
-            sqlite3_close(immDB)
-        } else if let immDB {
-            sqlite3_close(immDB)
-        }
-
-        return nil
+        return openValidatedHandle(
+            pathOrURI: encodedURI,
+            flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX
+        )
     }
 
     static func closeReadOnlySQLite(_ handle: ReadOnlySQLiteHandle) {
@@ -214,7 +191,99 @@ final class AgyDataService {
         }
     }
 
-    // MARK: - Trusted Workspaces
+    // MARK: - Model Resolution (Read-Only)
+
+    static func sanitizeModelSpec(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.count <= 128 else {
+            return nil
+        }
+        for scalar in trimmed.unicodeScalars {
+            if scalar.value < 0x20 || scalar.value == 0x7F {
+                return nil
+            }
+        }
+        return trimmed
+    }
+
+    func loadDefaultModelFromSettings() -> String? {
+        let settingsURL = agyDirectoryURL.appendingPathComponent("settings.json")
+        guard let data = try? Data(contentsOf: settingsURL),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return Self.sanitizeModelSpec(json["model"] as? String)
+    }
+
+    func loadLastConversationModelFromTranscript(conversationId: String) -> String? {
+        let cid = conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cid.isEmpty,
+              !cid.contains("/"),
+              !cid.contains("\\"),
+              !cid.contains("..") else {
+            return nil
+        }
+
+        var candidates = [
+            agyDirectoryURL
+                .appendingPathComponent("brain", isDirectory: true)
+                .appendingPathComponent(cid, isDirectory: true)
+                .appendingPathComponent(".system_generated/logs/transcript.jsonl", isDirectory: false)
+                .path
+        ]
+        if !usesCustomAgyDirectory {
+            candidates.append(
+                Self.cachedHomePath + "/.gemini/antigravity/brain/\(cid)/.system_generated/logs/transcript.jsonl"
+            )
+        }
+
+        let maxTailBytes: UInt64 = 65_536
+        for path in candidates {
+            guard fileManager.fileExists(atPath: path),
+                  let fh = FileHandle(forReadingAtPath: path) else {
+                continue
+            }
+            defer { try? fh.close() }
+
+            let size = (try? fileManager.attributesOfItem(atPath: path)[.size] as? NSNumber)?.uint64Value ?? 0
+            guard size > 0 else { continue }
+            let startOffset: UInt64 = (size > maxTailBytes) ? (size - maxTailBytes) : 0
+            do {
+                try fh.seek(toOffset: startOffset)
+                guard let chunk = try fh.readToEnd(), !chunk.isEmpty else { continue }
+                var lines = chunk.split(separator: 0x0A, omittingEmptySubsequences: true)
+                if startOffset > 0 && lines.count > 1 {
+                    lines.removeFirst()
+                }
+
+                var fallbackModel: String? = nil
+                for lineSlice in lines.reversed() {
+                    guard let obj = try? JSONSerialization.jsonObject(with: Data(lineSlice)) as? [String: Any] else {
+                        continue
+                    }
+                    guard (obj["source"] as? String) == "MODEL",
+                          let model = Self.sanitizeModelSpec(obj["model"] as? String) else {
+                        continue
+                    }
+                    if (obj["type"] as? String) == "PLANNER_RESPONSE" {
+                        return model
+                    }
+                    if fallbackModel == nil {
+                        fallbackModel = model
+                    }
+                }
+                if let fallbackModel {
+                    return fallbackModel
+                }
+            } catch {
+                continue
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Trusted Workspaces & Path Normalization
 
     private func loadTrustedWorkspaces() -> [String] {
         let settingsURL = agyDirectoryURL.appendingPathComponent("settings.json")
@@ -249,7 +318,7 @@ final class AgyDataService {
 
     // MARK: - SQLite Discovery
 
-    private func loadConversationsFromSQLite() -> [DiscoveredConversation]? {
+    private func loadConversationsFromSQLite(force: Bool) -> [DiscoveredConversation]? {
         let dbURL = agyDirectoryURL.appendingPathComponent("conversation_summaries.db")
         guard fileManager.fileExists(atPath: dbURL.path) else {
             return []
@@ -279,9 +348,9 @@ final class AgyDataService {
         defer { sqlite3_finalize(stmt) }
 
         let annotationsDirPath = agyDirectoryURL.appendingPathComponent("annotations", isDirectory: true).path
-        let currentAnnotationsDirStamp = fileStamp(atPath: annotationsDirPath)
+        let currentAnnotationsDirStamp = StatuslineIPCPolicy.fileStampString(atPath: annotationsDirPath, fileManager: fileManager)
         stateLock.lock()
-        let annotationsDirUnchanged = (currentAnnotationsDirStamp == lastAnnotationsDirStamp && !lastAnnotationsDirStamp.isEmpty)
+        let annotationsDirUnchanged = !force && (currentAnnotationsDirStamp == lastAnnotationsDirStamp && !lastAnnotationsDirStamp.isEmpty)
         lastAnnotationsDirStamp = currentAnnotationsDirStamp
         stateLock.unlock()
 
@@ -289,46 +358,52 @@ final class AgyDataService {
         var results: [DiscoveredConversation] = []
         results.reserveCapacity(64)
         var seenIds: Set<String> = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+
+        var stepRC = sqlite3_step(stmt)
+        while stepRC == SQLITE_ROW {
             let id = columnText(stmt, index: 0)
-            guard !id.isEmpty else { continue }
-            seenIds.insert(id)
+            if !id.isEmpty {
+                seenIds.insert(id)
+                let dbTitle = columnText(stmt, index: 1)
+                let preview = columnText(stmt, index: 2)
+                if !preview.contains("请以资深 macOS SwiftUI 交互设计师") {
+                    let workspaceURIs = columnText(stmt, index: 3)
+                    let projectId = columnText(stmt, index: 4)
+                    let stepCount = Int(sqlite3_column_int(stmt, 5))
+                    let modifiedStr = columnText(stmt, index: 6)
 
-            let dbTitle = columnText(stmt, index: 1)
-            let preview = columnText(stmt, index: 2)
-            if preview.contains("请以资深 macOS SwiftUI 交互设计师") {
-                continue
+                    let annotationTitle = loadAnnotationTitle(
+                        conversationId: id,
+                        annotationsDirUnchanged: annotationsDirUnchanged
+                    )
+                    let title = resolveTitle(
+                        id: id,
+                        annotationTitle: annotationTitle,
+                        dbTitle: dbTitle,
+                        preview: preview
+                    )
+                    let workspacePath = resolveWorkspacePath(workspaceURIsJSON: workspaceURIs, projectId: projectId)
+                    let modifiedAt = parseDate(modifiedStr) ?? Date(timeIntervalSince1970: 0)
+                    let relText = SessionItem.relativeText(for: modifiedAt, now: now)
+
+                    results.append(
+                        DiscoveredConversation(
+                            id: id,
+                            title: title,
+                            workspacePath: workspacePath,
+                            stepCount: stepCount,
+                            lastModifiedAt: modifiedAt,
+                            relativeTimeText: relText
+                        )
+                    )
+                }
             }
+            stepRC = sqlite3_step(stmt)
+        }
 
-            let workspaceURIs = columnText(stmt, index: 3)
-            let projectId = columnText(stmt, index: 4)
-            let stepCount = Int(sqlite3_column_int(stmt, 5))
-            let modifiedStr = columnText(stmt, index: 6)
-
-            let annotationTitle = loadAnnotationTitle(
-                conversationId: id,
-                annotationsDirUnchanged: annotationsDirUnchanged
-            )
-            let title = resolveTitle(
-                id: id,
-                annotationTitle: annotationTitle,
-                dbTitle: dbTitle,
-                preview: preview
-            )
-            let workspacePath = resolveWorkspacePath(workspaceURIsJSON: workspaceURIs, projectId: projectId)
-            let modifiedAt = parseDate(modifiedStr) ?? Date(timeIntervalSince1970: 0)
-            let relText = formatRelativeTime(modifiedAt, now: now)
-
-            results.append(
-                DiscoveredConversation(
-                    id: id,
-                    title: title,
-                    workspacePath: workspacePath,
-                    stepCount: stepCount,
-                    lastModifiedAt: modifiedAt,
-                    relativeTimeText: relText
-                )
-            )
+        // Guard against mid-query SQLITE_BUSY / SQLITE_IOERR returning a partial list and wiping sessions.
+        guard stepRC == SQLITE_DONE else {
+            return nil
         }
 
         stateLock.lock()
@@ -371,6 +446,120 @@ final class AgyDataService {
         return nil
     }
 
+    // MARK: - Protobuf Text Format Annotation Parser
+
+    static func parseProtobufTextTitle(_ content: String) -> String? {
+        let bytes = Array(content.utf8)
+        let n = bytes.count
+        let key: [UInt8] = [0x74, 0x69, 0x74, 0x6C, 0x65] // "title"
+        let kLen = key.count
+
+        func isBoundaryBefore(_ idx: Int) -> Bool {
+            if idx == 0 { return true }
+            let b = bytes[idx - 1]
+            let isWordChar = (b >= 0x30 && b <= 0x39)
+                || (b >= 0x41 && b <= 0x5A)
+                || (b >= 0x61 && b <= 0x7A)
+                || b == 0x5F
+            return !isWordChar
+        }
+
+        func hexValue(_ b: UInt8) -> UInt8? {
+            if b >= 0x30 && b <= 0x39 { return b - 0x30 }
+            if b >= 0x41 && b <= 0x46 { return b - 0x41 + 10 }
+            if b >= 0x61 && b <= 0x66 { return b - 0x61 + 10 }
+            return nil
+        }
+
+        var i = 0
+        while i + kLen < n {
+            if bytes[i] == key[0] && isBoundaryBefore(i) {
+                var matched = true
+                for k in 1..<kLen where bytes[i + k] != key[k] {
+                    matched = false
+                    break
+                }
+                if matched {
+                    var p = i + kLen
+                    while p < n && (bytes[p] == 0x20 || bytes[p] == 0x09) {
+                        p += 1
+                    }
+                    if p < n && bytes[p] == 0x3A { // ':'
+                        p += 1
+                        while p < n && (bytes[p] == 0x20 || bytes[p] == 0x09) {
+                            p += 1
+                        }
+                        if p < n && bytes[p] == 0x22 { // '"'
+                            p += 1
+                            var outBytes: [UInt8] = []
+                            outBytes.reserveCapacity(64)
+                            while p < n {
+                                let b = bytes[p]
+                                if b == 0x22 { // closing '"'
+                                    let decoded = String(decoding: outBytes, as: UTF8.self)
+                                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                                    return decoded.isEmpty ? nil : decoded
+                                }
+                                if b == 0x5C, p + 1 < n { // '\'
+                                    let next = bytes[p + 1]
+                                    switch next {
+                                    case 0x6E: // n
+                                        outBytes.append(0x0A); p += 2
+                                    case 0x72: // r
+                                        outBytes.append(0x0D); p += 2
+                                    case 0x74: // t
+                                        outBytes.append(0x09); p += 2
+                                    case 0x22: // "
+                                        outBytes.append(0x22); p += 2
+                                    case 0x27: // '
+                                        outBytes.append(0x27); p += 2
+                                    case 0x5C: // \
+                                        outBytes.append(0x5C); p += 2
+                                    case 0x30...0x37: // octal \[0-7]{1,3}
+                                        var val: UInt16 = UInt16(next - 0x30)
+                                        var consumed = 2
+                                        if p + 2 < n && bytes[p + 2] >= 0x30 && bytes[p + 2] <= 0x37 {
+                                            val = (val << 3) | UInt16(bytes[p + 2] - 0x30)
+                                            consumed = 3
+                                            if p + 3 < n && bytes[p + 3] >= 0x30 && bytes[p + 3] <= 0x37 {
+                                                val = (val << 3) | UInt16(bytes[p + 3] - 0x30)
+                                                consumed = 4
+                                            }
+                                        }
+                                        outBytes.append(UInt8(truncatingIfNeeded: val))
+                                        p += consumed
+                                    case 0x78, 0x58: // \xHH
+                                        if p + 2 < n, let hi = hexValue(bytes[p + 2]) {
+                                            if p + 3 < n, let lo = hexValue(bytes[p + 3]) {
+                                                outBytes.append((hi << 4) | lo)
+                                                p += 4
+                                            } else {
+                                                outBytes.append(hi)
+                                                p += 3
+                                            }
+                                        } else {
+                                            outBytes.append(next)
+                                            p += 2
+                                        }
+                                    default:
+                                        outBytes.append(next)
+                                        p += 2
+                                    }
+                                    continue
+                                }
+                                outBytes.append(b)
+                                p += 1
+                            }
+                            return nil
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+        return nil
+    }
+
     private func loadAnnotationTitle(conversationId: String, annotationsDirUnchanged: Bool) -> String? {
         stateLock.lock()
         let cached = annotationCache[conversationId]
@@ -385,49 +574,20 @@ final class AgyDataService {
             .appendingPathComponent("\(conversationId).pbtxt")
         let pbtxtPath = pbtxtURL.path
 
-        guard let attrs = try? fileManager.attributesOfItem(atPath: pbtxtPath) else {
+        guard let stamp = StatuslineIPCPolicy.fileStamp(atPath: pbtxtPath, fileManager: fileManager) else {
             stateLock.lock()
             annotationCache[conversationId] = AnnotationCacheEntry(existed: false, mtimeMs: 0, size: 0, title: nil)
             stateLock.unlock()
             return nil
         }
 
-        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let mtimeMs = Int64(mtime * 1000)
-
-        if let cached, cached.existed && cached.mtimeMs == mtimeMs && cached.size == size {
+        if let cached, cached.existed && cached.mtimeMs == stamp.mtimeMs && cached.size == stamp.size {
             return cached.title
         }
 
         let parsedTitle: String?
-        if let content = try? String(contentsOf: pbtxtURL, encoding: .utf8),
-           let titleRange = content.range(of: "title:\"") {
-            var idx = titleRange.upperBound
-            var extracted = ""
-            var escaped = false
-            while idx < content.endIndex {
-                let ch = content[idx]
-                if escaped {
-                    switch ch {
-                    case "n": extracted.append("\n")
-                    case "t": extracted.append("\t")
-                    case "\"": extracted.append("\"")
-                    case "\\": extracted.append("\\")
-                    default: extracted.append(ch)
-                    }
-                    escaped = false
-                } else if ch == "\\" {
-                    escaped = true
-                } else if ch == "\"" {
-                    break
-                } else {
-                    extracted.append(ch)
-                }
-                idx = content.index(after: idx)
-            }
-            let trimmed = extracted.trimmingCharacters(in: .whitespacesAndNewlines)
-            parsedTitle = trimmed.isEmpty ? nil : trimmed
+        if let content = try? String(contentsOf: pbtxtURL, encoding: .utf8) {
+            parsedTitle = Self.parseProtobufTextTitle(content)
         } else {
             parsedTitle = nil
         }
@@ -435,8 +595,8 @@ final class AgyDataService {
         stateLock.lock()
         annotationCache[conversationId] = AnnotationCacheEntry(
             existed: true,
-            mtimeMs: mtimeMs,
-            size: size,
+            mtimeMs: stamp.mtimeMs,
+            size: stamp.size,
             title: parsedTitle
         )
         stateLock.unlock()
@@ -489,25 +649,6 @@ final class AgyDataService {
         return nil
     }
 
-    private func formatRelativeTime(_ date: Date, now: Date) -> String {
-        guard date.timeIntervalSince1970 > 0 else { return "" }
-        let diff = now.timeIntervalSince(date)
-        if diff < 60 { return "刚刚" }
-        if diff < 3600 { return "\(Int(diff / 60)) 分钟前" }
-        if diff < 86400 { return "\(Int(diff / 3600)) 小时前" }
-        if diff < 86400 * 7 { return "\(Int(diff / 86400)) 天前" }
-        Self.formatterLock.lock()
-        defer { Self.formatterLock.unlock() }
-        return Self.mmddFormatter.string(from: date)
-    }
-
-    private func fileStamp(atPath path: String) -> String {
-        guard let attrs = try? fileManager.attributesOfItem(atPath: path) else { return "0:0" }
-        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        return "\(Int64(mtime * 1000)):\(size)"
-    }
-
     private func computeChangeSignature() -> String {
         let paths = [
             agyDirectoryURL.appendingPathComponent("conversation_summaries.db").path,
@@ -515,6 +656,6 @@ final class AgyDataService {
             agyDirectoryURL.appendingPathComponent("settings.json").path,
             agyDirectoryURL.appendingPathComponent("annotations").path,
         ]
-        return paths.map { fileStamp(atPath: $0) }.joined(separator: "|")
+        return paths.map { StatuslineIPCPolicy.fileStampString(atPath: $0, fileManager: fileManager) }.joined(separator: "|")
     }
 }

@@ -33,7 +33,15 @@ ANSI_RE = re.compile(r"\033\[[0-9;]*m")
 AUTH_LOG_RE = re.compile(
     r"applyAuthResult:\s*email=([^\s,]+)|OAuth:\s*authenticated successfully as\s+([^\s,]+)|(Logging out current user)"
 )
-CACHE_DIR = os.environ.get("AGY_STATUSLINE_CACHE_DIR") or os.path.expanduser("~/.cache/agy-statusline")
+def _resolve_cache_dir() -> str:
+    for env_key in ("AGY_STATUSLINE_CACHE_DIR", "MYAGY_DATA_DIR", "MYAGY_AGY_DIR"):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            return val
+    return os.path.expanduser("~/.cache/agy-statusline")
+
+
+CACHE_DIR = _resolve_cache_dir()
 CACHE_PATH = os.path.join(CACHE_DIR, "speed_cache.json")
 PREFS_PATH = os.path.join(CACHE_DIR, "ui_prefs.json")
 LIVE_STATE_PATH = os.path.join(CACHE_DIR, "live_state.json")
@@ -41,7 +49,9 @@ CONV_STATE_DIR = os.path.join(CACHE_DIR, "conv_state")
 PENDING_MAP_DIR = os.path.join(CACHE_DIR, "pending_map")
 OVERRIDES_PATH = os.path.join(CACHE_DIR, "conv_overrides.json")
 GEOM_PATH = os.path.join(CACHE_DIR, "window_geometry.json")
-CLI_DIR = os.environ.get("MYAGY_AGY_DIR") or os.path.expanduser("~/.gemini/antigravity-cli")
+_ENV_AGY_DIR = (os.environ.get("MYAGY_AGY_DIR") or "").strip()
+CLI_DIR = _ENV_AGY_DIR or os.path.expanduser("~/.gemini/antigravity-cli")
+_ISO_FRAC_RE = re.compile(r"\.(\d+)(?=(?:[+-]\d{2}:?\d{2}|$))")
 
 EFFORT_LABELS = {
     "low": "Low",
@@ -181,13 +191,21 @@ def format_datetime_lunar_line(now_dt=None) -> str:
 def parse_iso(ts):
     if not ts or not isinstance(ts, str):
         return None
-    s = ts.strip()
-    if s.endswith("Z"):
-        s = s[:-1] + "+00:00"
-    dt = datetime.fromisoformat(s)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp()
+    try:
+        s = ts.strip()
+        if not s:
+            return None
+        if s.endswith(("Z", "z")):
+            s = s[:-1] + "+00:00"
+        s = _ISO_FRAC_RE.sub(lambda m: "." + (m.group(1)[:6].ljust(6, "0")), s)
+        if len(s) >= 5 and s[-5] in ("+", "-") and s[-4:].isdigit():
+            s = s[:-2] + ":" + s[-2:]
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
 
 
 def fmt_tok(n):
@@ -269,22 +287,29 @@ def load_json_file(path):
 
 
 def save_json_file(path, data):
+    tmp = f"{path}.{os.getpid()}.tmp"
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = f"{path}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)
         os.replace(tmp, path)
     except Exception:
-        pass
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
 
 
 def resolve_transcript_path(transcript_path, conversation_id):
     if transcript_path and transcript_path.endswith(".jsonl") and os.path.isfile(transcript_path):
         return transcript_path
     if conversation_id:
-        for base in ("~/.gemini/antigravity-cli/brain", "~/.gemini/antigravity/brain"):
-            cand = os.path.expanduser(f"{base}/{conversation_id}/.system_generated/logs/transcript.jsonl")
+        brain_bases = [os.path.join(CLI_DIR, "brain")]
+        if not _ENV_AGY_DIR:
+            brain_bases.append(os.path.expanduser("~/.gemini/antigravity/brain"))
+        for base in brain_bases:
+            cand = os.path.join(base, conversation_id, ".system_generated", "logs", "transcript.jsonl")
             if os.path.isfile(cand):
                 return cand
     if transcript_path and os.path.isfile(transcript_path):
@@ -292,54 +317,52 @@ def resolve_transcript_path(transcript_path, conversation_id):
     return ""
 
 
-def count_steps(transcript_path, conversation_id):
-    """Return total step count (last step_index + 1) from tail of transcript.jsonl."""
-    resolved = resolve_transcript_path(transcript_path, conversation_id)
-    if not resolved:
-        return None
-    try:
-        with open(resolved, "rb") as f:
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            start = max(0, size - 65536)
-            f.seek(start)
-            raw = f.read().decode("utf-8", errors="ignore")
-        lines = raw.splitlines()
-        if start > 0 and len(lines) > 1:
-            lines = lines[1:]
-        for line in reversed(lines):
-            s = line.strip()
-            if not s:
-                continue
-            try:
-                obj = json.loads(s)
-            except Exception:
-                continue
-            if isinstance(obj, dict):
-                si = obj.get("step_index")
-                if isinstance(si, int) and not isinstance(si, bool) and si >= 0:
-                    return si + 1
-    except Exception:
-        return None
-    return None
-
-
 def inspect_transcript(transcript_path, conversation_id, cw):
-    """Read last 256 KiB of transcript.jsonl for live model engine & tok/s."""
+    """Single-pass read of last 256 KiB of transcript.jsonl for live engine, tok/s, and step count."""
     last_engine = ""
     tok_s = None
+    step_count = None
     now_ts = time.time()
 
+    cache_key = conversation_id or "__default__"
     raw_cache = load_json_file(CACHE_PATH)
-    if raw_cache.get("conv_id") == conversation_id:
-        conv_cache = {
-            "conv_id": conversation_id,
+    convs = {}
+    if isinstance(raw_cache.get("convs"), dict):
+        for k, v in raw_cache["convs"].items():
+            if isinstance(v, dict):
+                convs[str(k)] = v
+    elif raw_cache.get("conv_id"):
+        legacy_id = str(raw_cache.get("conv_id"))
+        convs[legacy_id] = {
             "steps": dict(raw_cache.get("steps") or {}),
             "last_tok_s": raw_cache.get("last_tok_s"),
             "out_track": raw_cache.get("out_track"),
+            "updated_at": now_ts,
+        }
+
+    existing_entry = convs.get(cache_key)
+    if isinstance(existing_entry, dict):
+        conv_cache = {
+            "steps": dict(existing_entry.get("steps") or {}),
+            "last_tok_s": existing_entry.get("last_tok_s"),
+            "out_track": existing_entry.get("out_track"),
+            "updated_at": now_ts,
         }
     else:
-        conv_cache = {"conv_id": conversation_id, "steps": {}, "last_tok_s": None, "out_track": None}
+        conv_cache = {"steps": {}, "last_tok_s": None, "out_track": None, "updated_at": now_ts}
+
+    def persist_conv_cache():
+        conv_cache["updated_at"] = now_ts
+        convs[cache_key] = conv_cache
+        if len(convs) > 16:
+            ordered = sorted(
+                convs.items(),
+                key=lambda kv: float(kv[1].get("updated_at") or 0.0) if isinstance(kv[1], dict) else 0.0,
+                reverse=True,
+            )[:16]
+            convs.clear()
+            convs.update(ordered)
+        save_json_file(CACHE_PATH, {"convs": convs})
 
     resolved_path = resolve_transcript_path(transcript_path, conversation_id)
     if resolved_path:
@@ -367,8 +390,13 @@ def inspect_transcript(transcript_path, conversation_id, cw):
                     continue
 
             for s in reversed(steps):
-                if s.get("source") == "MODEL" and s.get("model"):
+                if step_count is None:
+                    si = s.get("step_index")
+                    if isinstance(si, int) and not isinstance(si, bool) and si >= 0:
+                        step_count = si + 1
+                if not last_engine and s.get("source") == "MODEL" and s.get("model"):
                     last_engine = str(s["model"])
+                if step_count is not None and last_engine:
                     break
 
             for min_tok in (10, 1):
@@ -383,7 +411,7 @@ def inspect_transcript(transcript_path, conversation_id, cw):
                         tok_s = float(cached_steps[s_key])
                         if conv_cache.get("last_tok_s") != tok_s:
                             conv_cache["last_tok_s"] = tok_s
-                            save_json_file(CACHE_PATH, conv_cache)
+                            persist_conv_cache()
                         break
 
                     t_start = parse_iso(s.get("created_at"))
@@ -408,7 +436,7 @@ def inspect_transcript(transcript_path, conversation_id, cw):
                             for old_k in list(cached_steps.keys())[:-30]:
                                 cached_steps.pop(old_k, None)
                         conv_cache["last_tok_s"] = tok_s
-                        save_json_file(CACHE_PATH, conv_cache)
+                        persist_conv_cache()
                         break
 
                 if tok_s is not None:
@@ -430,17 +458,17 @@ def inspect_transcript(transcript_path, conversation_id, cw):
                     tok_s = delta / dt
                     conv_cache["last_tok_s"] = tok_s
                     conv_cache["out_track"] = {"ts": now_ts, "total_out": cur_out}
-                    save_json_file(CACHE_PATH, conv_cache)
+                    persist_conv_cache()
                 elif delta < 0 or dt > 180:
                     conv_cache["out_track"] = {"ts": now_ts, "total_out": cur_out}
-                    save_json_file(CACHE_PATH, conv_cache)
+                    persist_conv_cache()
             else:
                 conv_cache["out_track"] = {"ts": now_ts, "total_out": cur_out}
-                save_json_file(CACHE_PATH, conv_cache)
+                persist_conv_cache()
         except Exception:
             pass
 
-    return last_engine, tok_s
+    return last_engine, tok_s, step_count
 
 
 def classify_buckets(quota):
@@ -751,7 +779,7 @@ def main():
     cw = payload.get("context_window") or {}
     transcript_path = payload.get("transcript_path") or ""
     conversation_id = payload.get("conversation_id") or payload.get("session_id") or ""
-    last_engine, tok_s = inspect_transcript(transcript_path, conversation_id, cw)
+    last_engine, tok_s, step_count = inspect_transcript(transcript_path, conversation_id, cw)
 
     overrides = load_json_file(OVERRIDES_PATH)
     ov_entry = overrides.get(conversation_id) if isinstance(overrides, dict) and conversation_id else None
@@ -762,8 +790,10 @@ def main():
     title_str = f"{IVORY}{short_title}{R}"
 
     model_obj = payload.get("model") or {}
-    mid = str(model_obj.get("id") or "").lower()
-    mname = str(model_obj.get("display_name") or model_obj.get("id") or "未选择模型")
+    raw_mid = str(model_obj.get("id") or "").strip()
+    mid = raw_mid.lower()
+    mname = str(model_obj.get("display_name") or raw_mid or "未选择模型")
+    clean_mname = mname if mname != "未选择模型" else ""
     mfull = f"{mid} {mname.lower()}"
     is_orchestrator = ("orchestrator" in mid) or ("orchestrator" in mname.lower())
 
@@ -805,9 +835,8 @@ def main():
             f"{model_str} "
             f"{MUTED}│{R} {MUTED}Ctx{R} {pct_str}"
         )
-        steps = count_steps(transcript_path, conversation_id)
-        if steps is not None:
-            line1_prefix += f" {MUTED}│{R} {IVORY}{steps}{R} {MUTED}步{R}"
+        if step_count is not None:
+            line1_prefix += f" {MUTED}│{R} {IVORY}{step_count}{R} {MUTED}步{R}"
     else:
         line1_prefix = (
             f"{state_str} {MUTED}·{R} {title_str} {MUTED}·{R} {model_str} "
@@ -916,20 +945,27 @@ def main():
         if isinstance(frac, (int, float)):
             active_5h_pct = round(max(0.0, min(100.0, float(frac) * 100.0)), 1)
 
+    now_ts = time.time()
+    phase_plain = ANSI_RE.sub("", phase_badge).strip()
+    used_pct_rounded = round(used_pct, 1)
+    used_tok_fmt = fmt_tok(used_tok)
+    cw_size_fmt = fmt_tok(cw_size) if cw_size > 0 else ""
+    tok_s_rounded = round(tok_s) if tok_s is not None else None
+
     save_json_file(
         LIVE_STATE_PATH,
         {
-            "updated_at": time.time(),
+            "updated_at": now_ts,
             "conversation_id": conversation_id,
-            "model_id": mid,
+            "model_id": raw_mid,
             "model_name": mname,
             "model_effort": model_effort,
-            "phase": ANSI_RE.sub("", phase_badge).strip(),
+            "phase": phase_plain,
             "agent_state": agent_state,
-            "used_pct": round(used_pct, 1),
-            "used_tok_fmt": fmt_tok(used_tok),
-            "cw_size_fmt": fmt_tok(cw_size) if cw_size > 0 else "",
-            "tok_s": round(tok_s) if tok_s is not None else None,
+            "used_pct": used_pct_rounded,
+            "used_tok_fmt": used_tok_fmt,
+            "cw_size_fmt": cw_size_fmt,
+            "tok_s": tok_s_rounded,
             "quota_plain": ANSI_RE.sub("", quota_str).strip(),
             "line2_plain": ANSI_RE.sub("", line2).replace("└─", "").strip(),
             "active_5h_pct": active_5h_pct,
@@ -946,7 +982,15 @@ def main():
             os.path.join(CONV_STATE_DIR, f"{conversation_id}.json"),
             {
                 "agent_state": agent_state,
-                "updated_at": time.time(),
+                "updated_at": now_ts,
+                "model_id": raw_mid,
+                "model_name": clean_mname,
+                "model_effort": model_effort,
+                "phase": phase_plain,
+                "used_pct": used_pct_rounded,
+                "used_tok_fmt": used_tok_fmt,
+                "cw_size_fmt": cw_size_fmt,
+                "tok_s": tok_s_rounded,
             },
         )
         sid = os.environ.get("MYAGY_SESSION_ID") or ""
@@ -955,7 +999,9 @@ def main():
                 os.path.join(PENDING_MAP_DIR, f"{sid}.json"),
                 {
                     "conversation_id": conversation_id,
-                    "updated_at": time.time(),
+                    "updated_at": now_ts,
+                    "model_id": raw_mid,
+                    "model_name": clean_mname,
                 },
             )
 

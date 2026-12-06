@@ -285,7 +285,10 @@ final class TerminalWorkspaceViewController: NSViewController {
             if let term = subview as? LocalProcessTerminalView, !term.isHidden {
                 updateTerminalVerticalAlignment(for: term)
                 if let myAgyTerm = term as? MyAgyTerminalView {
-                    myAgyTerm.syncWindowSizeToProcess(force: false)
+                    DispatchQueue.main.async { [weak myAgyTerm] in
+                        guard let myAgyTerm, !myAgyTerm.isHidden else { return }
+                        myAgyTerm.syncWindowSizeToProcess(force: false)
+                    }
                 }
             }
         }
@@ -813,8 +816,10 @@ private final class WorkspaceSessionStatusBadgeView: NSView {
         }
 
         label.textColor = tint
-        layer?.backgroundColor = tint.withAlphaComponent(theme.isDark ? 0.14 : 0.12).cgColor
-        layer?.borderColor = tint.withAlphaComponent(theme.isDark ? 0.34 : 0.30).cgColor
+        let bgAlpha: CGFloat = theme.isDark ? 0.14 : 0.12
+        let borderAlpha: CGFloat = theme.isDark ? 0.34 : 0.30
+        layer?.backgroundColor = tint.withAlphaComponent(bgAlpha).cgColor
+        layer?.borderColor = tint.withAlphaComponent(borderAlpha).cgColor
     }
 }
 
@@ -892,20 +897,17 @@ private final class WelcomeSparkleBadgeView: NSView {
     }
 }
 
-private final class WelcomeActionPillButton: NSView {
+private final class WelcomeActionPillButton: HoverClickableView {
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
     private var currentTheme: AppTheme = ThemeID.claudeCode.theme
-    private var isHovered: Bool = false
-    private var trackingArea: NSTrackingArea?
-
-    var onTap: (() -> Void)?
 
     init(title: String) {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 8
         layer?.borderWidth = 1
+        showsPointingHandCursor = true
 
         iconView.translatesAutoresizingMaskIntoConstraints = false
         iconView.imageScaling = .scaleProportionallyDown
@@ -939,36 +941,8 @@ private final class WelcomeActionPillButton: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let existing = trackingArea {
-            removeTrackingArea(existing)
-        }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        isHovered = true
+    override func hoverStateDidChange() {
         updateAppearance()
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        isHovered = false
-        updateAppearance()
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
-        if bounds.contains(pt) {
-            onTap?()
-        }
     }
 
     func applyTheme(_ theme: AppTheme) {

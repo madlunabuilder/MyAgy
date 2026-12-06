@@ -10,13 +10,49 @@ enum AccountService {
     private static var cachedAccountName: String?
     private static var cachedVersionSignature: String?
     private static var cachedCLIVersion: String?
+    private static var failedVersionSignature: String?
+    private static var nextVersionRetryUptime: TimeInterval = 0
     private static let cachedHomePath = FileManager.default.homeDirectoryForCurrentUser.path
 
-    private static func fileStamp(at path: String, fm: FileManager) -> String {
-        guard let attrs = try? fm.attributesOfItem(atPath: path) else { return "0:0" }
-        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        return "\(Int64(mtime * 1000)):\(size)"
+    private static func resolvedFileStamp(at path: String, fm: FileManager) -> String {
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        return StatuslineIPCPolicy.fileStampString(atPath: resolved, fileManager: fm)
+    }
+
+    private static func collectLogCandidates(
+        cliLogPath: String,
+        logDirPath: String,
+        fm: FileManager
+    ) -> [(path: String, stamp: String)] {
+        var candidates: [(path: String, stamp: String)] = []
+        var seenRealPaths: Set<String> = []
+
+        if fm.fileExists(atPath: cliLogPath) {
+            let rp = URL(fileURLWithPath: cliLogPath).resolvingSymlinksInPath().path
+            seenRealPaths.insert(rp)
+            let stamp = StatuslineIPCPolicy.fileStampString(atPath: rp, fileManager: fm)
+            candidates.append((rp, stamp))
+        }
+
+        if let entries = try? fm.contentsOfDirectory(atPath: logDirPath) {
+            var dated: [(mtimeMs: Int64, path: String, stamp: String)] = []
+            for name in entries where name.hasPrefix("cli-") && name.hasSuffix(".log") {
+                let fp = (logDirPath as NSString).appendingPathComponent(name)
+                let rp = URL(fileURLWithPath: fp).resolvingSymlinksInPath().path
+                if let st = StatuslineIPCPolicy.fileStamp(atPath: rp, fileManager: fm) {
+                    dated.append((st.mtimeMs, rp, "\(st.mtimeMs):\(st.size)"))
+                } else {
+                    dated.append((0, rp, "0:0"))
+                }
+            }
+            dated.sort { $0.mtimeMs > $1.mtimeMs }
+            for item in dated.prefix(3) {
+                if seenRealPaths.insert(item.path).inserted {
+                    candidates.append((item.path, item.stamp))
+                }
+            }
+        }
+        return candidates
     }
 
     static func resolveAccountName() -> String? {
@@ -26,18 +62,20 @@ enum AccountService {
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         let agyDir: String
-        let liveStatePath: String
         if let overrideDir = envAgyDir, !overrideDir.isEmpty {
             agyDir = overrideDir
-            liveStatePath = (overrideDir as NSString).appendingPathComponent("live_state.json")
         } else {
             agyDir = (home as NSString).appendingPathComponent(".gemini/antigravity-cli")
-            liveStatePath = (home as NSString).appendingPathComponent(".cache/agy-statusline/live_state.json")
         }
+        let liveStatePath = StatuslineIPCPolicy.resolveStatuslineCacheDirectory()
+            .appendingPathComponent("live_state.json")
+            .path
 
         let cliLogPath = (agyDir as NSString).appendingPathComponent("cli.log")
         let logDirPath = (agyDir as NSString).appendingPathComponent("log")
-        let quickSig = "\(agyDir)|\(fileStamp(at: cliLogPath, fm: fm))|\(fileStamp(at: logDirPath, fm: fm))|\(fileStamp(at: liveStatePath, fm: fm))"
+        let logCandidates = collectLogCandidates(cliLogPath: cliLogPath, logDirPath: logDirPath, fm: fm)
+        let logSig = logCandidates.map { "\($0.path)=\($0.stamp)" }.joined(separator: ",")
+        let quickSig = "\(agyDir)|\(logSig)|\(resolvedFileStamp(at: liveStatePath, fm: fm))"
 
         cacheLock.lock()
         if cachedAccountSignature == quickSig {
@@ -48,9 +86,7 @@ enum AccountService {
         cacheLock.unlock()
 
         let resolved = computeAccountName(
-            fm: fm,
-            cliLogPath: cliLogPath,
-            logDirPath: logDirPath,
+            logCandidatePaths: logCandidates.map(\.path),
             liveStatePath: liveStatePath
         )
 
@@ -62,46 +98,11 @@ enum AccountService {
     }
 
     private static func computeAccountName(
-        fm: FileManager,
-        cliLogPath: String,
-        logDirPath: String,
+        logCandidatePaths: [String],
         liveStatePath: String
     ) -> String? {
-        // Collect log candidates: cli.log first, then top 3 newest log/cli-*.log deduplicated by realpath
-        var logCandidates: [String] = []
-        var seenRealPaths: Set<String> = []
-
-        if fm.fileExists(atPath: cliLogPath) {
-            let rp = URL(fileURLWithPath: cliLogPath).resolvingSymlinksInPath().path
-            seenRealPaths.insert(rp)
-            logCandidates.append(cliLogPath)
-        }
-
-        if let entries = try? fm.contentsOfDirectory(atPath: logDirPath) {
-            var dated: [(TimeInterval, String)] = []
-            for name in entries where name.hasPrefix("cli-") && name.hasSuffix(".log") {
-                let fp = (logDirPath as NSString).appendingPathComponent(name)
-                let mtime: TimeInterval
-                if let attrs = try? fm.attributesOfItem(atPath: fp),
-                   let modDate = attrs[.modificationDate] as? Date {
-                    mtime = modDate.timeIntervalSince1970
-                } else {
-                    mtime = 0
-                }
-                dated.append((mtime, fp))
-            }
-            dated.sort { $0.0 > $1.0 }
-            for (_, fp) in dated.prefix(3) {
-                let rp = URL(fileURLWithPath: fp).resolvingSymlinksInPath().path
-                if !seenRealPaths.contains(rp) {
-                    seenRealPaths.insert(rp)
-                    logCandidates.append(fp)
-                }
-            }
-        }
-
         if let regex = authRegex {
-            for path in logCandidates {
+            for path in logCandidatePaths {
                 guard let text = readLogSample(atPath: path) else { continue }
                 let nsText = text as NSString
                 let matches = regex.matches(in: text, options: [], range: NSRange(location: 0, length: nsText.length))
@@ -172,22 +173,19 @@ enum AccountService {
 
     static func resolveCLIVersion(forceRefresh: Bool = false) -> String? {
         let fm = FileManager.default
-        let home = cachedHomePath
-        let candidates = [
-            "\(home)/.local/bin/agy",
-            "/opt/homebrew/bin/agy",
-            "/usr/local/bin/agy",
-        ]
-        guard let agyPath = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) else {
+        guard let agyPath = SubprocessRunner.resolveAgyExecutablePath(fileManager: fm) else {
             cacheLock.lock()
             cachedVersionSignature = nil
             cachedCLIVersion = nil
+            failedVersionSignature = nil
+            nextVersionRetryUptime = 0
             cacheLock.unlock()
             return nil
         }
 
         let resolvedBinary = URL(fileURLWithPath: agyPath).resolvingSymlinksInPath().path
-        let sig = "\(resolvedBinary)|\(fileStamp(at: resolvedBinary, fm: fm))"
+        let sig = "\(resolvedBinary)|\(StatuslineIPCPolicy.fileStampString(atPath: resolvedBinary, fileManager: fm))"
+        let nowUptime = ProcessInfo.processInfo.systemUptime
         if !forceRefresh {
             cacheLock.lock()
             if cachedVersionSignature == sig {
@@ -195,59 +193,40 @@ enum AccountService {
                 cacheLock.unlock()
                 return version
             }
+            if failedVersionSignature == sig && nowUptime < nextVersionRetryUptime {
+                cacheLock.unlock()
+                return nil
+            }
             cacheLock.unlock()
         }
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: agyPath)
-        process.arguments = ["--version"]
-
-        var env = ProcessInfo.processInfo.environment
-        let localBin = "\(home)/.local/bin"
-        let currentPath = env["PATH"] ?? ""
-        if currentPath.isEmpty {
-            env["PATH"] = "\(localBin):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-        } else if !currentPath.split(separator: ":").contains(Substring(localBin)) {
-            env["PATH"] = "\(localBin):\(currentPath)"
-        }
-        process.environment = env
-
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-
-        let sem = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in
-            sem.signal()
-        }
-
+        let result: SubprocessRunner.Output
         do {
-            try process.run()
+            result = try SubprocessRunner.run(
+                executablePath: agyPath,
+                arguments: ["--version"],
+                environment: SubprocessRunner.augmentedEnvironment(),
+                mergeStderrIntoStdout: true,
+                timeout: 2.0,
+                gracePeriod: 0.5
+            )
         } catch {
+            cacheLock.lock()
+            failedVersionSignature = sig
+            nextVersionRetryUptime = ProcessInfo.processInfo.systemUptime + 120.0
+            cacheLock.unlock()
             return nil
         }
 
-        var collectedData = Data()
-        let readGroup = DispatchGroup()
-        readGroup.enter()
-        DispatchQueue.global(qos: .utility).async {
-            collectedData = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
-            try? pipe.fileHandleForReading.close()
-            readGroup.leave()
+        guard !result.timedOut, result.terminationStatus == 0 else {
+            cacheLock.lock()
+            failedVersionSignature = sig
+            nextVersionRetryUptime = ProcessInfo.processInfo.systemUptime + 120.0
+            cacheLock.unlock()
+            return nil
         }
 
-        let timedOut = (sem.wait(timeout: .now() + 5.0) == .timedOut)
-        if timedOut {
-            process.terminate()
-            if sem.wait(timeout: .now() + 1.0) == .timedOut, process.isRunning {
-                _ = kill(process.processIdentifier, SIGKILL)
-                _ = sem.wait(timeout: .now() + 0.5)
-            }
-        }
-        _ = readGroup.wait(timeout: .now() + 1.0)
-
-        guard !timedOut, process.terminationStatus == 0 else { return nil }
-        let output = String(decoding: collectedData, as: UTF8.self)
+        let output = String(decoding: result.stdoutData, as: UTF8.self)
             .split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty })
@@ -255,6 +234,8 @@ enum AccountService {
         cacheLock.lock()
         cachedVersionSignature = sig
         cachedCLIVersion = output
+        failedVersionSignature = nil
+        nextVersionRetryUptime = 0
         cacheLock.unlock()
         return output
     }

@@ -24,6 +24,10 @@ struct ExchangeRateToolboxView: View {
         .onAppear {
             store.onPanelOpened()
         }
+        .onDisappear {
+            copyResetWorkItem?.cancel()
+            copyResetWorkItem = nil
+        }
     }
 
     // MARK: - Top Refresh Bar

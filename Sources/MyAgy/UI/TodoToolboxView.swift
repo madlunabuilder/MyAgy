@@ -83,6 +83,14 @@ struct TodoToolboxView: View {
         }
         .onAppear {
             store.ensureLoaded()
+            if normalizedCurrentPath == nil && store.activeFilter == .currentWorkspace {
+                store.activeFilter = .global
+            }
+        }
+        .onChange(of: normalizedCurrentPath) { _, newValue in
+            if newValue == nil && store.activeFilter == .currentWorkspace {
+                store.activeFilter = .global
+            }
         }
     }
 

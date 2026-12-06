@@ -50,7 +50,8 @@ final class TodoStore: ObservableObject {
     private let decoder: JSONDecoder
     private var hasLoaded = false
     private var pendingSaveWorkItem: DispatchWorkItem?
-    private var hasDirtyWrites = false
+    private var writeGeneration: UInt64 = 0
+    private var flushedGeneration: UInt64 = 0
 
     init(storageDirectoryURL: URL) {
         self.storageFileURL = storageDirectoryURL.appendingPathComponent("todos.json", isDirectory: false)
@@ -83,10 +84,11 @@ final class TodoStore: ObservableObject {
     func ensureLoaded() {
         guard !hasLoaded else { return }
         hasLoaded = true
-        guard let data = try? Data(contentsOf: storageFileURL) else {
-            items = []
+        guard FileManager.default.fileExists(atPath: storageFileURL.path),
+              let data = try? Data(contentsOf: storageFileURL) else {
             return
         }
+        guard !data.isEmpty else { return }
         if let decoded = try? decoder.decode([TodoItem].self, from: data) {
             items = decoded.map { item in
                 var normalized = item
@@ -94,7 +96,11 @@ final class TodoStore: ObservableObject {
                 return normalized
             }
         } else {
-            items = []
+            let ts = Int(Date().timeIntervalSince1970)
+            let backupURL = storageFileURL
+                .deletingLastPathComponent()
+                .appendingPathComponent("todos.json.corrupt.\(ts)", isDirectory: false)
+            try? FileManager.default.copyItem(at: storageFileURL, to: backupURL)
         }
     }
 
@@ -166,16 +172,7 @@ final class TodoStore: ObservableObject {
         let before = items.count
         items.removeAll { item in
             guard item.isCompleted else { return false }
-            switch activeFilter {
-            case .all:
-                return true
-            case .currentWorkspace:
-                return normalizedCurrent != nil && item.workspacePath == normalizedCurrent
-            case .global:
-                return item.workspacePath == nil
-            case .workspace(let path):
-                return item.workspacePath == Self.normalizeWorkspacePath(path)
-            }
+            return matchesActiveFilter(item, normalizedCurrent: normalizedCurrent)
         }
         guard items.count != before else { return }
         markDirtyAndNotify()
@@ -226,17 +223,7 @@ final class TodoStore: ObservableObject {
         ensureLoaded()
         let normalizedCurrent = Self.normalizeWorkspacePath(currentWorkspacePath)
         let matching = items.filter { item in
-            switch activeFilter {
-            case .all:
-                return true
-            case .currentWorkspace:
-                guard let normalizedCurrent else { return item.workspacePath == nil }
-                return item.workspacePath == normalizedCurrent
-            case .global:
-                return item.workspacePath == nil
-            case .workspace(let path):
-                return item.workspacePath == Self.normalizeWorkspacePath(path)
-            }
+            matchesActiveFilter(item, normalizedCurrent: normalizedCurrent)
         }
         let incomplete = sortIncomplete(matching.filter { !$0.isCompleted })
         let completed = matching.filter { $0.isCompleted }.sorted { lhs, rhs in
@@ -299,15 +286,33 @@ final class TodoStore: ObservableObject {
     func flushPendingWrites() {
         pendingSaveWorkItem?.cancel()
         pendingSaveWorkItem = nil
-        guard hasDirtyWrites else { return }
+        guard writeGeneration > flushedGeneration else {
+            persistenceQueue.sync {}
+            return
+        }
         let snapshot = items
-        hasDirtyWrites = false
+        let targetGen = writeGeneration
         persistenceQueue.sync {
             writeSnapshot(snapshot)
         }
+        flushedGeneration = max(flushedGeneration, targetGen)
     }
 
     // MARK: - Private
+
+    private func matchesActiveFilter(_ item: TodoItem, normalizedCurrent: String?) -> Bool {
+        switch activeFilter {
+        case .all:
+            return true
+        case .currentWorkspace:
+            guard let normalizedCurrent else { return item.workspacePath == nil }
+            return item.workspacePath == normalizedCurrent
+        case .global:
+            return item.workspacePath == nil
+        case .workspace(let path):
+            return item.workspacePath == Self.normalizeWorkspacePath(path)
+        }
+    }
 
     private func sortIncomplete(_ list: [TodoItem]) -> [TodoItem] {
         list.sorted { lhs, rhs in
@@ -319,19 +324,22 @@ final class TodoStore: ObservableObject {
     }
 
     private func markDirtyAndNotify() {
-        hasDirtyWrites = true
-        scheduleDebouncedSave()
+        writeGeneration &+= 1
+        scheduleDebouncedSave(generation: writeGeneration)
         onDidChange?()
     }
 
-    private func scheduleDebouncedSave() {
+    private func scheduleDebouncedSave(generation: UInt64) {
         pendingSaveWorkItem?.cancel()
         let snapshot = items
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.writeSnapshot(snapshot)
             DispatchQueue.main.async { [weak self] in
-                self?.hasDirtyWrites = false
+                guard let self else { return }
+                if generation > self.flushedGeneration {
+                    self.flushedGeneration = generation
+                }
             }
         }
         pendingSaveWorkItem = workItem

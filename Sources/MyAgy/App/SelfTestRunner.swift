@@ -1651,8 +1651,1326 @@ enum SelfTestRunner {
             return 1
         }
 
+        // 12. Module #1 Kernel Regression Suite (Pending Hijack, Async SharedOverrides, Privacy Rollback, pbtxt & Sort)
+        if runModule1KernelSelfTests(baseTemp: baseTemp) != 0 {
+            return 1
+        }
+
+        // 13. Module #2 Sidebar Off-Screen Integration Suite (Zero Side-Effect shouldSelectItem, Selection Sync, Collapsed Refresh)
+        if runModule2SidebarSelfTests() != 0 {
+            return 1
+        }
+
+        // 14. Module #3 Token Metrics Suite (Top-Level JSON Scanner, Int.min, Historical Eviction, Epoch Protection)
+        if runModule3TokenMetricsSelfTests(baseTemp: baseTemp) != 0 {
+            return 1
+        }
+
+        // 15. Module #4 Workspace & Process Lifecycle Suite (Exit->Restart, PID Isolation, Pending ID Resolution, Layout)
+        if runModule4WorkspaceSelfTests(baseTemp: baseTemp) != 0 {
+            return 1
+        }
+
+        // 16. Module #5 Toolbox Reliability Suite (Todo Generation/Corrupt/Clear, Pomodoro Re-arm/Progress, FX Cancel/Dot)
+        if runModule5ToolboxSelfTests(baseTemp: baseTemp) != 0 {
+            return 1
+        }
+
+        // 17. Modules #6 & #7 Terminal & Statusline Suite (DEC 2026 16ms Cap, ESC Sanitization, RFC3339Nano, Multi-Tab Cache)
+        if runModule6And7TerminalAndStatuslineSelfTests(baseTemp: baseTemp) != 0 {
+            return 1
+        }
+
+        // 18. Module #8 Native Services Suite (SubprocessRunner Pipe Safety, AccountService Symlink/Log Invalidation, Guard & Monitor)
+        if runModule8SystemServicesSelfTests(baseTemp: baseTemp) != 0 {
+            return 1
+        }
+
+        // 19. Exited UX (Plan A + A1), Per-Session Model Isolation, and Window Frame Persistence Suite
+        if runExitedModelAndWindowSelfTests(baseTemp: baseTemp) != 0 {
+            return 1
+        }
+
         print("SELF_TEST_PASSED")
         return 0
+    }
+
+    private static func runModule1KernelSelfTests(baseTemp: URL) -> Int32 {
+        let fm = FileManager.default
+        let m1AgyDir = baseTemp.appendingPathComponent("m1-agy", isDirectory: true)
+        let m1DataDir = baseTemp.appendingPathComponent("m1-data", isDirectory: true)
+        let wsA = "/tmp/m1-ws-a"
+        let wsB = "/tmp/m1-ws-b"
+        let c1 = "aaaaaaaa-1111-1111-1111-111111111111"
+        let cOldPin = "bbbbbbbb-2222-2222-2222-222222222222"
+        let cOtherWs = "cccccccc-3333-3333-3333-333333333333"
+
+        do {
+            try fm.createDirectory(at: m1AgyDir, withIntermediateDirectories: true)
+            let dbPath = m1AgyDir.appendingPathComponent("conversation_summaries.db").path
+            var db: OpaquePointer?
+            guard sqlite3_open(dbPath, &db) == SQLITE_OK, let db else {
+                fputs("FAIL: 12 setup open db failed\n", stderr)
+                return 1
+            }
+            let fmt = ISO8601DateFormatter()
+            let nowStr = fmt.string(from: Date())
+            let old30dStr = fmt.string(from: Date().addingTimeInterval(-86400 * 30))
+            let old1dStr = fmt.string(from: Date().addingTimeInterval(-86400))
+            let sql = """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                step_count INTEGER NOT NULL DEFAULT 0,
+                last_modified_time DATETIME NOT NULL,
+                workspace_uris TEXT NOT NULL,
+                project_id TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0,
+                killed NUMERIC NOT NULL DEFAULT false,
+                app_data_dir TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO conversation_summaries VALUES
+            ('\(cOldPin)', 'Old Pinned', 'Old', 2, '\(old30dStr)', '["file://\(wsA)"]', 'p', '', 0, 0, 'antigravity-cli'),
+            ('\(cOtherWs)', 'Other WS', 'Other', 2, '\(old1dStr)', '["file://\(wsB)"]', 'p', '', 0, 0, 'antigravity-cli');
+            """
+            if sqlite3_exec(db, sql, nil, nil, nil) != SQLITE_OK {
+                sqlite3_close(db)
+                fputs("FAIL: 12 setup create table failed\n", stderr)
+                return 1
+            }
+
+            // 12a. Double pending session in same workspace: adopting P1->C1 must prevent P2 from hijacking C1
+            let store = SessionStore(dataDirectoryOverride: m1DataDir.path, agyDirectoryOverride: m1AgyDir.path)
+            store.load()
+            let p1 = store.createNewAgySession(workspacePath: wsA, title: "Pending 1")
+            let p2 = store.createNewAgySession(workspacePath: wsA, title: "Pending 2")
+            store.togglePin(id: p2.id)
+
+            // Pending session move to default workspace & back
+            store.toggleMoveToDefaultWorkspace(id: p1.id)
+            guard store.defaultWorkspaceSessions.contains(where: { $0.id == p1.id }) else {
+                sqlite3_close(db)
+                fputs("FAIL: 12a pending session toggleMoveToDefaultWorkspace failed\n", stderr)
+                return 1
+            }
+            store.toggleMoveToDefaultWorkspace(id: p1.id)
+            guard !store.defaultWorkspaceSessions.contains(where: { $0.id == p1.id }) else {
+                sqlite3_close(db)
+                fputs("FAIL: 12a pending session restore from default failed\n", stderr)
+                return 1
+            }
+
+            // Simulate C1 appearing in SQLite
+            let insertC1 = "INSERT INTO conversation_summaries VALUES ('\(c1)', 'M1 新会话', 'M1', 1, '\(nowStr)', '[\"file://\(wsA)\"]', 'p', '', 0, 0, 'antigravity-cli');"
+            _ = sqlite3_exec(db, insertC1, nil, nil, nil)
+            sqlite3_close(db)
+
+            _ = store.reloadFromCLI(force: true)
+            guard store.adoptPendingSession(pendingId: p1.id, conversationId: c1),
+                  store.heuristicConversationId(forPending: p2.id, excluding: []) == nil else {
+                fputs("FAIL: 12a sibling pending session hijacked already-adopted conversation\n", stderr)
+                return 1
+            }
+
+            // removePendingSession must clean pinnedIds
+            store.removePendingSession(id: p2.id)
+            guard !store.allSessions.contains(where: { $0.id == p2.id }) else {
+                fputs("FAIL: 12a removePendingSession did not remove p2\n", stderr)
+                return 1
+            }
+
+            // Verify TerminalSessionManager.rekeySession refuses to overwrite a live .running target
+            let rekeyMgr = TerminalSessionManager()
+            defer { rekeyMgr.terminateAll() }
+            let s1 = SessionItem(id: "rekey-src", agyConversationId: nil, title: "S1", workspacePath: nil, originalWorkspacePath: nil, isWorkspaceOverridden: false, isPinned: false, stepCount: 0, lastModifiedAt: Date(), relativeTimeText: "刚刚")
+            let s2 = SessionItem(id: "rekey-dst", agyConversationId: nil, title: "S2", workspacePath: nil, originalWorkspacePath: nil, isWorkspaceOverridden: false, isPinned: false, stepCount: 0, lastModifiedAt: Date(), relativeTimeText: "刚刚")
+            _ = rekeyMgr.startOrGetTerminal(for: s1)
+            _ = rekeyMgr.startOrGetTerminal(for: s2)
+            guard rekeyMgr.rekeySession(from: "rekey-src", to: "rekey-dst") == false,
+                  rekeyMgr.runtimeState(for: "rekey-src") == .running,
+                  rekeyMgr.runtimeState(for: "rekey-dst") == .running else {
+                fputs("FAIL: 12a rekeySession overwrote live running target\n", stderr)
+                return 1
+            }
+
+            // 12b. Production async persistence mode: clearing custom title & restoring workspace must apply immediately in memory
+            let asyncDir = baseTemp.appendingPathComponent("m1-async-data", isDirectory: true)
+            let asyncStore = SessionStore(
+                dataDirectoryOverride: asyncDir.path,
+                agyDirectoryOverride: m1AgyDir.path,
+                useAsyncPersistence: true
+            )
+            asyncStore.load()
+            asyncStore.renameSession(id: c1, newTitle: "异步临时名")
+            guard asyncStore.session(withId: c1)?.title == "异步临时名" else {
+                fputs("FAIL: 12b async rename did not apply immediately\n", stderr)
+                return 1
+            }
+            asyncStore.renameSession(id: c1, newTitle: "")
+            guard asyncStore.session(withId: c1)?.title == "M1 新会话" else {
+                fputs("FAIL: 12b async clear custom title reverted to stale shared override\n", stderr)
+                return 1
+            }
+            asyncStore.toggleMoveToDefaultWorkspace(id: c1)
+            guard asyncStore.defaultWorkspaceSessions.contains(where: { $0.id == c1 }) else {
+                fputs("FAIL: 12b async move to default failed\n", stderr)
+                return 1
+            }
+            asyncStore.toggleMoveToDefaultWorkspace(id: c1)
+            guard !asyncStore.defaultWorkspaceSessions.contains(where: { $0.id == c1 }),
+                  asyncStore.session(withId: c1)?.workspacePath == wsA else {
+                fputs("FAIL: 12b async restore from default reverted to stale shared override\n", stderr)
+                return 1
+            }
+            asyncStore.flushPendingWrites()
+            let asyncReloaded = SessionStore(dataDirectoryOverride: asyncDir.path, agyDirectoryOverride: m1AgyDir.path)
+            asyncReloaded.load()
+            guard asyncReloaded.session(withId: c1)?.title == "M1 新会话",
+                  asyncReloaded.session(withId: c1)?.workspacePath == wsA else {
+                fputs("FAIL: 12b flushed async state mismatch after reload\n", stderr)
+                return 1
+            }
+
+            // 12c. Privacy-preserving deletion rollback (both single session and workspace delete)
+            let rbDir = baseTemp.appendingPathComponent("m1-rollback-data", isDirectory: true)
+            let rbStore = SessionStore(dataDirectoryOverride: rbDir.path, agyDirectoryOverride: m1AgyDir.path)
+            rbStore.load()
+            rbStore.toggleSessionPrivacy(id: c1)
+            rbStore.markDeleted(id: c1)
+            guard !rbStore.isSessionExplicitlyPrivate(c1) else {
+                fputs("FAIL: 12c markDeleted should clear active privacy flag while deleted\n", stderr)
+                return 1
+            }
+            rbStore.unmarkDeleted(id: c1)
+            guard rbStore.isSessionExplicitlyPrivate(c1),
+                  let restoredC1 = rbStore.session(withId: c1),
+                  rbStore.isSessionPrivate(restoredC1) else {
+                fputs("FAIL: 12c unmarkDeleted failed to restore session privacy flag\n", stderr)
+                return 1
+            }
+            // Workspace privacy rollback on workspace deletion failure
+            rbStore.toggleSessionPrivacy(id: c1) // make explicit off, rely on workspace privacy
+            rbStore.toggleWorkspacePrivacy(path: wsA)
+            _ = rbStore.handleWorkspaceDeleted(path: wsA)
+            guard !rbStore.isWorkspaceExplicitlyPrivate(wsA) else {
+                fputs("FAIL: 12c handleWorkspaceDeleted should clear workspace privacy while deleted\n", stderr)
+                return 1
+            }
+            rbStore.unmarkDeleted(ids: [c1])
+            let searchAfterRollback = SidebarSessionQuery.filter(
+                workspaceGroups: rbStore.workspaceGroups,
+                defaultSessions: rbStore.defaultWorkspaceSessions,
+                archiveFolders: rbStore.archiveFolderGroups,
+                unfiledArchivedSessions: rbStore.unfiledArchivedSessions,
+                filter: .all,
+                searchQuery: "M1 新会话",
+                privacyState: rbStore.privacyState,
+                activityProvider: { _ in .hibernated }
+            )
+            guard rbStore.isWorkspaceExplicitlyPrivate(wsA),
+                  searchAfterRollback.isEmpty else {
+                fputs("FAIL: 12c workspace delete rollback leaked private workspace\n", stderr)
+                return 1
+            }
+            rbStore.markDeleted(id: c1)
+            rbStore.confirmDeleted(ids: [c1])
+            rbStore.unmarkDeleted(ids: [c1])
+            guard !rbStore.isSessionExplicitlyPrivate(c1) else {
+                fputs("FAIL: 12c confirmDeleted did not clear rollback snapshot\n", stderr)
+                return 1
+            }
+
+            // 12d. pbtxt octal/hex/boundary parser + corrupt preferences backup + pinned old session workspace sort
+            let pbtxtSample = "subtitle:\"wrong\"\ntitle: \"\\344\\270\\255\\346\\226\\207\\n\\346\\265\\213\\350\\257\\225\""
+            guard AgyDataService.parseProtobufTextTitle(pbtxtSample) == "中文\n测试",
+                  AgyDataService.parseProtobufTextTitle("title:\"\\x41\\x42\"") == "AB" else {
+                fputs("FAIL: 12d parseProtobufTextTitle octal/hex/boundary mismatch\n", stderr)
+                return 1
+            }
+
+            let corruptDir = baseTemp.appendingPathComponent("m1-corrupt-data", isDirectory: true)
+            try fm.createDirectory(at: corruptDir, withIntermediateDirectories: true)
+            try "{not valid json".write(to: corruptDir.appendingPathComponent("preferences.json"), atomically: true, encoding: .utf8)
+            let corruptStore = SessionStore(dataDirectoryOverride: corruptDir.path, agyDirectoryOverride: m1AgyDir.path)
+            corruptStore.load()
+            let corruptFiles = (try? fm.contentsOfDirectory(atPath: corruptDir.path)) ?? []
+            guard corruptFiles.contains(where: { $0.hasPrefix("preferences.json.corrupt.") }) else {
+                fputs("FAIL: 12d corrupt preferences.json was not backed up\n", stderr)
+                return 1
+            }
+
+            // Pinning 30-day-old session in wsA must NOT demote wsA (which has fresh c1) behind wsB (1 day old)
+            corruptStore.togglePin(id: cOldPin)
+            guard corruptStore.workspaceGroups.first?.path == wsA else {
+                fputs("FAIL: 12d pinned old session demoted active workspace group\n", stderr)
+                return 1
+            }
+        } catch {
+            fputs("FAIL: 12 unexpected error: \(error)\n", stderr)
+            return 1
+        }
+        return 0
+    }
+
+    private final class TestSidebarDelegate: SidebarViewControllerDelegate {
+        var selectedIds: [String] = []
+        func sidebarDidSelectSession(_ id: String) { selectedIds.append(id) }
+        func sidebarDidRequestNewSession(workspacePath: String?) {}
+        func sidebarDidRequestAddWorkspace() {}
+        func sidebarDidRequestRemoveWorkspace(_ path: String) {}
+        func sidebarDidRequestRenameWorkspace(_ path: String) {}
+        func sidebarDidRequestDeleteWorkspace(_ path: String) {}
+        func sidebarDidRequestOpenWorkspaceInFinder(_ path: String) {}
+        func sidebarDidRequestRenameSession(_ id: String) {}
+        func sidebarDidRequestTogglePin(_ id: String) {}
+        func sidebarDidRequestHibernateSession(_ id: String) {}
+        func sidebarDidRequestRestartSession(_ id: String) {}
+        func sidebarDidRequestDeleteSession(_ id: String) {}
+        func sidebarDidRequestArchiveSession(_ id: String, folderId: String?) {}
+        func sidebarDidRequestUnarchiveSession(_ id: String) {}
+        func sidebarDidRequestCreateArchiveFolder(assigningSessionId: String?) {}
+        func sidebarDidRequestRenameArchiveFolder(_ folderId: String) {}
+        func sidebarDidRequestDeleteArchiveFolder(_ folderId: String) {}
+        func sidebarDidChangeCollapsedWorkspaces(_ paths: Set<String>) {}
+        func sidebarDidChangeCollapsedArchiveFolders(_ folderIds: Set<String>) {}
+        func sidebarDidChangeDefaultCardCollapsed(_ collapsed: Bool) {}
+        func sidebarDidChangeArchiveCardCollapsed(_ collapsed: Bool) {}
+        func sidebarDidRequestToggleInspector(_ tab: RightInspectorTab) {}
+        func sidebarDidRequestRefreshSessions() {}
+        func sidebarDidToggleGlobalPrivacy() {}
+        func sidebarDidToggleWorkspacePrivacy(_ path: String) {}
+        func sidebarDidToggleArchiveFolderPrivacy(_ folderId: String) {}
+        func sidebarDidToggleSessionPrivacy(_ id: String) {}
+        func sidebarDidDismissSearch() {}
+    }
+
+    private static func runModule2SidebarSelfTests() -> Int32 {
+        let sidebar = SidebarViewController()
+        let mockDelegate = TestSidebarDelegate()
+        sidebar.delegate = mockDelegate
+
+        // Must not crash when restoreExpansionState is called before viewDidLoad()
+        sidebar.restoreExpansionState(
+            collapsedWorkspaces: [],
+            collapsedArchiveFolders: [],
+            defaultCardCollapsed: false,
+            archiveCardCollapsed: false
+        )
+
+        let rootView = sidebar.view
+        rootView.frame = NSRect(x: 0, y: 0, width: 270, height: 700)
+        rootView.layoutSubtreeIfNeeded()
+
+        let now = Date()
+        let ws1 = "/tmp/sb-ws-1"
+        let ws2 = "/tmp/sb-ws-2"
+        let s1 = SessionItem(id: "sb-1", agyConversationId: "sb-1", title: "Alpha 一号", workspacePath: ws1, originalWorkspacePath: ws1, isWorkspaceOverridden: false, isPinned: false, stepCount: 1, lastModifiedAt: now, relativeTimeText: "刚刚")
+        let s2 = SessionItem(id: "sb-2", agyConversationId: "sb-2", title: "Beta 二号", workspacePath: ws2, originalWorkspacePath: ws2, isWorkspaceOverridden: false, isPinned: false, stepCount: 1, lastModifiedAt: now.addingTimeInterval(-60), relativeTimeText: "1分钟前")
+        var sDef = SessionItem(id: "sb-def", agyConversationId: "sb-def", title: "初始默认标题", workspacePath: nil, originalWorkspacePath: nil, isWorkspaceOverridden: false, isPinned: false, stepCount: 1, lastModifiedAt: now, relativeTimeText: "刚刚")
+        let sArc = SessionItem(id: "sb-arc", agyConversationId: "sb-arc", title: "归档项", workspacePath: nil, originalWorkspacePath: nil, isWorkspaceOverridden: false, isPinned: false, stepCount: 1, lastModifiedAt: now, relativeTimeText: "刚刚", isArchived: true)
+        var folder = ArchiveFolder(id: "sb-folder-1", name: "初始归档夹", createdAt: 1)
+
+        let groups = [
+            WorkspaceGroup(path: ws1, name: "sb-ws-1", displayPath: ws1, sessions: [s1]),
+            WorkspaceGroup(path: ws2, name: "sb-ws-2", displayPath: ws2, sessions: [s2]),
+        ]
+        sidebar.reloadSessions(
+            workspaceGroups: groups,
+            defaultSessions: [sDef],
+            archiveFolders: [ArchiveFolderGroup(folder: folder, sessions: [sArc])],
+            unfiledArchivedSessions: [],
+            selectedSessionId: "sb-1",
+            privacyState: PrivacyState(),
+            activityProvider: { _ in .ready }
+        )
+        rootView.layoutSubtreeIfNeeded()
+
+        // 13a. shouldSelectItem must be side-effect-free on group headers and archive folders
+        let wsOutline = sidebar.workspaceOutlineViewForTesting
+        let arcOutline = sidebar.archiveOutlineViewForTesting
+        guard let wsHeaderItem = wsOutline.item(atRow: 0),
+              let arcHeaderItem = arcOutline.item(atRow: 0),
+              wsOutline.delegate?.outlineView?(wsOutline, shouldSelectItem: wsHeaderItem) == false,
+              arcOutline.delegate?.outlineView?(arcOutline, shouldSelectItem: arcHeaderItem) == false,
+              sidebar.collapsedWorkspacePathsForTesting.isEmpty,
+              sidebar.collapsedArchiveFolderIdsForTesting.isEmpty else {
+            fputs("FAIL: 13a shouldSelectItem had side effects or allowed selecting header\n", stderr)
+            return 1
+        }
+
+        // 13b. User row selection & Search-Enter must keep selectedSessionId in sync
+        var s2Row = -1
+        for r in 0..<wsOutline.numberOfRows {
+            if let item = wsOutline.item(atRow: r) as? SessionOutlineItem, item.session.id == "sb-2" {
+                s2Row = r
+                break
+            }
+        }
+        guard s2Row >= 0 else {
+            fputs("FAIL: 13b could not locate sb-2 row in workspace outline\n", stderr)
+            return 1
+        }
+        wsOutline.selectRowIndexes(IndexSet(integer: s2Row), byExtendingSelection: false)
+        guard sidebar.selectedSessionIdForTesting == "sb-2",
+              mockDelegate.selectedIds.last == "sb-2" else {
+            fputs("FAIL: 13b user click did not update sidebar selectedSessionId\n", stderr)
+            return 1
+        }
+        sidebar.selectSessionIfNeeded("sb-1")
+        guard sidebar.selectedSessionIdForTesting == "sb-1" else {
+            fputs("FAIL: 13b selectSessionIfNeeded failed after user click\n", stderr)
+            return 1
+        }
+
+        sidebar.applySearchQueryForTesting("Beta", flushImmediately: true)
+        guard sidebar.submitSearchEnterForTesting(),
+              sidebar.selectedSessionIdForTesting == "sb-2",
+              wsOutline.selectedRow == 0 else {
+            fputs("FAIL: 13b Search-Enter did not update selectedSessionId and highlight row\n", stderr)
+            return 1
+        }
+        sidebar.applySearchQueryForTesting("", flushImmediately: true)
+
+        // 13c. Collapsed Default & Archive cards must refresh stale titles & folder names on expand (and handle empty->non-empty safely)
+        sidebar.setDefaultCollapsedForTesting(true)
+        sidebar.setArchiveCollapsedForTesting(true)
+
+        // Transition default card empty -> non-empty while collapsed
+        sidebar.reloadSessions(
+            workspaceGroups: groups,
+            defaultSessions: [],
+            archiveFolders: [ArchiveFolderGroup(folder: folder, sessions: [sArc])],
+            unfiledArchivedSessions: [],
+            selectedSessionId: "sb-1",
+            privacyState: PrivacyState(),
+            activityProvider: { _ in .ready }
+        )
+        sDef.title = "更新后的默认标题"
+        folder.name = "重命名后文件夹"
+        sidebar.reloadSessions(
+            workspaceGroups: groups,
+            defaultSessions: [sDef],
+            archiveFolders: [ArchiveFolderGroup(folder: folder, sessions: [sArc])],
+            unfiledArchivedSessions: [],
+            selectedSessionId: "sb-def",
+            privacyState: PrivacyState(),
+            activityProvider: { _ in .ready }
+        )
+
+        sidebar.setDefaultCollapsedForTesting(false)
+        sidebar.setArchiveCollapsedForTesting(false)
+        rootView.layoutSubtreeIfNeeded()
+
+        let defTable = sidebar.defaultTableViewForTesting
+        let defCell = defTable.view(atColumn: 0, row: 0, makeIfNecessary: true) as? SessionItemCellView
+        let arcCell = arcOutline.view(atColumn: 0, row: 0, makeIfNecessary: true) as? ArchiveFolderCellView
+        guard defTable.numberOfRows == 1,
+              defCell?.displayedTitleForTesting == "更新后的默认标题",
+              arcCell?.displayedTitleForTesting == "🗂 重命名后文件夹" else {
+            fputs("FAIL: 13c expanded collapsed cards did not display updated content: def=\(String(describing: defCell?.displayedTitleForTesting)) arc=\(String(describing: arcCell?.displayedTitleForTesting))\n", stderr)
+            return 1
+        }
+        return 0
+    }
+
+    private static func runModule3TokenMetricsSelfTests(baseTemp: URL) -> Int32 {
+        let fm = FileManager.default
+
+        // 14a. Top-level JSON string scanner resists nested objects, arrays, and escaped strings
+        let srcKey = Array("source".utf8)
+        let createdKey = Array("created_at".utf8)
+        let nestedLine = Data("{\"nested\":{\"source\":\"MODEL\"},\"source\":\"USER_EXPLICIT\"}".utf8)
+        let escapedLine = Data("{\"payload\":\"fake } { \\\"source\\\":\\\"MODEL\\\"\",\"source\":\"USER\"}".utf8)
+        let sameValLine = Data("{\"other\":\"source\",\"source\":\"MODEL\"}".utf8)
+        let arrayLine = Data("{\"arr\":[{\"created_at\":\"1999-01-01T00:00:00Z\"}],\"created_at\":\"2026-04-12T10:00:00Z\"}".utf8)
+
+        guard extractTopLevelJSONString(from: nestedLine[...], keyBytes: srcKey) == "USER_EXPLICIT",
+              extractTopLevelJSONString(from: escapedLine[...], keyBytes: srcKey) == "USER",
+              extractTopLevelJSONString(from: sameValLine[...], keyBytes: srcKey) == "MODEL",
+              extractTopLevelJSONString(from: arrayLine[...], keyBytes: createdKey) == "2026-04-12T10:00:00Z" else {
+            fputs("FAIL: 14a extractTopLevelJSONString did not isolate top-level keys accurately\n", stderr)
+            return 1
+        }
+
+        // 14b. formatCommaNumber handles Int.min without overflow
+        guard formatCommaNumber(Int.min) == "-9,223,372,036,854,775,808",
+              formatCommaNumber(1_234_567) == "1,234,567",
+              formatCommaNumber(-42) == "-42" else {
+            fputs("FAIL: 14b formatCommaNumber Int.min or formatting mismatch\n", stderr)
+            return 1
+        }
+
+        // 14c. Historical transcript raw steps eviction + today transcript retention
+        let m3Dir = baseTemp.appendingPathComponent("m3-agy", isDirectory: true)
+        let histLogDir = m3Dir.appendingPathComponent("brain/hist-conv-01/.system_generated/logs", isDirectory: true)
+        let todayLogDir = m3Dir.appendingPathComponent("brain/today-conv-02/.system_generated/logs", isDirectory: true)
+        do {
+            try fm.createDirectory(at: histLogDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: todayLogDir, withIntermediateDirectories: true)
+
+            let histFile = histLogDir.appendingPathComponent("transcript.jsonl")
+            let histLine = "{\"step_index\":0,\"source\":\"MODEL\",\"model\":\"gemini-4-carbon-high\",\"status\":\"DONE\",\"created_at\":\"2025-01-01T00:00:00Z\",\"input_tokens\":500,\"cache_read_tokens\":0,\"output_tokens\":80}\n"
+            try histLine.write(to: histFile, atomically: true, encoding: .utf8)
+            let oldDate = Date().addingTimeInterval(-86400.0 * 3.0)
+            try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: histFile.path)
+
+            let isoNow = midnightSafeTodayISO8601()
+            let todayFile = todayLogDir.appendingPathComponent("transcript.jsonl")
+            let todayLine = "{\"step_index\":0,\"source\":\"MODEL\",\"model\":\"gemini-4-carbon-high\",\"status\":\"DONE\",\"created_at\":\"\(isoNow)\",\"input_tokens\":900,\"cache_read_tokens\":100,\"output_tokens\":120}\n"
+            try todayLine.write(to: todayFile, atomically: true, encoding: .utf8)
+        } catch {
+            fputs("FAIL: 14c setup failed: \(error)\n", stderr)
+            return 1
+        }
+
+        let metrics = TokenMetricsStore(agyDirectoryOverride: m3Dir.path)
+        let allSnap = metrics.computeSnapshotSync(scope: .allTime)
+        guard allSnap.inputTokens == 1400,
+              allSnap.outputTokens == 200,
+              metrics.cachedStepCountForTesting(convId: "hist-conv-01") == 0,
+              metrics.cachedStepCountForTesting(convId: "today-conv-02") == 1 else {
+            fputs("FAIL: 14c historical eviction or today retention failed: input=\(allSnap.inputTokens) histSteps=\(String(describing: metrics.cachedStepCountForTesting(convId: "hist-conv-01"))) todaySteps=\(String(describing: metrics.cachedStepCountForTesting(convId: "today-conv-02")))\n", stderr)
+            return 1
+        }
+
+        // 14d. Async refresh epoch protection prevents stale session snapshot overwrite on fast switch
+        metrics.scope = .currentSession
+        metrics.selectedSessionId = "hist-conv-01"
+        metrics.selectedSessionTitle = "Hist Session"
+        metrics.refresh(force: true)
+
+        // Immediately switch to today-conv-02 before flight #1 completes on main
+        metrics.selectedSessionId = "today-conv-02"
+        metrics.selectedSessionTitle = "Today Session"
+        var secondCompleted = false
+        metrics.refresh(force: true) {
+            secondCompleted = true
+        }
+
+        let deadline = Date().addingTimeInterval(3.0)
+        while !secondCompleted && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        guard secondCompleted,
+              metrics.snapshot.sessionTitle == "Today Session",
+              metrics.snapshot.inputTokens == 900 else {
+            fputs("FAIL: 14d session-switch epoch protection failed: done=\(secondCompleted) title=\(metrics.snapshot.sessionTitle) input=\(metrics.snapshot.inputTokens)\n", stderr)
+            return 1
+        }
+        return 0
+    }
+
+    private static func runModule4WorkspaceSelfTests(baseTemp: URL) -> Int32 {
+        let fm = FileManager.default
+
+        // 15a & 15b. Real PTY exit 7 -> .exited(7) -> restartSession -> .running + PID file isolation across fast hibernate/re-wake
+        let prevTestCmd = ProcessInfo.processInfo.environment["MYAGY_TEST_CMD"]
+        defer {
+            if let prevTestCmd {
+                setenv("MYAGY_TEST_CMD", prevTestCmd, 1)
+            } else {
+                unsetenv("MYAGY_TEST_CMD")
+            }
+        }
+
+        setenv("MYAGY_TEST_CMD", "exit 7", 1)
+        let manager = TerminalSessionManager()
+        let testSession = SessionItem(
+            id: "m4-exit-test",
+            agyConversationId: nil,
+            title: "M4 Exit Test",
+            workspacePath: "/tmp",
+            originalWorkspacePath: "/tmp",
+            isWorkspaceOverridden: false,
+            isPinned: false,
+            stepCount: 0,
+            lastModifiedAt: Date(),
+            relativeTimeText: "刚刚",
+            isArchived: false
+        )
+        _ = manager.startOrGetTerminal(for: testSession)
+        let exitDeadline = Date().addingTimeInterval(3.0)
+        while manager.runtimeState(for: testSession.id) != .exited(7) && Date() < exitDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        let actualExitState = manager.runtimeState(for: testSession.id)
+        guard actualExitState == .exited(7) else {
+            manager.terminateAll()
+            fputs("FAIL: 15a PTY exit 7 did not transition to .exited(7), got \(actualExitState)\n", stderr)
+            return 1
+        }
+
+        setenv("MYAGY_TEST_CMD", "sleep 30", 1)
+        _ = manager.restartSession(session: testSession)
+        let pidFile1 = manager.pidFilePath(for: testSession.id)
+        let pid1Deadline = Date().addingTimeInterval(3.0)
+        while !fm.fileExists(atPath: pidFile1) && Date() < pid1Deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        guard manager.runtimeState(for: testSession.id) == .running,
+              fm.fileExists(atPath: pidFile1) else {
+            manager.terminateAll()
+            fputs("FAIL: 15a restartSession did not return to .running with PID file\n", stderr)
+            return 1
+        }
+
+        // Fast hibernate + immediate re-wake must use a fresh token-scoped PID file that survives old async reap
+        manager.hibernateSession(id: testSession.id)
+        _ = manager.startOrGetTerminal(for: testSession)
+        let pidFile2 = manager.pidFilePath(for: testSession.id)
+        let pid2Deadline = Date().addingTimeInterval(3.0)
+        while !fm.fileExists(atPath: pidFile2) && Date() < pid2Deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        // Wait past the old async reaper's 150ms+50ms cleanup window
+        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        guard pidFile1 != pidFile2,
+              fm.fileExists(atPath: pidFile2),
+              !fm.fileExists(atPath: pidFile1) else {
+            manager.terminateAll()
+            fputs("FAIL: 15b PID file isolation failed: pidFile1=\(pidFile1) exists1=\(fm.fileExists(atPath: pidFile1)) pidFile2=\(pidFile2) exists2=\(fm.fileExists(atPath: pidFile2))\n", stderr)
+            return 1
+        }
+        manager.terminateAll()
+
+        // 15c. SessionStore.resolveLatestSessionId tracks pending -> adopted conversation ID
+        let m4AgyDir = baseTemp.appendingPathComponent("m4-agy", isDirectory: true)
+        let m4DataDir = baseTemp.appendingPathComponent("m4-data", isDirectory: true)
+        do {
+            try setupFixtures(agyDir: m4AgyDir)
+            try fm.createDirectory(at: m4DataDir, withIntermediateDirectories: true)
+        } catch {
+            fputs("FAIL: 15c setup failed: \(error)\n", stderr)
+            return 1
+        }
+        let store = SessionStore(
+            dataDirectoryOverride: m4DataDir.path,
+            agyDirectoryOverride: m4AgyDir.path,
+            useAsyncPersistence: false
+        )
+        store.reloadFromCLI(force: true)
+        let pending = store.createNewAgySession(workspacePath: "/tmp/proj-alpha")
+        guard store.adoptPendingSession(pendingId: pending.id, conversationId: "11111111-1111-1111-1111-111111111111"),
+              store.resolveLatestSessionId(pending.id) == "11111111-1111-1111-1111-111111111111",
+              store.resolveLatestSessionId("unmapped-id") == "unmapped-id" else {
+            fputs("FAIL: 15c resolveLatestSessionId failed\n", stderr)
+            return 1
+        }
+
+        // 15d. Off-screen WorkspaceTodoFloatingCardView layout & BottomStatusBarView Pomodoro spacing constraints
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 320))
+        let card = WorkspaceTodoFloatingCardView(frame: .zero)
+        card.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(card)
+        NSLayoutConstraint.activate([
+            card.topAnchor.constraint(equalTo: host.topAnchor, constant: 10),
+            card.trailingAnchor.constraint(equalTo: host.trailingAnchor, constant: -10),
+        ])
+        let sampleTodos = (1...6).map { idx in
+            TodoItem(title: "待办事项 #\(idx) 较长文本测试防裁切", workspacePath: "/tmp/proj-alpha")
+        }
+        card.render(items: sampleTodos, theme: ThemeID.claudeCode.theme)
+        host.layoutSubtreeIfNeeded()
+        let widths = card.arrangedRowWidthsForTesting
+        guard !card.hasAmbiguousLayout,
+              widths.count == 6,
+              widths.allSatisfy({ abs($0 - 204.0) < 0.5 }) else {
+            fputs("FAIL: 15d WorkspaceTodoFloatingCardView layout check failed: ambiguous=\(card.hasAmbiguousLayout) widths=\(widths)\n", stderr)
+            return 1
+        }
+
+        let bar = BottomStatusBarView(frame: NSRect(x: 0, y: 0, width: 800, height: 24))
+        guard !bar.isPomodoroSpacingActiveForTesting else {
+            fputs("FAIL: 15d BottomStatusBarView pomodoro spacing should start inactive\n", stderr)
+            return 1
+        }
+        let activePom = PomodoroStatusSnapshot(runState: .running, phase: .focus, remainingSeconds: 1200, completedFocusRounds: 0)
+        bar.updatePomodoro(snapshot: activePom, suppressedByPanel: false)
+        guard bar.isPomodoroSpacingActiveForTesting else {
+            fputs("FAIL: 15d BottomStatusBarView pomodoro spacing should activate when capsule shown\n", stderr)
+            return 1
+        }
+        bar.updatePomodoro(snapshot: activePom, suppressedByPanel: true)
+        guard !bar.isPomodoroSpacingActiveForTesting else {
+            fputs("FAIL: 15d BottomStatusBarView pomodoro spacing should deactivate when capsule suppressed\n", stderr)
+            return 1
+        }
+        return 0
+    }
+
+    private static func runModule5ToolboxSelfTests(baseTemp: URL) -> Int32 {
+        let fm = FileManager.default
+
+        // 16a. TodoStore corrupt backup, monotonic writeGeneration flush safety, and Default Workspace clearCompleted
+        let corruptDir = baseTemp.appendingPathComponent("m5-todo-corrupt", isDirectory: true)
+        do {
+            try fm.createDirectory(at: corruptDir, withIntermediateDirectories: true)
+            try "{not valid json".write(to: corruptDir.appendingPathComponent("todos.json"), atomically: true, encoding: .utf8)
+        } catch {
+            fputs("FAIL: 16a corrupt fixture write failed: \(error)\n", stderr)
+            return 1
+        }
+        let corruptStore = TodoStore(storageDirectoryURL: corruptDir)
+        corruptStore.ensureLoaded()
+        let corruptEntries = (try? fm.contentsOfDirectory(atPath: corruptDir.path)) ?? []
+        guard corruptStore.items.isEmpty,
+              corruptEntries.contains(where: { $0.hasPrefix("todos.json.corrupt.") }) else {
+            fputs("FAIL: 16a corrupt todos.json backup missing: entries=\(corruptEntries)\n", stderr)
+            return 1
+        }
+
+        let todoDir = baseTemp.appendingPathComponent("m5-todo-gen", isDirectory: true)
+        let todoStore = TodoStore(storageDirectoryURL: todoDir)
+        let t1 = todoStore.add(title: "第一条待办", workspacePath: nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        let t2 = todoStore.add(title: "第二条待办", workspacePath: nil)
+        todoStore.flushPendingWrites()
+
+        let reloadedTodo = TodoStore(storageDirectoryURL: todoDir)
+        reloadedTodo.ensureLoaded()
+        guard let t1, let t2,
+              reloadedTodo.items.count == 2,
+              reloadedTodo.items.contains(where: { $0.id == t1.id }),
+              reloadedTodo.items.contains(where: { $0.id == t2.id }) else {
+            fputs("FAIL: 16a monotonic writeGeneration flush lost items: count=\(reloadedTodo.items.count)\n", stderr)
+            return 1
+        }
+
+        todoStore.toggleComplete(id: t1.id)
+        todoStore.activeFilter = .currentWorkspace
+        todoStore.clearCompleted(currentWorkspacePath: nil)
+        guard todoStore.items.count == 1,
+              todoStore.items[0].id == t2.id else {
+            fputs("FAIL: 16a clearCompleted in Default Workspace (.currentWorkspace + nil) did not clear completed global item\n", stderr)
+            return 1
+        }
+
+        // 16b. PomodoroStore occluded early reconcile re-arms completion timer + mid-session config shorten keeps progress smooth
+        let pom = PomodoroStore(
+            config: PomodoroConfig(focusMinutes: 25, shortBreakMinutes: 5, longBreakMinutes: 15, soundEnabled: false),
+            suppressSystemAlerts: true
+        )
+        let t0 = Date()
+        pom.start(now: t0)
+        pom.setWindowVisible(false, now: t0)
+        pom.reconcile(now: t0.addingTimeInterval(15))
+        guard pom.runState == .running,
+              pom.hasArmedCompletionTimerForTesting else {
+            pom.stopAllTimers()
+            fputs("FAIL: 16b occluded early reconcile did not keep completion timer armed\n", stderr)
+            return 1
+        }
+        pom.updateConfig(PomodoroConfig(focusMinutes: 5, shortBreakMinutes: 5, longBreakMinutes: 15, soundEnabled: false))
+        guard pom.totalPhaseSeconds >= 1500,
+              pom.progress >= 0.0 && pom.progress < 0.5 else {
+            pom.stopAllTimers()
+            fputs("FAIL: 16b mid-session config edit broke progress baseline: total=\(pom.totalPhaseSeconds) progress=\(pom.progress)\n", stderr)
+            return 1
+        }
+        pom.stopAllTimers()
+
+        // 16c. ExchangeRateStore cancelInFlight ignores late failure callback + lone "." clears opposite amount
+        let fxDir = baseTemp.appendingPathComponent("m5-fx", isDirectory: true)
+        var capturedCompletion: ((Result<ExchangeRateCache, Error>) -> Void)? = nil
+        let fx = ExchangeRateStore(storageDirectoryURL: fxDir) { completion in
+            capturedCompletion = completion
+        }
+        let seedCache = ExchangeRateCache(
+            base: "CNY",
+            rates: [
+                "CNY": 1.0,
+                "USD": 0.14,
+                "JPY": 21.0,
+                "AUD": 0.21,
+                "EUR": 0.13,
+                "HKD": 1.09,
+                "TRY": 4.8,
+                "ARS": 140.0,
+            ],
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            providerName: "SelfTest"
+        )
+        do {
+            try fx.saveCacheSyncForTesting(seedCache)
+        } catch {
+            fputs("FAIL: 16c saveCacheSyncForTesting failed: \(error)\n", stderr)
+            return 1
+        }
+        fx.ensureCacheLoaded()
+        fx.refreshRates()
+        guard fx.isLoading, capturedCompletion != nil else {
+            fputs("FAIL: 16c refreshRates did not start loading\n", stderr)
+            return 1
+        }
+        fx.cancelInFlight()
+        capturedCompletion?(.failure(NSError(domain: "SelfTestFX", code: -999, userInfo: [NSLocalizedDescriptionKey: "late failure"])))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        guard !fx.isLoading,
+              fx.errorMessage == nil,
+              fx.cache == seedCache else {
+            fputs("FAIL: 16c cancelInFlight did not ignore late callback: loading=\(fx.isLoading) err=\(String(describing: fx.errorMessage))\n", stderr)
+            return 1
+        }
+
+        fx.updateSourceAmount("100")
+        let nonEmptyTarget = !fx.targetAmountText.isEmpty
+        fx.updateSourceAmount(".")
+        let clearedTarget = fx.targetAmountText.isEmpty
+        fx.updateTargetAmount("50")
+        let nonEmptySource = !fx.sourceAmountText.isEmpty
+        fx.updateTargetAmount(".")
+        let clearedSource = fx.sourceAmountText.isEmpty
+        guard nonEmptyTarget && clearedTarget && nonEmptySource && clearedSource else {
+            fputs("FAIL: 16c lone dot did not clear opposite amount field\n", stderr)
+            return 1
+        }
+        return 0
+    }
+
+    private static func runModule6And7TerminalAndStatuslineSelfTests(baseTemp: URL) -> Int32 {
+        let fm = FileManager.default
+
+        // 17a. MyAgyTerminalView control-byte sanitization & DEC 2026 16ms hard-cap flush
+        let sanitized = MyAgyTerminalView.shellEscapedPath("/tmp/evil\u{1B}[31m\u{07}file\0 name.txt")
+        guard sanitized == "/tmp/evil\\[31mfile\\ name.txt",
+              !sanitized.contains("\u{1B}"),
+              !sanitized.contains("\u{07}"),
+              !sanitized.contains("\0") else {
+            fputs("FAIL: 17a shellEscapedPath failed to sanitize control bytes: '\(sanitized)'\n", stderr)
+            return 1
+        }
+
+        let term = MyAgyTerminalView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let openChunk = Array("\u{1B}[?2026hhello".utf8)
+        term.dataReceived(slice: openChunk[...])
+        guard term.pendingByteCountForTesting == openChunk.count else {
+            term.prepareForTermination()
+            fputs("FAIL: 17a initial unclosed DEC 2026 chunk was not buffered\n", stderr)
+            return 1
+        }
+        let trickle = Array("x".utf8)
+        for _ in 0..<5 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.006))
+            term.dataReceived(slice: trickle[...])
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+        let firstLine = term.terminal.getLine(row: 0)?.translateToString(trimRight: true) ?? ""
+        term.prepareForTermination()
+        guard firstLine.contains("hello") else {
+            fputs("FAIL: 17a unclosed DEC 2026 trickle prevented 16ms hard-cap flush: line0='\(firstLine)'\n", stderr)
+            return 1
+        }
+
+        // 17b. bin/agy-statusline RFC3339Nano, single-pass step count, multi-tab speed_cache, MYAGY_DATA_DIR fallback
+        if let statuslineScript = locateStatuslineScript() {
+            let m7AgyDir = baseTemp.appendingPathComponent("m7-agy", isDirectory: true)
+            let m7CacheDir = baseTemp.appendingPathComponent("m7-cache", isDirectory: true)
+            let m7DataOnlyDir = baseTemp.appendingPathComponent("m7-data-only", isDirectory: true)
+            let nanoLogDir = m7AgyDir.appendingPathComponent("brain/m7-nano-conv/.system_generated/logs", isDirectory: true)
+            let otherLogDir = m7AgyDir.appendingPathComponent("brain/m7-other-conv/.system_generated/logs", isDirectory: true)
+            do {
+                try fm.createDirectory(at: nanoLogDir, withIntermediateDirectories: true)
+                try fm.createDirectory(at: otherLogDir, withIntermediateDirectories: true)
+                try fm.createDirectory(at: m7CacheDir, withIntermediateDirectories: true)
+                try fm.createDirectory(at: m7DataOnlyDir, withIntermediateDirectories: true)
+
+                let nanoTranscript = """
+                {"step_index":0,"source":"MODEL","model":"gemini-4-neon-high","status":"DONE","created_at":"2026-12-05T10:00:00.123456789Z","output_tokens":120}
+                {"step_index":1,"source":"TOOL_RESULT","status":"DONE","created_at":"2026-12-05T10:00:02.987654321Z"}
+                """ + "\n"
+                try nanoTranscript.write(to: nanoLogDir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
+                let otherTranscript = """
+                {"step_index":0,"source":"MODEL","model":"gemini-4-carbon-high","status":"DONE","created_at":"2026-12-05T10:05:00.5Z","output_tokens":80}
+                {"step_index":1,"source":"TOOL_RESULT","status":"DONE","created_at":"2026-12-05T10:05:02.5+0000"}
+                """ + "\n"
+                try otherTranscript.write(to: otherLogDir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+            } catch {
+                fputs("FAIL: 17b fixture setup failed: \(error)\n", stderr)
+                return 1
+            }
+
+            let nanoPayload = """
+            {
+              "agent_state": "working",
+              "conversation_id": "m7-nano-conv",
+              "model": { "id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon", "effort": "high" },
+              "context_window": { "used_percentage": 22.5, "context_window_size": 200000 },
+              "quota": {
+                "gemini_5h": { "remaining_fraction": 0.75, "reset_time": "2099-12-05T15:24:51.123456789Z" },
+                "gemini_weekly": { "remaining_fraction": 0.90, "reset_time": "2099-12-12T15:24:51.5+0800" }
+              },
+              "terminal_width": 160
+            }
+            """
+            guard let nanoOut = runStatuslineScript(
+                scriptPath: statuslineScript,
+                jsonInput: nanoPayload,
+                embedded: true,
+                cacheDir: m7CacheDir.path,
+                agyDir: m7AgyDir.path,
+                extraEnv: ["MYAGY_SESSION_ID": "pending-m7-test"]
+            ) else {
+                fputs("FAIL: 17b statusline execution failed on RFC3339Nano payload\n", stderr)
+                return 1
+            }
+            let nanoPlain = stripANSI(nanoOut)
+            let liveURL = m7CacheDir.appendingPathComponent("live_state.json")
+            let convURL = m7CacheDir.appendingPathComponent("conv_state/m7-nano-conv.json")
+            let pendingURL = m7CacheDir.appendingPathComponent("pending_map/pending-m7-test.json")
+            guard nanoPlain.contains("2 步"),
+                  let liveData = try? Data(contentsOf: liveURL),
+                  let liveObj = try? JSONSerialization.jsonObject(with: liveData) as? [String: Any],
+                  (liveObj["tok_s"] as? NSNumber) != nil,
+                  fm.fileExists(atPath: convURL.path),
+                  fm.fileExists(atPath: pendingURL.path) else {
+                fputs("FAIL: 17b RFC3339Nano or single-pass step count / IPC write failed: out='\(nanoPlain)'\n", stderr)
+                return 1
+            }
+
+            let otherPayload = """
+            {
+              "agent_state": "idle",
+              "conversation_id": "m7-other-conv",
+              "model": { "id": "gemini-4-carbon-high", "display_name": "Gemini 4 Carbon" },
+              "context_window": { "used_percentage": 10.0, "context_window_size": 200000 },
+              "terminal_width": 160
+            }
+            """
+            guard runStatuslineScript(
+                scriptPath: statuslineScript,
+                jsonInput: otherPayload,
+                embedded: true,
+                cacheDir: m7CacheDir.path,
+                agyDir: m7AgyDir.path
+            ) != nil else {
+                fputs("FAIL: 17b second tab statusline run failed\n", stderr)
+                return 1
+            }
+            let speedCacheURL = m7CacheDir.appendingPathComponent("speed_cache.json")
+            guard let scData = try? Data(contentsOf: speedCacheURL),
+                  let scObj = try? JSONSerialization.jsonObject(with: scData) as? [String: Any],
+                  let convs = scObj["convs"] as? [String: Any],
+                  convs["m7-nano-conv"] != nil,
+                  convs["m7-other-conv"] != nil else {
+                fputs("FAIL: 17b multi-tab speed_cache.json did not preserve both conversations\n", stderr)
+                return 1
+            }
+
+            // MYAGY_DATA_DIR fallback when AGY_STATUSLINE_CACHE_DIR is unset
+            guard runStatuslineScript(
+                scriptPath: statuslineScript,
+                jsonInput: otherPayload,
+                embedded: true,
+                cacheDir: "",
+                agyDir: m7AgyDir.path,
+                extraEnv: ["MYAGY_DATA_DIR": m7DataOnlyDir.path]
+            ) != nil,
+            fm.fileExists(atPath: m7DataOnlyDir.appendingPathComponent("live_state.json").path) else {
+                fputs("FAIL: 17b statusline MYAGY_DATA_DIR fallback did not align with StatuslineIPCPolicy\n", stderr)
+                return 1
+            }
+        }
+        return 0
+    }
+
+    private static func runModule8SystemServicesSelfTests(baseTemp: URL) -> Int32 {
+        let fm = FileManager.default
+
+        // 18a. SubprocessRunner handles timeout + pipe-inheriting background subshell safely and promptly
+        let startUptime = ProcessInfo.processInfo.systemUptime
+        let subOut: SubprocessRunner.Output
+        do {
+            subOut = try SubprocessRunner.run(
+                executablePath: "/bin/sh",
+                arguments: ["-c", "(sleep 5) & printf 'ok'; sleep 5"],
+                mergeStderrIntoStdout: true,
+                timeout: 0.2,
+                gracePeriod: 0.1
+            )
+        } catch {
+            fputs("FAIL: 18a SubprocessRunner failed to launch /bin/sh: \(error)\n", stderr)
+            return 1
+        }
+        let elapsed = ProcessInfo.processInfo.systemUptime - startUptime
+        guard subOut.timedOut, elapsed < 2.0 else {
+            fputs("FAIL: 18a SubprocessRunner timeout handling failed: timedOut=\(subOut.timedOut) elapsed=\(elapsed)\n", stderr)
+            return 1
+        }
+
+        // 18b. AccountService symlink cli.log + in-place log/cli-*.log append cache invalidation
+        let prevAgyDir = ProcessInfo.processInfo.environment["MYAGY_AGY_DIR"]
+        defer {
+            if let prevAgyDir {
+                setenv("MYAGY_AGY_DIR", prevAgyDir, 1)
+            } else {
+                unsetenv("MYAGY_AGY_DIR")
+            }
+        }
+
+        let m8AgyDir = baseTemp.appendingPathComponent("m8-agy", isDirectory: true)
+        let m8LogDir = m8AgyDir.appendingPathComponent("log", isDirectory: true)
+        let realLogURL = baseTemp.appendingPathComponent("m8-real-cli.log")
+        let symlinkLogURL = m8AgyDir.appendingPathComponent("cli.log")
+        do {
+            try fm.createDirectory(at: m8LogDir, withIntermediateDirectories: true)
+            try "2026-12-06T09:00:00Z INFO applyAuthResult: email=alice@example.com, ok=true\n"
+                .write(to: realLogURL, atomically: true, encoding: .utf8)
+            try fm.createSymbolicLink(at: symlinkLogURL, withDestinationURL: realLogURL)
+        } catch {
+            fputs("FAIL: 18b setup failed: \(error)\n", stderr)
+            return 1
+        }
+
+        setenv("MYAGY_AGY_DIR", m8AgyDir.path, 1)
+        let acc1 = AccountService.resolveAccountName()
+        guard acc1 == "alice" else {
+            fputs("FAIL: 18b initial symlink cli.log account mismatch: \(String(describing: acc1))\n", stderr)
+            return 1
+        }
+
+        // Append logout directly to symlink target (symlink inode itself is unchanged)
+        if let fh = FileHandle(forWritingAtPath: realLogURL.path) {
+            _ = try? fh.seekToEnd()
+            if let d = "2026-12-06T09:05:00Z INFO Logging out current user\n".data(using: .utf8) {
+                try? fh.write(contentsOf: d)
+            }
+            try? fh.close()
+        }
+        let acc2 = AccountService.resolveAccountName()
+        guard acc2 == "未登录" else {
+            fputs("FAIL: 18b symlink target update did not invalidate AccountService cache: \(String(describing: acc2))\n", stderr)
+            return 1
+        }
+
+        // Remove cli.log and test in-place append to existing log/cli-*.log (log/ dir mtime unchanged)
+        try? fm.removeItem(at: symlinkLogURL)
+        let rotatedLogURL = m8LogDir.appendingPathComponent("cli-2026-12-06.log")
+        do {
+            try "2026-12-06T10:00:00Z INFO applyAuthResult: email=carol@example.com, ok=true\n"
+                .write(to: rotatedLogURL, atomically: true, encoding: .utf8)
+        } catch {
+            fputs("FAIL: 18b rotated log setup failed: \(error)\n", stderr)
+            return 1
+        }
+        let acc3 = AccountService.resolveAccountName()
+        guard acc3 == "carol" else {
+            fputs("FAIL: 18b rotated log initial account mismatch: \(String(describing: acc3))\n", stderr)
+            return 1
+        }
+        if let fh = FileHandle(forWritingAtPath: rotatedLogURL.path) {
+            _ = try? fh.seekToEnd()
+            if let d = "2026-12-06T10:01:00Z INFO applyAuthResult: email=dave@example.com, ok=true\n".data(using: .utf8) {
+                try? fh.write(contentsOf: d)
+            }
+            try? fh.close()
+        }
+        let acc4 = AccountService.resolveAccountName()
+        guard acc4 == "dave" else {
+            fputs("FAIL: 18b in-place rotated log append did not invalidate AccountService cache: \(String(describing: acc4))\n", stderr)
+            return 1
+        }
+
+        // 18c. WorkspaceFileService empty-path protection & SystemMonitorService smoke check
+        guard WorkspaceFileService.isProtectedPath(""),
+              WorkspaceFileService.isProtectedPath("   "),
+              case .failure(.protectedPath) = WorkspaceFileService.deleteDirectory(at: "", useTrash: false) else {
+            fputs("FAIL: 18c empty path must be rejected as protected\n", stderr)
+            return 1
+        }
+
+        let monitor = SystemMonitorService()
+        _ = monitor.sample()
+        let snap2 = monitor.sample()
+        guard snap2.memoryTotalBytes > 0, snap2.cpuUsagePercent != nil else {
+            fputs("FAIL: 18c SystemMonitorService smoke check failed: \(snap2)\n", stderr)
+            return 1
+        }
+        return 0
+    }
+
+    private static func runExitedModelAndWindowSelfTests(baseTemp: URL) -> Int32 {
+        let fm = FileManager.default
+        let prevTestCmd = ProcessInfo.processInfo.environment["MYAGY_TEST_CMD"]
+        defer {
+            if let prevTestCmd {
+                setenv("MYAGY_TEST_CMD", prevTestCmd, 1)
+            } else {
+                unsetenv("MYAGY_TEST_CMD")
+            }
+        }
+
+        // 19a. Plan A normal exit (exit 0) -> auto-hibernate; abnormal exit (exit 7) -> .exited(7) + menu has both Restart & Hibernate + hibernate clears it
+        let manager = TerminalSessionManager()
+        defer { manager.terminateAll() }
+
+        var cleanExitIds: [String] = []
+        manager.onSessionExitedCleanly = { sid in
+            cleanExitIds.append(sid)
+        }
+
+        let cleanSession = SessionItem(
+            id: "m19-clean-exit",
+            agyConversationId: "m19-clean-exit",
+            title: "M19 Clean Exit",
+            workspacePath: "/tmp",
+            originalWorkspacePath: "/tmp",
+            isWorkspaceOverridden: false,
+            isPinned: false,
+            stepCount: 1,
+            lastModifiedAt: Date(),
+            relativeTimeText: "刚刚",
+            isArchived: false
+        )
+        setenv("MYAGY_TEST_CMD", "exit 0", 1)
+        _ = manager.startOrGetTerminal(for: cleanSession)
+        let cleanDeadline = Date().addingTimeInterval(3.0)
+        while !cleanExitIds.contains(cleanSession.id) && Date() < cleanDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        guard cleanExitIds.contains(cleanSession.id),
+              manager.runtimeState(for: cleanSession.id) == .hibernated,
+              manager.activeTerminalView(for: cleanSession.id) == nil else {
+            fputs("FAIL: 19a clean exit 0 did not auto-hibernate and release terminal view\n", stderr)
+            return 1
+        }
+
+        let crashSession = SessionItem(
+            id: "m19-crash-exit",
+            agyConversationId: "m19-crash-exit",
+            title: "M19 Crash Exit",
+            workspacePath: "/tmp",
+            originalWorkspacePath: "/tmp",
+            isWorkspaceOverridden: false,
+            isPinned: false,
+            stepCount: 1,
+            lastModifiedAt: Date(),
+            relativeTimeText: "刚刚",
+            isArchived: false
+        )
+        setenv("MYAGY_TEST_CMD", "exit 7", 1)
+        _ = manager.startOrGetTerminal(for: crashSession)
+        let crashDeadline = Date().addingTimeInterval(3.0)
+        while manager.runtimeState(for: crashSession.id) != .exited(7) && Date() < crashDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        guard manager.runtimeState(for: crashSession.id) == .exited(7),
+              manager.activeTerminalView(for: crashSession.id) != nil else {
+            fputs("FAIL: 19a abnormal exit 7 did not preserve .exited(7) terminal view\n", stderr)
+            return 1
+        }
+
+        let menuTarget = NSObject()
+        let exitedMenu = NSMenu()
+        SidebarContextMenuBuilder.buildSessionMenu(
+            exitedMenu,
+            session: crashSession,
+            activity: .exited(7),
+            archiveFolderGroups: [],
+            privacyState: PrivacyState(),
+            target: menuTarget,
+            selector: #selector(NSObject.description)
+        )
+        let hibernateItem = exitedMenu.items.first(where: { $0.title == "休眠" })
+        let restartItem = exitedMenu.items.first(where: { $0.title == "重新启动" })
+        guard hibernateItem?.isEnabled == true, restartItem?.isEnabled == true else {
+            fputs("FAIL: 19a exited context menu must enable both 休眠 and 重新启动\n", stderr)
+            return 1
+        }
+
+        manager.hibernateSession(id: crashSession.id)
+        guard manager.runtimeState(for: crashSession.id) == .hibernated,
+              manager.activeTerminalView(for: crashSession.id) == nil else {
+            fputs("FAIL: 19a hibernateSession on .exited(7) did not clear terminal view to .hibernated\n", stderr)
+            return 1
+        }
+
+        // 19b. Per-session model isolation (statusline conv_state, transcript fallback, MYAGY_MODEL PTY env, TokenMetricsStore pending isolation)
+        let m19Root = baseTemp.appendingPathComponent("m19-model", isDirectory: true)
+        let m19DataDir = m19Root.appendingPathComponent("data", isDirectory: true)
+        let m19AgyDir = m19Root.appendingPathComponent("agy", isDirectory: true)
+        let m19CacheDir = m19Root.appendingPathComponent("cache", isDirectory: true)
+        let convBLogsDir = m19AgyDir.appendingPathComponent("brain/conv-B/.system_generated/logs", isDirectory: true)
+        let convALogsDir = m19AgyDir.appendingPathComponent("brain/conv-A/.system_generated/logs", isDirectory: true)
+        do {
+            try fm.createDirectory(at: m19DataDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: convBLogsDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: convALogsDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: m19CacheDir, withIntermediateDirectories: true)
+
+            let settingsJSON = "{\"model\":\"Gemini 4 Neon (High)\"}\n"
+            try settingsJSON.write(to: m19AgyDir.appendingPathComponent("settings.json"), atomically: true, encoding: .utf8)
+
+            let isoNow = midnightSafeTodayISO8601()
+            let convBTranscript = """
+            {"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-4-carbon-high","status":"DONE","created_at":"\(isoNow)","input_tokens":500,"output_tokens":50}
+            {"step_index":1,"source":"MODEL","type":"EXECUTOR_RESPONSE","model":"gemini-4-hydrogen","status":"DONE","created_at":"\(isoNow)","input_tokens":200,"output_tokens":20}
+            """ + "\n"
+            try convBTranscript.write(to: convBLogsDir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
+            let convATranscript = """
+            {"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","status":"DONE","created_at":"\(isoNow)","input_tokens":600,"output_tokens":60}
+            """ + "\n"
+            try convATranscript.write(to: convALogsDir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+        } catch {
+            fputs("FAIL: 19b fixture setup failed: \(error)\n", stderr)
+            return 1
+        }
+
+        if let statuslineScript = locateStatuslineScript() {
+            let payloadA = """
+            {
+              "agent_state": "idle",
+              "conversation_id": "conv-A",
+              "model": { "id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon (High)" },
+              "context_window": { "used_percentage": 18.0, "context_window_size": 200000 },
+              "terminal_width": 140
+            }
+            """
+            guard runStatuslineScript(
+                scriptPath: statuslineScript,
+                jsonInput: payloadA,
+                embedded: true,
+                cacheDir: m19CacheDir.path,
+                agyDir: m19AgyDir.path
+            ) != nil else {
+                fputs("FAIL: 19b statusline run for conv-A failed\n", stderr)
+                return 1
+            }
+
+            guard let stateA = SessionActivityReader.conversationState(
+                conversationId: "conv-A",
+                cacheDirectoryOverride: m19CacheDir.path
+            ),
+            stateA.modelId == "gemini-4-neon-high",
+            stateA.modelName == "Gemini 4 Neon (High)" else {
+                fputs("FAIL: 19b conv_state/conv-A.json did not persist model_id/model_name\n", stderr)
+                return 1
+            }
+        }
+
+        let m19Store = SessionStore(
+            dataDirectoryOverride: m19DataDir.path,
+            agyDirectoryOverride: m19AgyDir.path,
+            useAsyncPersistence: false
+        )
+        m19Store.loadPreferencesOnly()
+
+        let sessionA = SessionItem(
+            id: "conv-A",
+            agyConversationId: "conv-A",
+            title: "Session A",
+            workspacePath: "/tmp",
+            originalWorkspacePath: "/tmp",
+            isWorkspaceOverridden: false,
+            isPinned: false,
+            stepCount: 1,
+            lastModifiedAt: Date(),
+            relativeTimeText: "刚刚",
+            isArchived: false
+        )
+        let sessionB = SessionItem(
+            id: "conv-B",
+            agyConversationId: "conv-B",
+            title: "Session B",
+            workspacePath: "/tmp",
+            originalWorkspacePath: "/tmp",
+            isWorkspaceOverridden: false,
+            isPinned: false,
+            stepCount: 2,
+            lastModifiedAt: Date(),
+            relativeTimeText: "刚刚",
+            isArchived: false
+        )
+
+        let resolvedB = m19Store.resolveLaunchModel(for: sessionB, cacheDirectoryOverride: m19CacheDir.path)
+        let resolvedA = m19Store.resolveLaunchModel(for: sessionA, cacheDirectoryOverride: m19CacheDir.path)
+        guard resolvedB == "gemini-4-carbon-high", resolvedA == "gemini-4-neon-high" else {
+            fputs("FAIL: 19b per-session model resolution mismatch: A=\(String(describing: resolvedA)) B=\(String(describing: resolvedB))\n", stderr)
+            return 1
+        }
+
+        let outModelFile = m19Root.appendingPathComponent("captured_model.txt").path
+        manager.modelProvider = { session in
+            m19Store.resolveLaunchModel(for: session, cacheDirectoryOverride: m19CacheDir.path)
+        }
+        setenv("MYAGY_TEST_CMD", "printf '%s' \"$MYAGY_MODEL\" > '\(outModelFile)'; exit 0", 1)
+        _ = manager.startOrGetTerminal(for: sessionB)
+        let ptyModelDeadline = Date().addingTimeInterval(3.0)
+        while (!fm.fileExists(atPath: outModelFile) || manager.runtimeState(for: sessionB.id) != .hibernated) && Date() < ptyModelDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        let capturedModel = (try? String(contentsOfFile: outModelFile, encoding: .utf8)) ?? ""
+        guard capturedModel == "gemini-4-carbon-high" else {
+            fputs("FAIL: 19b PTY did not receive isolated MYAGY_MODEL for conv-B: got '\(capturedModel)'\n", stderr)
+            return 1
+        }
+
+        let metrics = TokenMetricsStore(
+            agyDirectoryOverride: m19AgyDir.path,
+            liveStatePathOverride: m19CacheDir.appendingPathComponent("live_state.json").path
+        )
+        let pendingSnap = metrics.computeSnapshotSync(
+            scope: .currentSession,
+            preferredSessionId: "pending-unmapped-m19",
+            preferredSessionTitle: "新会话"
+        )
+        guard pendingSnap.activeModelName == "—", pendingSnap.totalTokens == 0 else {
+            fputs("FAIL: 19b unmapped pending session leaked live_state model/tokens: model='\(pendingSnap.activeModelName)' tokens=\(pendingSnap.totalTokens)\n", stderr)
+            return 1
+        }
+
+        // 19c. Window frame persistence round-trip & screen-bounds clamping
+        let savedFrame = SavedWindowFrame(x: 140, y: 120, width: 1360, height: 840)
+        m19Store.setMainWindowFrame(savedFrame)
+        m19Store.flushPendingWrites()
+
+        let m19StoreReloaded = SessionStore(
+            dataDirectoryOverride: m19DataDir.path,
+            agyDirectoryOverride: m19AgyDir.path,
+            useAsyncPersistence: false
+        )
+        m19StoreReloaded.loadPreferencesOnly()
+        guard m19StoreReloaded.mainWindowFrame == savedFrame else {
+            fputs("FAIL: 19c SavedWindowFrame did not round-trip: got \(String(describing: m19StoreReloaded.mainWindowFrame))\n", stderr)
+            return 1
+        }
+
+        let screen = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let clampedOversized = MainWindowController.clampedWindowFrame(
+            SavedWindowFrame(x: 2000, y: -500, width: 2200, height: 1200),
+            minSize: NSSize(width: 820, height: 520),
+            availableScreens: [screen]
+        )
+        guard clampedOversized == screen else {
+            fputs("FAIL: 19c oversized/off-screen frame not clamped properly: \(clampedOversized)\n", stderr)
+            return 1
+        }
+
+        let clampedTooSmall = MainWindowController.clampedWindowFrame(
+            SavedWindowFrame(x: 100, y: 100, width: 500, height: 400),
+            minSize: NSSize(width: 820, height: 520),
+            availableScreens: [screen]
+        )
+        guard clampedTooSmall.size == NSSize(width: 820, height: 520),
+              clampedTooSmall.origin == NSPoint(x: 100, y: 100) else {
+            fputs("FAIL: 19c undersized frame not clamped to minSize: \(clampedTooSmall)\n", stderr)
+            return 1
+        }
+
+        return 0
+    }
+
+    private static func midnightSafeTodayISO8601() -> String {
+        let now = Date()
+        let startOfToday = Calendar.current.startOfDay(for: now)
+        let safeDate = (now.timeIntervalSince(startOfToday) > 120.0)
+            ? startOfToday.addingTimeInterval(60.0)
+            : now
+        return ISO8601DateFormatter().string(from: safeDate)
     }
 
     private static func locateStatuslineScript() -> String? {
@@ -1678,37 +2996,40 @@ enum SelfTestRunner {
         jsonInput: String,
         embedded: Bool,
         cacheDir: String,
-        agyDir: String
+        agyDir: String,
+        extraEnv: [String: String] = [:]
     ) -> String? {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        proc.arguments = [scriptPath]
         var env = ProcessInfo.processInfo.environment
         env["MYAGY_EMBEDDED"] = embedded ? "1" : "0"
-        env["AGY_STATUSLINE_CACHE_DIR"] = cacheDir
-        env["MYAGY_AGY_DIR"] = agyDir
-        proc.environment = env
+        if cacheDir.isEmpty {
+            env.removeValue(forKey: "AGY_STATUSLINE_CACHE_DIR")
+        } else {
+            env["AGY_STATUSLINE_CACHE_DIR"] = cacheDir
+        }
+        if agyDir.isEmpty {
+            env.removeValue(forKey: "MYAGY_AGY_DIR")
+        } else {
+            env["MYAGY_AGY_DIR"] = agyDir
+        }
+        env.removeValue(forKey: "MYAGY_DATA_DIR")
+        for (k, v) in extraEnv {
+            env[k] = v
+        }
 
-        let inPipe = Pipe()
-        let outPipe = Pipe()
-        proc.standardInput = inPipe
-        proc.standardOutput = outPipe
-        proc.standardError = Pipe()
-
-        do {
-            try proc.run()
-        } catch {
+        guard let result = try? SubprocessRunner.run(
+            executablePath: "/usr/bin/python3",
+            arguments: [scriptPath],
+            environment: env,
+            stdinData: jsonInput.data(using: .utf8),
+            mergeStderrIntoStdout: false,
+            timeout: 5.0,
+            gracePeriod: 0.5
+        ),
+        !result.timedOut,
+        result.terminationStatus == 0 else {
             return nil
         }
-
-        if let data = jsonInput.data(using: .utf8) {
-            inPipe.fileHandleForWriting.write(data)
-        }
-        try? inPipe.fileHandleForWriting.close()
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        guard proc.terminationStatus == 0 else { return nil }
-        return String(data: outData, encoding: .utf8)
+        return String(data: result.stdoutData, encoding: .utf8)
     }
 
     private static func stripANSI(_ input: String) -> String {
@@ -1770,7 +3091,7 @@ enum SelfTestRunner {
         }
         sqlite3_close(db)
 
-        let isoNow = ISO8601DateFormatter().string(from: Date())
+        let isoNow = midnightSafeTodayISO8601()
         let logDir1 = agyDir.appendingPathComponent("brain/11111111-1111-1111-1111-111111111111/.system_generated/logs", isDirectory: true)
         let logDir2 = agyDir.appendingPathComponent("brain/22222222-2222-2222-2222-222222222222/.system_generated/logs", isDirectory: true)
         try fm.createDirectory(at: logDir1, withIntermediateDirectories: true)

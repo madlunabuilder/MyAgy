@@ -24,6 +24,14 @@ final class BottomStatusBarView: NSView {
     private var rawCLIVersion: String?
     private var hasResolvedCLIVersion: Bool = false
     private var occlusionObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
+    private var isWindowVisible: Bool = true
+    private var infoBeforePomodoro: NSLayoutConstraint!
+    private var pomodoroBeforeMetrics: NSLayoutConstraint!
+
+    var isPomodoroSpacingActiveForTesting: Bool {
+        infoBeforePomodoro.isActive && pomodoroBeforeMetrics.isActive
+    }
 
     var onWindowOcclusionChanged: ((Bool) -> Void)?
     var onPomodoroTogglePause: (() -> Void)?
@@ -50,10 +58,20 @@ final class BottomStatusBarView: NSView {
             NotificationCenter.default.removeObserver(obs)
             occlusionObserver = nil
         }
+        if let obs = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            wakeObserver = nil
+        }
         if let win = window {
+            isWindowVisible = win.occlusionState.contains(.visible)
             refresh()
-            startMinuteAlignedTimer()
-            startMetricsTimers()
+            if isWindowVisible {
+                startMinuteAlignedTimer()
+                startMetricsTimers()
+            } else {
+                stopClockTimers()
+                stopMetricsTimers()
+            }
             occlusionObserver = NotificationCenter.default.addObserver(
                 forName: NSWindow.didChangeOcclusionStateNotification,
                 object: win,
@@ -61,11 +79,30 @@ final class BottomStatusBarView: NSView {
             ) { [weak self] _ in
                 guard let self, let w = self.window else { return }
                 let visible = w.occlusionState.contains(.visible)
+                let changed = (visible != self.isWindowVisible)
+                self.isWindowVisible = visible
                 self.onWindowOcclusionChanged?(visible)
                 if visible {
                     self.refresh()
-                    self.triggerMetricsSample()
+                    if changed {
+                        self.startMinuteAlignedTimer()
+                        self.startMetricsTimers()
+                    } else {
+                        self.triggerMetricsSample()
+                    }
+                } else {
+                    self.stopClockTimers()
+                    self.stopMetricsTimers()
                 }
+            }
+            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self, self.window != nil, self.isWindowVisible else { return }
+                self.refresh()
+                self.startMinuteAlignedTimer()
             }
         } else {
             stopTimers()
@@ -151,7 +188,7 @@ final class BottomStatusBarView: NSView {
 
         pomodoroCapsule.translatesAutoresizingMaskIntoConstraints = false
         pomodoroCapsule.isHidden = true
-        pomodoroCapsule.onLeftClick = { [weak self] in
+        pomodoroCapsule.onTap = { [weak self] in
             self?.onPomodoroTogglePause?()
         }
         pomodoroCapsule.onCancel = { [weak self] in
@@ -166,12 +203,12 @@ final class BottomStatusBarView: NSView {
         addSubview(pomodoroCapsule)
         addSubview(metricsLabel)
 
-        let infoBeforePomodoro = infoLabel.trailingAnchor.constraint(
+        infoBeforePomodoro = infoLabel.trailingAnchor.constraint(
             lessThanOrEqualTo: pomodoroCapsule.leadingAnchor,
             constant: -10
         )
         infoBeforePomodoro.priority = .defaultHigh
-        let pomodoroBeforeMetrics = pomodoroCapsule.trailingAnchor.constraint(
+        pomodoroBeforeMetrics = pomodoroCapsule.trailingAnchor.constraint(
             lessThanOrEqualTo: metricsLabel.leadingAnchor,
             constant: -10
         )
@@ -189,8 +226,6 @@ final class BottomStatusBarView: NSView {
 
             pomodoroCapsule.centerXAnchor.constraint(equalTo: centerXAnchor),
             pomodoroCapsule.centerYAnchor.constraint(equalTo: centerYAnchor),
-            infoBeforePomodoro,
-            pomodoroBeforeMetrics,
 
             metricsLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             metricsLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -206,6 +241,9 @@ final class BottomStatusBarView: NSView {
         } else {
             shouldShow = false
         }
+
+        infoBeforePomodoro.isActive = shouldShow
+        pomodoroBeforeMetrics.isActive = shouldShow
 
         let key: String
         if shouldShow, let snap = latestPomodoroSnapshot {
@@ -375,19 +413,20 @@ final class BottomStatusBarView: NSView {
             NotificationCenter.default.removeObserver(obs)
             occlusionObserver = nil
         }
+        if let obs = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            wakeObserver = nil
+        }
         stopClockTimers()
         stopMetricsTimers()
     }
 }
 
-private final class PomodoroStatusCapsuleView: NSView {
+private final class PomodoroStatusCapsuleView: HoverClickableView {
     private let label = NSTextField(labelWithString: "")
     private var currentTheme: AppTheme = ThemeID.claudeCode.theme
     private var currentSnapshot: PomodoroStatusSnapshot?
-    private var isHovered = false
-    private var trackingArea: NSTrackingArea?
 
-    var onLeftClick: (() -> Void)?
     var onCancel: (() -> Void)?
     var onOpenPanel: (() -> Void)?
 
@@ -395,6 +434,7 @@ private final class PomodoroStatusCapsuleView: NSView {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.cornerRadius = 9
+        showsPointingHandCursor = true
 
         label.translatesAutoresizingMaskIntoConstraints = false
         label.alignment = .center
@@ -416,36 +456,8 @@ private final class PomodoroStatusCapsuleView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let existing = trackingArea {
-            removeTrackingArea(existing)
-        }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        isHovered = true
+    override func hoverStateDidChange() {
         updateColors()
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        isHovered = false
-        updateColors()
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
-        if bounds.contains(pt) {
-            onLeftClick?()
-        }
     }
 
     override func rightMouseDown(with event: NSEvent) {

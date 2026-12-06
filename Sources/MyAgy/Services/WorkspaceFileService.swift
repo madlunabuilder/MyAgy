@@ -60,7 +60,9 @@ enum WorkspaceFileService {
     }()
 
     static func isProtectedPath(_ rawPath: String) -> Bool {
-        let standardizedURL = URL(fileURLWithPath: rawPath).standardizedFileURL
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let standardizedURL = URL(fileURLWithPath: trimmed).standardizedFileURL
         let standardized = standardizedURL.path.lowercased()
         if protectedPathsLowercased.contains(standardized) {
             return true
