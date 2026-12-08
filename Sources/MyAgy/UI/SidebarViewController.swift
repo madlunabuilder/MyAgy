@@ -25,6 +25,7 @@ protocol SidebarViewControllerDelegate: AnyObject {
     func sidebarDidChangeDefaultCardCollapsed(_ collapsed: Bool)
     func sidebarDidChangeArchiveCardCollapsed(_ collapsed: Bool)
     func sidebarDidRequestToggleInspector(_ tab: RightInspectorTab)
+    func sidebarDidRequestOpenSettings()
     func sidebarDidRequestRefreshSessions()
     func sidebarDidToggleGlobalPrivacy()
     func sidebarDidToggleWorkspacePrivacy(_ path: String)
@@ -58,18 +59,11 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         badge: "查看"
     )
     private let actionsDivider = NSView()
-    private let themeNavButton = SidebarNavButtonView(
-        symbolName: "paintbrush",
-        fallbackSymbol: "paintbrush",
-        title: "主题",
+    private let settingsNavButton = SidebarNavButtonView(
+        symbolName: "gearshape",
+        fallbackSymbol: "slider.horizontal.3",
+        title: "设置",
         badge: "Claude Code"
-    )
-    private let toolboxDivider = NSView()
-    private let toolboxNavButton = SidebarNavButtonView(
-        symbolName: "square.grid.2x2",
-        fallbackSymbol: "wrench.and.screwdriver",
-        title: "工具箱",
-        badge: "打开"
     )
 
     // Section 2: Workspaces + Search/Filter
@@ -128,6 +122,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     // State
     private var currentTheme: AppTheme = ThemeID.claudeCode.theme
     private var activeInspectorTab: RightInspectorTab? = nil
+    private var isSettingsWindowOpen: Bool = false
     private var workspaceGroups: [WorkspaceGroup] = []
     private var defaultSessions: [SessionItem] = []
     private var archiveFolderGroups: [ArchiveFolderGroup] = []
@@ -230,10 +225,8 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         accountDivider.layer?.backgroundColor = theme.borderColor.cgColor
 
         actionsDivider.layer?.backgroundColor = theme.borderColor.cgColor
-        toolboxDivider.layer?.backgroundColor = theme.borderColor.cgColor
         tokenNavButton.applyTheme(theme, isActive: activeInspectorTab == .tokens)
-        themeNavButton.applyTheme(theme, isActive: activeInspectorTab == .appearance)
-        toolboxNavButton.applyTheme(theme, isActive: activeInspectorTab == .toolbox)
+        settingsNavButton.applyTheme(theme, isActive: isSettingsWindowOpen)
 
         workspacesHeaderLabel.textColor = theme.primaryText
         searchWorkspacesButton.applyTheme(theme)
@@ -296,23 +289,24 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
 
     func updateInspectorButtons(
         activeTab: RightInspectorTab?,
+        isSettingsOpen: Bool,
         tokenBadge: String,
         tokenBadgeAccent: Bool,
-        themeBadge: String,
-        toolboxBadge: String = "打开",
-        toolboxBadgeAccent: Bool = false
+        settingsBadge: String,
+        settingsBadgeAccent: Bool,
+        settingsTooltip: String = "设置 (⌘,)"
     ) {
-        let sig = "\(String(describing: activeTab))|\(tokenBadge)|\(tokenBadgeAccent)|\(themeBadge)|\(toolboxBadge)|\(toolboxBadgeAccent)|\(currentTheme.id.rawValue)|\(AppFonts.uiFamily)|\(AppFonts.uiSize)"
+        let sig = "\(String(describing: activeTab))|\(isSettingsOpen)|\(tokenBadge)|\(tokenBadgeAccent)|\(settingsBadge)|\(settingsBadgeAccent)|\(settingsTooltip)|\(currentTheme.id.rawValue)|\(AppFonts.uiFamily)|\(AppFonts.uiSize)"
         guard sig != lastBadgeSignature else { return }
         lastBadgeSignature = sig
 
         self.activeInspectorTab = activeTab
+        self.isSettingsWindowOpen = isSettingsOpen
         tokenNavButton.setBadge(tokenBadge, highlighted: tokenBadgeAccent)
-        themeNavButton.setBadge(themeBadge, highlighted: false)
-        toolboxNavButton.setBadge(toolboxBadge, highlighted: toolboxBadgeAccent)
+        settingsNavButton.setBadge(settingsBadge, highlighted: settingsBadgeAccent)
+        settingsNavButton.toolTip = settingsTooltip
         tokenNavButton.applyTheme(currentTheme, isActive: activeTab == .tokens)
-        themeNavButton.applyTheme(currentTheme, isActive: activeTab == .appearance)
-        toolboxNavButton.applyTheme(currentTheme, isActive: activeTab == .toolbox)
+        settingsNavButton.applyTheme(currentTheme, isActive: isSettingsOpen)
     }
 
     func reloadSessions(
@@ -1298,25 +1292,23 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         accountRowView.addSubview(accountNameLabel)
         accountRowView.addSubview(accountPrivacyButton)
 
-        for div in [accountDivider, actionsDivider, toolboxDivider] {
+        for div in [accountDivider, actionsDivider] {
             div.translatesAutoresizingMaskIntoConstraints = false
             div.wantsLayer = true
         }
 
         tokenNavButton.translatesAutoresizingMaskIntoConstraints = false
+        tokenNavButton.toolTip = "统计 (⌘K)"
         tokenNavButton.onTap = { [weak self] in self?.delegate?.sidebarDidRequestToggleInspector(.tokens) }
-        themeNavButton.translatesAutoresizingMaskIntoConstraints = false
-        themeNavButton.onTap = { [weak self] in self?.delegate?.sidebarDidRequestToggleInspector(.appearance) }
-        toolboxNavButton.translatesAutoresizingMaskIntoConstraints = false
-        toolboxNavButton.onTap = { [weak self] in self?.delegate?.sidebarDidRequestToggleInspector(.toolbox) }
+        settingsNavButton.translatesAutoresizingMaskIntoConstraints = false
+        settingsNavButton.toolTip = "设置 (⌘,)"
+        settingsNavButton.onTap = { [weak self] in self?.delegate?.sidebarDidRequestOpenSettings() }
 
         actionsCard.addSubview(accountRowView)
         actionsCard.addSubview(accountDivider)
         actionsCard.addSubview(tokenNavButton)
         actionsCard.addSubview(actionsDivider)
-        actionsCard.addSubview(themeNavButton)
-        actionsCard.addSubview(toolboxDivider)
-        actionsCard.addSubview(toolboxNavButton)
+        actionsCard.addSubview(settingsNavButton)
 
         NSLayoutConstraint.activate([
             accountRowView.topAnchor.constraint(equalTo: actionsCard.topAnchor),
@@ -1351,21 +1343,11 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
             actionsDivider.trailingAnchor.constraint(equalTo: actionsCard.trailingAnchor),
             actionsDivider.heightAnchor.constraint(equalToConstant: 1),
 
-            themeNavButton.topAnchor.constraint(equalTo: actionsDivider.bottomAnchor),
-            themeNavButton.leadingAnchor.constraint(equalTo: actionsCard.leadingAnchor),
-            themeNavButton.trailingAnchor.constraint(equalTo: actionsCard.trailingAnchor),
-            themeNavButton.heightAnchor.constraint(equalToConstant: 38),
-
-            toolboxDivider.topAnchor.constraint(equalTo: themeNavButton.bottomAnchor),
-            toolboxDivider.leadingAnchor.constraint(equalTo: actionsCard.leadingAnchor, constant: 10),
-            toolboxDivider.trailingAnchor.constraint(equalTo: actionsCard.trailingAnchor),
-            toolboxDivider.heightAnchor.constraint(equalToConstant: 1),
-
-            toolboxNavButton.topAnchor.constraint(equalTo: toolboxDivider.bottomAnchor),
-            toolboxNavButton.leadingAnchor.constraint(equalTo: actionsCard.leadingAnchor),
-            toolboxNavButton.trailingAnchor.constraint(equalTo: actionsCard.trailingAnchor),
-            toolboxNavButton.heightAnchor.constraint(equalToConstant: 38),
-            toolboxNavButton.bottomAnchor.constraint(equalTo: actionsCard.bottomAnchor),
+            settingsNavButton.topAnchor.constraint(equalTo: actionsDivider.bottomAnchor),
+            settingsNavButton.leadingAnchor.constraint(equalTo: actionsCard.leadingAnchor),
+            settingsNavButton.trailingAnchor.constraint(equalTo: actionsCard.trailingAnchor),
+            settingsNavButton.heightAnchor.constraint(equalToConstant: 38),
+            settingsNavButton.bottomAnchor.constraint(equalTo: actionsCard.bottomAnchor),
         ])
     }
 

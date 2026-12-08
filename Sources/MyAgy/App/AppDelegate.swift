@@ -31,6 +31,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         true
     }
 
+    // MARK: - Global Menu Forwarding (works regardless of which window is key)
+
+    @objc func openSettingsWindow(_ sender: Any?) {
+        mainWindowController?.openSettingsWindow(sender)
+    }
+
+    @objc func openToolboxSettings(_ sender: Any?) {
+        mainWindowController?.openToolboxSettings(sender)
+    }
+
+    @objc func toggleTokensInspector(_ sender: Any?) {
+        mainWindowController?.toggleTokensInspector(sender)
+    }
+
     // MARK: - Main Menu
 
     private func buildMainMenu() {
@@ -41,6 +55,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "关于 MyAgy", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(NSMenuItem.separator())
+        let settingsItem = NSMenuItem(title: "设置…", action: #selector(AppDelegate.openSettingsWindow(_:)), keyEquivalent: ",")
+        settingsItem.target = self
+        appMenu.addItem(settingsItem)
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "退出 MyAgy", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
@@ -68,9 +86,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         sessionMenu.addItem(NSMenuItem.separator())
         sessionMenu.addItem(withTitle: "切换侧边栏", action: #selector(MainWindowController.toggleSidebar(_:)), keyEquivalent: "b")
-        sessionMenu.addItem(withTitle: "统计", action: #selector(MainWindowController.toggleTokensInspector(_:)), keyEquivalent: "k")
-        sessionMenu.addItem(withTitle: "主题", action: #selector(MainWindowController.toggleAppearanceInspector(_:)), keyEquivalent: ",")
-        sessionMenu.addItem(withTitle: "工具箱", action: #selector(MainWindowController.toggleToolboxInspector(_:)), keyEquivalent: "j")
+        let tokensItem = NSMenuItem(title: "统计", action: #selector(AppDelegate.toggleTokensInspector(_:)), keyEquivalent: "k")
+        tokensItem.target = self
+        sessionMenu.addItem(tokensItem)
+        let toolboxItem = NSMenuItem(title: "工具箱", action: #selector(AppDelegate.openToolboxSettings(_:)), keyEquivalent: "j")
+        toolboxItem.target = self
+        sessionMenu.addItem(toolboxItem)
         sessionMenu.addItem(NSMenuItem.separator())
 
         for idx in 1...9 {
@@ -99,6 +120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let windowMenuItem = NSMenuItem()
         mainMenu.addItem(windowMenuItem)
         let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         windowMenu.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         windowMenuItem.submenu = windowMenu

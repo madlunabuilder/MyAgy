@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 extension Notification.Name {
@@ -108,6 +109,15 @@ final class SessionStore {
     var uiFontFamily: String { preferences.uiFontFamily }
     var uiFontSize: Int { preferences.uiFontSize }
     var terminalFontFamily: String { preferences.terminalFontFamily }
+    var terminalWidthMode: TerminalWidthMode { preferences.terminalWidthMode }
+    var terminalCustomWidth: Int { preferences.terminalCustomWidth }
+    var effectiveTerminalMaxWidth: CGFloat? {
+        TerminalWidthMode.resolvedMaxWidth(
+            mode: preferences.terminalWidthMode,
+            customWidth: preferences.terminalCustomWidth,
+            presetMode: preferences.presetMode
+        )
+    }
     var isTodoFloatingCardCollapsed: Bool { preferences.todoFloatingCardCollapsed }
     var isGlobalPrivacyEnabled: Bool { preferences.isGlobalPrivacyEnabled }
     var privateWorkspacePaths: Set<String> { preferences.privateWorkspacePaths }
@@ -1076,6 +1086,23 @@ final class SessionStore {
     func setTerminalFontFamily(_ family: String) {
         preferences.presetMode = "custom"
         preferences.terminalFontFamily = family
+        commitPreferences(rebuild: false)
+    }
+
+    func setTerminalWidthMode(_ mode: TerminalWidthMode) {
+        preferences.presetMode = "custom"
+        preferences.terminalWidthMode = mode
+        if let fixed = mode.presetWidth {
+            preferences.terminalCustomWidth = TerminalWidthMode.clampedCustomWidth(fixed)
+        }
+        commitPreferences(rebuild: false)
+    }
+
+    func setTerminalCustomWidth(_ width: Int) {
+        let clamped = TerminalWidthMode.clampedCustomWidth(width)
+        preferences.presetMode = "custom"
+        preferences.terminalWidthMode = .custom
+        preferences.terminalCustomWidth = clamped
         commitPreferences(rebuild: false)
     }
 

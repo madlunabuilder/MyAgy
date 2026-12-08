@@ -1,13 +1,14 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Appearance & Theme Inspector
+// MARK: - Shared Section Card
 
-private struct PanelSectionCard<Content: View>: View {
+struct PanelSectionCard<Content: View>: View {
     let title: String
     @ViewBuilder var content: () -> Content
 
     var body: some View {
+        let borderW: CGFloat = 1
         VStack(alignment: .leading, spacing: 6) {
             Text(title)
                 .font(PanelTheme.sys(size: 11, weight: .medium))
@@ -24,12 +25,14 @@ private struct PanelSectionCard<Content: View>: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: PanelTheme.cardRadius, style: .continuous)
-                    .strokeBorder(PanelTheme.border, lineWidth: 1)
+                    .strokeBorder(PanelTheme.border, lineWidth: borderW)
             )
             .clipShape(RoundedRectangle(cornerRadius: PanelTheme.cardRadius, style: .continuous))
         }
     }
 }
+
+// MARK: - Preset Mode Control
 
 private struct CompactPresetModeControl: View {
     let isCustomMode: Bool
@@ -40,6 +43,7 @@ private struct CompactPresetModeControl: View {
         let rowPadV: CGFloat = 7
         let pillRadius: CGFloat = 7
         let borderWidth: CGFloat = 1
+        let innerBorderW: CGFloat = 0.8
 
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
@@ -70,7 +74,7 @@ private struct CompactPresetModeControl: View {
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: pillRadius, style: .continuous)
-                        .strokeBorder(PanelTheme.border, lineWidth: 0.8)
+                        .strokeBorder(PanelTheme.border, lineWidth: innerBorderW)
                 )
             }
             .padding(.horizontal, rowPadH)
@@ -85,7 +89,7 @@ private struct CompactPresetModeControl: View {
             )
 
             if !isCustomMode {
-                Text("已启用默认外观 · 切回「定制配置」即可恢复下方设置")
+                Text("已启用默认外观 · 切回「定制配置」即可恢复下方主题、字体与终端宽窄设置")
                     .font(PanelTheme.sys(size: 10.5))
                     .foregroundColor(PanelTheme.text3)
                     .padding(.leading, 4)
@@ -96,6 +100,7 @@ private struct CompactPresetModeControl: View {
     private func modePill(icon: String, title: String, selected: Bool, mode: String) -> some View {
         let pillH: CGFloat = 22
         let itemRadius: CGFloat = 5
+        let borderW: CGFloat = 0.8
         return Button {
             onSelectMode(mode)
         } label: {
@@ -114,12 +119,14 @@ private struct CompactPresetModeControl: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: itemRadius, style: .continuous)
-                    .strokeBorder(selected ? PanelTheme.accent.opacity(0.45) : Color.clear, lineWidth: 0.8)
+                    .strokeBorder(selected ? PanelTheme.accent.opacity(0.45) : Color.clear, lineWidth: borderW)
             )
         }
         .buttonStyle(.plain)
     }
 }
+
+// MARK: - Theme Swatch Card & Palette Preview
 
 private struct ThemeSwatchCard: View {
     let themeId: ThemeID
@@ -127,33 +134,13 @@ private struct ThemeSwatchCard: View {
     let ns: Namespace.ID
     let onTap: () -> Void
 
-    private var theme: AppTheme {
-        themeId.theme
-    }
-
-    private var previewBg: Color {
-        Color(nsColor: theme.terminalBackground)
-    }
-
-    private var previewFg: Color {
-        Color(nsColor: theme.terminalForeground)
-    }
-
-    private var previewCursor: Color {
-        Color(nsColor: theme.caretColor)
-    }
-
-    private var previewAccent: Color {
-        Color(nsColor: theme.accentColor)
-    }
-
-    private var previewBorder: Color {
-        Color(nsColor: theme.borderColor)
-    }
-
-    private var modeSymbol: String {
-        theme.isDark ? "moon.fill" : "sun.max.fill"
-    }
+    private var theme: AppTheme { themeId.theme }
+    private var previewBg: Color { Color(nsColor: theme.terminalBackground) }
+    private var previewFg: Color { Color(nsColor: theme.terminalForeground) }
+    private var previewCursor: Color { Color(nsColor: theme.caretColor) }
+    private var previewAccent: Color { Color(nsColor: theme.accentColor) }
+    private var previewBorder: Color { Color(nsColor: theme.borderColor) }
+    private var modeSymbol: String { theme.isDark ? "moon.fill" : "sun.max.fill" }
 
     var body: some View {
         let previewHeight: CGFloat = 54
@@ -161,6 +148,7 @@ private struct ThemeSwatchCard: View {
         let selBorderW: CGFloat = 1.6
         let cursorW: CGFloat = 5
         let cursorH: CGFloat = 11
+        let dotSize: CGFloat = 6
 
         Button(action: onTap) {
             VStack(spacing: 6) {
@@ -204,7 +192,7 @@ private struct ThemeSwatchCard: View {
                 HStack(spacing: 4) {
                     Circle()
                         .fill(previewAccent)
-                        .frame(width: 6, height: 6)
+                        .frame(width: dotSize, height: dotSize)
                     Text(themeId.displayName)
                         .font(PanelTheme.sys(size: 11, weight: isSelected ? .semibold : .regular))
                         .foregroundColor(isSelected ? PanelTheme.accent : PanelTheme.text2)
@@ -245,13 +233,17 @@ private struct PaletteChipCell: View {
     let item: PaletteTokenItem
 
     var body: some View {
+        let swatchSize: CGFloat = 12
+        let swatchRadius: CGFloat = 3.5
+        let borderW: CGFloat = 0.75
+
         HStack(spacing: 7) {
-            RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+            RoundedRectangle(cornerRadius: swatchRadius, style: .continuous)
                 .fill(Color(rgbHex: item.rgbHex))
-                .frame(width: 12, height: 12)
+                .frame(width: swatchSize, height: swatchSize)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 3.5, style: .continuous)
-                        .strokeBorder(PanelTheme.border, lineWidth: 0.75)
+                    RoundedRectangle(cornerRadius: swatchRadius, style: .continuous)
+                        .strokeBorder(PanelTheme.border, lineWidth: borderW)
                 )
 
             Text(item.label)
@@ -274,7 +266,7 @@ private struct PaletteChipCell: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: PanelTheme.innerRadius, style: .continuous)
-                .strokeBorder(PanelTheme.border.opacity(0.8), lineWidth: 0.75)
+                .strokeBorder(PanelTheme.border.opacity(0.8), lineWidth: borderW)
         )
     }
 }
@@ -442,7 +434,9 @@ private struct ThemePaletteRecordView: View {
     }
 
     private var paletteHeaderRow: some View {
-        HStack(spacing: 6) {
+        let btnRadius: CGFloat = 5
+        let borderW: CGFloat = 0.75
+        return HStack(spacing: 6) {
             Text(spec.title)
                 .font(PanelTheme.sys(size: 11.5, weight: .semibold))
                 .foregroundColor(PanelTheme.text)
@@ -469,12 +463,12 @@ private struct ThemePaletteRecordView: View {
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3)
                 .background(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    RoundedRectangle(cornerRadius: btnRadius, style: .continuous)
                         .fill(PanelTheme.bg)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .strokeBorder(PanelTheme.border, lineWidth: 0.75)
+                    RoundedRectangle(cornerRadius: btnRadius, style: .continuous)
+                        .strokeBorder(PanelTheme.border, lineWidth: borderW)
                 )
             }
             .buttonStyle(.plain)
@@ -521,8 +515,9 @@ private struct ThemePaletteRecordView: View {
     }
 
     var body: some View {
+        let sepH: CGFloat = 1
         VStack(alignment: .leading, spacing: 10) {
-            Rectangle().fill(PanelTheme.separator).frame(height: 1)
+            Rectangle().fill(PanelTheme.separator).frame(height: sepH)
             paletteHeaderRow
             tokenGridSection(title: spec.coreTitle, items: spec.coreTokens)
             tokenGridSection(title: spec.semanticTitle, items: spec.semanticTokens)
@@ -533,6 +528,356 @@ private struct ThemePaletteRecordView: View {
     }
 }
 
+// MARK: - Searchable WYSIWYG Font Picker
+
+private struct FontPickerRowItem: View {
+    let choice: FontChoice
+    let isSelected: Bool
+    let isTerminal: Bool
+    let onSelect: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    private var secondaryFamilyHint: String? {
+        guard choice.isInstalled,
+              !choice.familyName.isEmpty,
+              choice.familyName.caseInsensitiveCompare(choice.label) != .orderedSame else {
+            return nil
+        }
+        return choice.familyName
+    }
+
+    var body: some View {
+        let radius: CGFloat = 6
+        let minH: CGFloat = 30
+        let checkW: CGFloat = 14
+
+        Button(action: onSelect) {
+            HStack(spacing: 8) {
+                Image(systemName: isSelected ? "checkmark" : (choice.isInstalled ? "" : "exclamationmark.triangle"))
+                    .font(PanelTheme.sys(size: 10, weight: .semibold))
+                    .foregroundColor(choice.isInstalled ? PanelTheme.accent : PanelTheme.amber)
+                    .frame(width: checkW, alignment: .center)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(choice.label)
+                        .font(AppFonts.previewFont(for: choice, size: 12.5, isTerminal: isTerminal))
+                        .foregroundColor(choice.isInstalled ? (isSelected ? PanelTheme.accent : PanelTheme.text) : PanelTheme.amber)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if let hint = secondaryFamilyHint {
+                        Text(hint)
+                            .font(PanelTheme.sys(size: 9.5))
+                            .foregroundColor(PanelTheme.text3)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, minHeight: minH, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .fill(isSelected ? PanelTheme.accentSoft : (isHovered ? PanelTheme.hover : Color.clear))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+    }
+}
+
+private struct FontPickerPopoverContent: View {
+    let title: String
+    let isTerminal: Bool
+    let selectedFamily: String
+    let catalogRevision: Int
+    let isDark: Bool
+    let onSelect: (String) -> Void
+
+    @State private var searchText: String = ""
+    @State private var showAllTerminalFonts: Bool = false
+
+    private var allChoices: [FontChoice] {
+        _ = catalogRevision
+        if isTerminal {
+            return FontCatalog.terminalChoices(
+                includeAllFonts: showAllTerminalFonts,
+                selectedFamily: selectedFamily
+            )
+        }
+        return FontCatalog.uiChoices(selectedFamily: selectedFamily)
+    }
+
+    private var trimmedQuery: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func matchesQuery(_ choice: FontChoice, query: String) -> Bool {
+        guard !query.isEmpty else { return true }
+        return choice.label.localizedCaseInsensitiveContains(query)
+            || choice.familyName.localizedCaseInsensitiveContains(query)
+            || choice.id.localizedCaseInsensitiveContains(query)
+    }
+
+    private var missingChoice: FontChoice? {
+        allChoices.first(where: { !$0.isInstalled })
+    }
+
+    private var recommendedChoices: [FontChoice] {
+        let q = trimmedQuery
+        return allChoices.filter { $0.isInstalled && $0.isRecommended && matchesQuery($0, query: q) }
+    }
+
+    private var installedChoices: [FontChoice] {
+        let q = trimmedQuery
+        return allChoices.filter { $0.isInstalled && !$0.isRecommended && matchesQuery($0, query: q) }
+    }
+
+    private var searchBar: some View {
+        let radius: CGFloat = 7
+        let borderW: CGFloat = 0.8
+        let boxH: CGFloat = 30
+        return HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(PanelTheme.sys(size: 11, weight: .medium))
+                .foregroundColor(PanelTheme.text3)
+
+            TextField("搜索中英文名称…", text: $searchText)
+                .textFieldStyle(.plain)
+                .font(PanelTheme.sys(size: 12))
+                .foregroundColor(PanelTheme.text)
+
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(PanelTheme.sys(size: 11))
+                        .foregroundColor(PanelTheme.text3)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(height: boxH)
+        .background(
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(PanelTheme.surface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(PanelTheme.border, lineWidth: borderW)
+        )
+    }
+
+    private var terminalFilterToggle: some View {
+        HStack(spacing: 6) {
+            Text(showAllTerminalFonts ? "已显示本机全部字体" : "已自动筛选本机等宽字体")
+                .font(PanelTheme.sys(size: 10.5))
+                .foregroundColor(PanelTheme.text3)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            Toggle(isOn: $showAllTerminalFonts) {
+                Text("显示全部字体")
+                    .font(PanelTheme.sys(size: 10.5, weight: .medium))
+                    .foregroundColor(PanelTheme.text2)
+            }
+            .toggleStyle(.checkbox)
+            .controlSize(.small)
+        }
+    }
+
+    private func sectionHeader(_ text: String, count: Int) -> some View {
+        HStack(spacing: 4) {
+            Text(text)
+                .font(PanelTheme.sys(size: 10.5, weight: .semibold))
+                .foregroundColor(PanelTheme.text3)
+            Text("(\(count))")
+                .font(PanelTheme.sys(size: 10, design: .monospaced))
+                .foregroundColor(PanelTheme.text4)
+            Spacer()
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 6)
+        .padding(.bottom, 2)
+    }
+
+    var body: some View {
+        let popW: CGFloat = 304
+        let popH: CGFloat = 368
+        let sepH: CGFloat = 1
+        let recList = recommendedChoices
+        let instList = installedChoices
+
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(PanelTheme.sys(size: 12, weight: .semibold))
+                .foregroundColor(PanelTheme.text)
+
+            searchBar
+
+            if isTerminal {
+                terminalFilterToggle
+            }
+
+            Rectangle()
+                .fill(PanelTheme.separator)
+                .frame(height: sepH)
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    if let missing = missingChoice {
+                        FontPickerRowItem(
+                            choice: missing,
+                            isSelected: selectedFamily == missing.id,
+                            isTerminal: isTerminal,
+                            onSelect: { onSelect(missing.id) }
+                        )
+                    }
+
+                    if !recList.isEmpty {
+                        sectionHeader("推荐", count: recList.count)
+                        ForEach(recList) { choice in
+                            FontPickerRowItem(
+                                choice: choice,
+                                isSelected: selectedFamily == choice.id,
+                                isTerminal: isTerminal,
+                                onSelect: { onSelect(choice.id) }
+                            )
+                        }
+                    }
+
+                    if !instList.isEmpty {
+                        sectionHeader("本机已安装", count: instList.count)
+                        ForEach(instList) { choice in
+                            FontPickerRowItem(
+                                choice: choice,
+                                isSelected: selectedFamily == choice.id,
+                                isTerminal: isTerminal,
+                                onSelect: { onSelect(choice.id) }
+                            )
+                        }
+                    }
+
+                    if recList.isEmpty && instList.isEmpty {
+                        Text("未找到匹配的字体")
+                            .font(PanelTheme.sys(size: 11.5))
+                            .foregroundColor(PanelTheme.text3)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 28)
+                    }
+                }
+                .padding(.bottom, 6)
+            }
+        }
+        .padding(12)
+        .frame(width: popW, height: popH)
+        .background(PanelTheme.bg)
+        .environment(\.colorScheme, isDark ? .dark : .light)
+    }
+}
+
+private struct SearchableFontPickerRow: View {
+    let title: String
+    let isTerminal: Bool
+    let selectedFamily: String
+    let catalogRevision: Int
+    let isDark: Bool
+    let onSelect: (String) -> Void
+
+    @State private var isPopoverPresented: Bool = false
+
+    private var currentChoice: FontChoice {
+        _ = catalogRevision
+        let installed = FontCatalog.isInstalled(family: selectedFamily)
+        let label = FontCatalog.displayLabel(for: selectedFamily, isTerminal: isTerminal)
+        return FontChoice(
+            id: selectedFamily,
+            label: label,
+            familyName: selectedFamily,
+            isRecommended: false,
+            isInstalled: installed
+        )
+    }
+
+    var body: some View {
+        let rowHeight: CGFloat = 44
+        let btnW: CGFloat = 236
+        let btnH: CGFloat = 28
+        let radius: CGFloat = 6
+        let borderW: CGFloat = 0.8
+        let choice = currentChoice
+
+        HStack {
+            Text(title)
+                .font(PanelTheme.sys(size: 13))
+                .foregroundColor(PanelTheme.text)
+
+            Spacer(minLength: 8)
+
+            Button {
+                isPopoverPresented.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    if !choice.isInstalled {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(PanelTheme.sys(size: 10))
+                            .foregroundColor(PanelTheme.amber)
+                    }
+                    Text(choice.label)
+                        .font(AppFonts.previewFont(for: choice, size: 12, isTerminal: isTerminal))
+                        .foregroundColor(choice.isInstalled ? PanelTheme.text : PanelTheme.amber)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 4)
+
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(PanelTheme.sys(size: 9.5, weight: .medium))
+                        .foregroundColor(PanelTheme.text3)
+                }
+                .padding(.horizontal, 9)
+                .frame(width: btnW, height: btnH)
+                .background(
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .fill(PanelTheme.bg)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .strokeBorder(choice.isInstalled ? PanelTheme.border : PanelTheme.amber.opacity(0.6), lineWidth: borderW)
+                )
+            }
+            .buttonStyle(.plain)
+            .popover(isPresented: $isPopoverPresented, arrowEdge: .bottom) {
+                FontPickerPopoverContent(
+                    title: "选择\(title)",
+                    isTerminal: isTerminal,
+                    selectedFamily: selectedFamily,
+                    catalogRevision: catalogRevision,
+                    isDark: isDark,
+                    onSelect: { picked in
+                        onSelect(picked)
+                        isPopoverPresented = false
+                    }
+                )
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: rowHeight)
+    }
+}
+
+// MARK: - Font Size Stepper & Settings Card
+
 private struct FontSizeStepper: View {
     let value: Int
     let minValue: Int
@@ -540,6 +885,11 @@ private struct FontSizeStepper: View {
     let onAdjust: (Int) -> Void
 
     var body: some View {
+        let btnW: CGFloat = 28
+        let btnH: CGFloat = 24
+        let labelW: CGFloat = 48
+        let radius: CGFloat = 6
+
         HStack(spacing: 4) {
             Button {
                 onAdjust(-1)
@@ -547,9 +897,9 @@ private struct FontSizeStepper: View {
                 Text("A−")
                     .font(PanelTheme.sys(size: 11.5, weight: .medium))
                     .foregroundColor(value <= minValue ? PanelTheme.text3 : PanelTheme.text)
-                    .frame(width: 28, height: 24)
+                    .frame(width: btnW, height: btnH)
                     .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        RoundedRectangle(cornerRadius: radius, style: .continuous)
                             .fill(PanelTheme.bg)
                     )
             }
@@ -559,7 +909,7 @@ private struct FontSizeStepper: View {
             Text("\(value) pt")
                 .font(PanelTheme.sys(size: 12, weight: .medium, design: .monospaced))
                 .foregroundColor(PanelTheme.text)
-                .frame(width: 48, alignment: .center)
+                .frame(width: labelW, alignment: .center)
                 .contentTransition(.numericText())
 
             Button {
@@ -568,9 +918,9 @@ private struct FontSizeStepper: View {
                 Text("A+")
                     .font(PanelTheme.sys(size: 11.5, weight: .medium))
                     .foregroundColor(value >= maxValue ? PanelTheme.text3 : PanelTheme.text)
-                    .frame(width: 28, height: 24)
+                    .frame(width: btnW, height: btnH)
                     .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        RoundedRectangle(cornerRadius: radius, style: .continuous)
                             .fill(PanelTheme.bg)
                     )
             }
@@ -581,30 +931,22 @@ private struct FontSizeStepper: View {
 }
 
 private struct FontSettingsSectionView: View {
-    @ObservedObject var state: RightInspectorState
+    @ObservedObject var state: SettingsState
 
     private let rowHeight: CGFloat = 44
-    private let pickerWidth: CGFloat = 170
 
     var body: some View {
-        let uiChoices = FontCatalog.uiChoices()
-        let terminalChoices = FontCatalog.terminalChoices()
-        let uiSelection = Binding<String>(
-            get: {
-                uiChoices.contains(where: { $0.id == state.uiFontFamily }) ? state.uiFontFamily : ""
-            },
-            set: { state.onSetUIFontFamily?($0) }
-        )
-        let terminalSelection = Binding<String>(
-            get: {
-                terminalChoices.contains(where: { $0.id == state.terminalFontFamily }) ? state.terminalFontFamily : ""
-            },
-            set: { state.onSetTerminalFontFamily?($0) }
-        )
-
+        let sepH: CGFloat = 1
         PanelSectionCard(title: "字体") {
             VStack(spacing: 0) {
-                pickerRow(title: "界面字体", choices: uiChoices, selection: uiSelection)
+                SearchableFontPickerRow(
+                    title: "界面字体",
+                    isTerminal: false,
+                    selectedFamily: state.uiFontFamily,
+                    catalogRevision: state.fontCatalogRevision,
+                    isDark: state.activeTheme.isDark,
+                    onSelect: { state.onSetUIFontFamily?($0) }
+                )
                 stepperRow(
                     title: "界面字号",
                     value: state.uiFontSize,
@@ -615,9 +957,16 @@ private struct FontSettingsSectionView: View {
 
                 Rectangle()
                     .fill(PanelTheme.separator)
-                    .frame(height: 1)
+                    .frame(height: sepH)
 
-                pickerRow(title: "终端字体", choices: terminalChoices, selection: terminalSelection)
+                SearchableFontPickerRow(
+                    title: "终端字体",
+                    isTerminal: true,
+                    selectedFamily: state.terminalFontFamily,
+                    catalogRevision: state.fontCatalogRevision,
+                    isDark: state.activeTheme.isDark,
+                    onSelect: { state.onSetTerminalFontFamily?($0) }
+                )
                 stepperRow(
                     title: "终端字号",
                     value: state.terminalFontSize,
@@ -627,27 +976,6 @@ private struct FontSettingsSectionView: View {
                 )
             }
         }
-    }
-
-    private func pickerRow(title: String, choices: [FontChoice], selection: Binding<String>) -> some View {
-        HStack {
-            Text(title)
-                .font(PanelTheme.sys(size: 13))
-                .foregroundColor(PanelTheme.text)
-
-            Spacer()
-
-            Picker("", selection: selection) {
-                ForEach(choices) { choice in
-                    Text(choice.label).tag(choice.id)
-                }
-            }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .frame(width: pickerWidth)
-        }
-        .padding(.horizontal, 12)
-        .frame(height: rowHeight)
     }
 
     private func stepperRow(
@@ -676,46 +1004,14 @@ private struct FontSettingsSectionView: View {
     }
 }
 
+// MARK: - Appearance & Theme Settings Page
+
 struct AppearanceInspectorView: View {
-    @ObservedObject var state: RightInspectorState
+    @ObservedObject var state: SettingsState
     @Namespace private var thumbNS
 
     private var isCustomMode: Bool {
         state.presetMode != "default"
-    }
-
-    private var headerBar: some View {
-        let closeSize: CGFloat = 24
-        return HStack(alignment: .center, spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("外观与主题")
-                    .font(PanelTheme.sys(size: 15, weight: .semibold))
-                    .foregroundColor(PanelTheme.text)
-                Text("修改会实时同步到内置终端与工作台界面")
-                    .font(PanelTheme.sys(size: 11))
-                    .foregroundColor(PanelTheme.text2)
-                    .lineLimit(1)
-            }
-
-            Spacer()
-
-            Button {
-                state.onClose?()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(PanelTheme.sys(size: 10.5, weight: .semibold))
-                    .foregroundColor(PanelTheme.text2)
-                    .frame(width: closeSize, height: closeSize)
-                    .background(Circle().fill(PanelTheme.surface))
-                    .overlay(Circle().strokeBorder(PanelTheme.border, lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-            .help("收起面板")
-        }
-        .frame(minHeight: 50)
-        .padding(.horizontal, PanelTheme.pad)
-        .padding(.top, 10)
-        .padding(.bottom, 8)
     }
 
     private static let swatchCols = [
@@ -746,10 +1042,16 @@ struct AppearanceInspectorView: View {
 
     var body: some View {
         let disabledOpacity: Double = isCustomMode ? 1.0 : 0.38
-        VStack(spacing: 0) {
-            headerBar
+        let sepH: CGFloat = 1
+        let horizPad: CGFloat = 20
 
-            Rectangle().fill(PanelTheme.border).frame(height: 1)
+        VStack(spacing: 0) {
+            SettingsPageHeader(
+                title: "外观与主题",
+                subtitle: "修改会实时同步到主窗口内置终端与工作台界面"
+            )
+
+            Rectangle().fill(PanelTheme.border).frame(height: sepH)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: PanelTheme.sectionGap) {
@@ -765,9 +1067,9 @@ struct AppearanceInspectorView: View {
                     .opacity(disabledOpacity)
                     .allowsHitTesting(isCustomMode)
                 }
-                .padding(.horizontal, PanelTheme.pad)
-                .padding(.top, 12)
-                .padding(.bottom, 16)
+                .padding(.horizontal, horizPad)
+                .padding(.top, 14)
+                .padding(.bottom, 20)
             }
         }
     }

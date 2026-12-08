@@ -13,6 +13,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
     private let workspaceController = TerminalWorkspaceViewController()
     private let inspectorState = RightInspectorState()
     private let inspectorController: RightInspectorViewController
+    private let settingsState = SettingsState()
+    private let settingsController: SettingsWindowController
 
     private var sidebarItem: NSSplitViewItem!
     private var inspectorItem: NSSplitViewItem!
@@ -53,7 +55,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         )
         self.containerController = MainContainerViewController(splitViewController: splitViewController)
         self.inspectorController = RightInspectorViewController(state: inspectorState, metricsStore: metricsStore)
-        self.inspectorState.toolbox = self.toolboxContainer
+        self.settingsController = SettingsWindowController(state: settingsState)
+        self.settingsState.toolbox = self.toolboxContainer
 
         terminalManager.preferencesPath = sessionStore.preferencesFileURL.path
 
@@ -136,6 +139,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         inspectorCollapseObserver?.invalidate()
         inspectorCollapseObserver = nil
         stopPollingTimer()
+        settingsController.closeSettings()
         toolboxContainer.flushAndStopForTermination()
         containerController.bottomBar.stopTimers()
         window?.orderOut(nil)
@@ -222,6 +226,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
 
     func windowWillClose(_ notification: Notification) {
         persistCurrentWindowFrameIfAppropriate(allowClosing: true)
+        settingsController.closeSettings()
     }
 
     // MARK: - Menu & Global Actions
@@ -259,12 +264,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         toggleInspector(.tokens)
     }
 
-    @objc func toggleAppearanceInspector(_ sender: Any?) {
-        toggleInspector(.appearance)
+    @objc func openSettingsWindow(_ sender: Any?) {
+        openSettings(category: nil, toolboxTab: nil)
     }
 
-    @objc func toggleToolboxInspector(_ sender: Any?) {
-        toggleInspector(.toolbox)
+    @objc func openToolboxSettings(_ sender: Any?) {
+        openSettings(category: .toolbox, toolboxTab: nil)
     }
 
     @objc func selectSessionByIndex(_ sender: NSMenuItem) {
@@ -569,6 +574,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         toggleInspector(tab)
     }
 
+    func sidebarDidRequestOpenSettings() {
+        openSettings(category: nil, toolboxTab: nil)
+    }
+
     func sidebarDidRequestArchiveWorkspace(_ path: String) {
         guard let normalized = AgyDataService.normalizeWorkspacePath(path) else { return }
         let targetSessions = sessionStore.allSessions.filter { !$0.isArchived && $0.workspacePath == normalized }
@@ -763,11 +772,22 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         openToolboxTab(.todo)
     }
 
-    // MARK: - Inspector Expand / Collapse
+    // MARK: - Settings Window & Tokens Drawer
 
     private func openToolboxTab(_ tab: ToolboxTab) {
-        inspectorState.activeToolboxTab = tab
-        showInspector(.toolbox)
+        openSettings(category: .toolbox, toolboxTab: tab)
+    }
+
+    private func openSettings(category: SettingsCategory?, toolboxTab: ToolboxTab?) {
+        syncInspectorStateFromStore()
+        syncToolboxWorkspaceContext()
+        let containerW = workspaceController.currentTerminalContainerWidth
+        if containerW >= 160 {
+            settingsState.mainTerminalContainerWidth = containerW
+        }
+        settingsController.open(category: category, toolboxTab: toolboxTab, relativeTo: window)
+        updateBottomBarPomodoro()
+        updateSidebarInspectorBadges()
     }
 
     private func toggleInspector(_ tab: RightInspectorTab) {
@@ -791,10 +811,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
 
         if tab == .tokens {
             refreshTokenMetrics(force: true)
-        } else if tab == .toolbox {
-            syncToolboxWorkspaceContext()
         }
-        updateBottomBarPomodoro()
         updateSidebarInspectorBadges()
     }
 
@@ -802,7 +819,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         activeInspectorTab = nil
         inspectorState.isVisible = false
         inspectorItem.animator().isCollapsed = true
-        updateBottomBarPomodoro()
         updateSidebarInspectorBadges()
         workspaceController.focusActiveTerminal(from: terminalManager.allMountedTerminalViews())
     }
@@ -814,7 +830,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         }
         activeInspectorTab = nil
         inspectorState.isVisible = false
-        updateBottomBarPomodoro()
         updateSidebarInspectorBadges()
         workspaceController.focusActiveTerminal(from: terminalManager.allMountedTerminalViews())
     }
@@ -867,9 +882,37 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         inspectorState.onClose = { [weak self] in
             self?.collapseInspector()
         }
-        inspectorState.onSelectToolboxTab = { [weak self] tab in
+        settingsController.onWindowClosed = { [weak self] in
             guard let self else { return }
-            self.inspectorState.activeToolboxTab = tab
+            self.updateBottomBarPomodoro()
+            self.updateSidebarInspectorBadges()
+            guard !self.isTerminating else { return }
+            if let mainWindow = self.window, mainWindow.isVisible {
+                mainWindow.makeKeyAndOrderFront(nil)
+            }
+            self.workspaceController.focusActiveTerminal(from: self.terminalManager.allMountedTerminalViews())
+        }
+        workspaceController.onTerminalContainerWidthChanged = { [weak self] width in
+            guard let self else { return }
+            if abs(self.settingsState.mainTerminalContainerWidth - width) >= 1.0 {
+                self.settingsState.mainTerminalContainerWidth = width
+            }
+        }
+        settingsState.onSelectCategory = { [weak self] category in
+            guard let self else { return }
+            if category == .toolbox {
+                self.syncToolboxWorkspaceContext()
+            } else if category == .terminal {
+                let containerW = self.workspaceController.currentTerminalContainerWidth
+                if containerW >= 160 {
+                    self.settingsState.mainTerminalContainerWidth = containerW
+                }
+            }
+            self.updateBottomBarPomodoro()
+        }
+        settingsState.onSelectToolboxTab = { [weak self] tab in
+            guard let self else { return }
+            self.settingsState.activeToolboxTab = tab
             self.updateBottomBarPomodoro()
             self.updateSidebarInspectorBadges()
         }
@@ -908,40 +951,52 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         containerController.bottomBar.onPomodoroOpenPanel = { [weak self] in
             self?.openToolboxTab(.pomodoro)
         }
-        inspectorState.onSetPresetMode = { [weak self] mode in
+        settingsState.onSetPresetMode = { [weak self] mode in
             guard let self else { return }
             self.withAppearanceUpdate {
                 self.sessionStore.setPresetMode(mode)
             }
         }
-        inspectorState.onSelectTheme = { [weak self] themeId in
+        settingsState.onSelectTheme = { [weak self] themeId in
             guard let self else { return }
             self.withAppearanceUpdate {
                 self.sessionStore.setTheme(themeId)
             }
         }
-        inspectorState.onAdjustFontSize = { [weak self] delta in
+        settingsState.onAdjustFontSize = { [weak self] delta in
             guard let self else { return }
             self.withAppearanceUpdate {
                 self.sessionStore.adjustFontSize(delta)
             }
         }
-        inspectorState.onSetUIFontFamily = { [weak self] family in
+        settingsState.onSetUIFontFamily = { [weak self] family in
             guard let self else { return }
             self.withAppearanceUpdate {
                 self.sessionStore.setUIFontFamily(family)
             }
         }
-        inspectorState.onAdjustUIFontSize = { [weak self] delta in
+        settingsState.onAdjustUIFontSize = { [weak self] delta in
             guard let self else { return }
             self.withAppearanceUpdate {
                 self.sessionStore.adjustUIFontSize(delta)
             }
         }
-        inspectorState.onSetTerminalFontFamily = { [weak self] family in
+        settingsState.onSetTerminalFontFamily = { [weak self] family in
             guard let self else { return }
             self.withAppearanceUpdate {
                 self.sessionStore.setTerminalFontFamily(family)
+            }
+        }
+        settingsState.onSetTerminalWidthMode = { [weak self] mode in
+            guard let self else { return }
+            self.withAppearanceUpdate {
+                self.sessionStore.setTerminalWidthMode(mode)
+            }
+        }
+        settingsState.onSetTerminalCustomWidth = { [weak self] width in
+            guard let self else { return }
+            self.withAppearanceUpdate {
+                self.sessionStore.setTerminalCustomWidth(width)
             }
         }
     }
@@ -1077,11 +1132,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
 
     private func syncInspectorStateFromStore() {
         inspectorState.presetMode = sessionStore.presetMode
-        inspectorState.selectedThemeId = sessionStore.selectedThemeId
-        inspectorState.terminalFontSize = sessionStore.terminalFontSize
         inspectorState.uiFontFamily = sessionStore.uiFontFamily
         inspectorState.uiFontSize = sessionStore.uiFontSize
-        inspectorState.terminalFontFamily = sessionStore.terminalFontFamily
+
+        settingsState.presetMode = sessionStore.presetMode
+        settingsState.selectedThemeId = sessionStore.selectedThemeId
+        settingsState.terminalFontSize = sessionStore.terminalFontSize
+        settingsState.uiFontFamily = sessionStore.uiFontFamily
+        settingsState.uiFontSize = sessionStore.uiFontSize
+        settingsState.terminalFontFamily = sessionStore.terminalFontFamily
+        settingsState.terminalWidthMode = sessionStore.terminalWidthMode
+        settingsState.terminalCustomWidth = sessionStore.terminalCustomWidth
     }
 
     private func applyCurrentAppearance() {
@@ -1097,6 +1158,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         sidebarController.applyTheme(theme)
         workspaceController.applyTheme(theme)
         inspectorController.applyTheme(theme)
+        settingsController.applyTheme(theme)
         containerController.bottomBar.applyTheme(theme)
         terminalManager.updateAppearance(
             theme: theme,
@@ -1104,6 +1166,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
             presetMode: sessionStore.presetMode,
             fontFamily: effectiveTerminalFamily
         )
+        workspaceController.setMaxTerminalContentWidth(sessionStore.effectiveTerminalMaxWidth)
         workspaceController.refreshActiveTerminalLayout()
         updateSidebarInspectorBadges()
     }
@@ -1121,31 +1184,35 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         }
 
         let themeName = sessionStore.presetMode == "default" ? "默认" : sessionStore.selectedThemeId.displayName
-        let toolboxBadgeInfo: (text: String, accent: Bool) = {
+        let settingsBadgeInfo: (text: String, accent: Bool, pomodoroMini: String?) = {
             if let snap = toolboxContainer.pomodoroStoreIfLoaded?.currentSnapshot, snap.isActiveSession {
                 let prefix = (snap.runState == .paused) ? "⏸" : "🍅"
-                return ("\(prefix) \(snap.formattedTime)", snap.runState == .running)
+                return ("\(prefix) \(snap.formattedTime)", snap.runState == .running, snap.formattedTime)
             }
             if let todoStore = toolboxContainer.todoStoreIfLoaded {
                 let pending = todoStore.totalIncompleteCount()
                 if pending > 0 {
-                    return ("\(pending) 待办", false)
+                    return ("\(pending) 待办", false, nil)
                 }
             }
-            return ("打开", false)
+            return (themeName, false, nil)
         }()
+        if settingsState.pomodoroSidebarBadge != settingsBadgeInfo.pomodoroMini {
+            settingsState.pomodoroSidebarBadge = settingsBadgeInfo.pomodoroMini
+        }
         sidebarController.updateInspectorButtons(
             activeTab: activeInspectorTab,
+            isSettingsOpen: settingsController.isOpen,
             tokenBadge: tokenBadge,
             tokenBadgeAccent: isActiveGen,
-            themeBadge: themeName,
-            toolboxBadge: toolboxBadgeInfo.text,
-            toolboxBadgeAccent: toolboxBadgeInfo.accent
+            settingsBadge: settingsBadgeInfo.text,
+            settingsBadgeAccent: settingsBadgeInfo.accent,
+            settingsTooltip: "设置 (⌘,) · 主题：\(themeName)"
         )
     }
 
     private func updateBottomBarPomodoro() {
-        let suppressed = (activeInspectorTab == .toolbox && inspectorState.activeToolboxTab == .pomodoro)
+        let suppressed = (settingsController.isOpen && settingsState.selectedCategory == .toolbox && settingsState.activeToolboxTab == .pomodoro)
         containerController.bottomBar.updatePomodoro(
             snapshot: toolboxContainer.pomodoroStoreIfLoaded?.currentSnapshot,
             suppressedByPanel: suppressed
@@ -1166,20 +1233,20 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
                 name: sessionStore.isWorkspacePrivate(group.path) ? SessionStore.privacyMask : group.name
             )
         }
-        if inspectorState.isGlobalPrivacyEnabled != sessionStore.isGlobalPrivacyEnabled {
-            inspectorState.isGlobalPrivacyEnabled = sessionStore.isGlobalPrivacyEnabled
+        if settingsState.isGlobalPrivacyEnabled != sessionStore.isGlobalPrivacyEnabled {
+            settingsState.isGlobalPrivacyEnabled = sessionStore.isGlobalPrivacyEnabled
         }
-        if inspectorState.privateWorkspacePaths != sessionStore.privateWorkspacePaths {
-            inspectorState.privateWorkspacePaths = sessionStore.privateWorkspacePaths
+        if settingsState.privateWorkspacePaths != sessionStore.privateWorkspacePaths {
+            settingsState.privateWorkspacePaths = sessionStore.privateWorkspacePaths
         }
-        if inspectorState.currentWorkspacePath != wsPath {
-            inspectorState.currentWorkspacePath = wsPath
+        if settingsState.currentWorkspacePath != wsPath {
+            settingsState.currentWorkspacePath = wsPath
         }
-        if inspectorState.currentWorkspaceName != wsName {
-            inspectorState.currentWorkspaceName = wsName
+        if settingsState.currentWorkspaceName != wsName {
+            settingsState.currentWorkspaceName = wsName
         }
-        if inspectorState.knownWorkspaces != known {
-            inspectorState.knownWorkspaces = known
+        if settingsState.knownWorkspaces != known {
+            settingsState.knownWorkspaces = known
         }
     }
 

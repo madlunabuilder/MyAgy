@@ -25,6 +25,105 @@ struct SystemMetricsSnapshot: Equatable {
     }
 }
 
+struct StabilizedSystemMetrics: Equatable {
+    let snapshot: SystemMetricsSnapshot
+    let isHighCPU: Bool
+    let isHighMemory: Bool
+    let isHighTemperature: Bool
+}
+
+/// Applies threshold hysteresis to high-load alerts and short-term retention
+/// for transient nil temperature readings so bottom status bar values stay calm.
+struct SystemMetricsStabilizer {
+    static let cpuEnterHigh: Double = 85.0
+    static let cpuExitHigh: Double = 80.0
+    static let memoryEnterHigh: Double = 90.0
+    static let memoryExitHigh: Double = 85.0
+    static let temperatureEnterHigh: Double = 85.0
+    static let temperatureExitHigh: Double = 80.0
+    static let temperatureFailureThreshold: Int = 3
+
+    private(set) var isHighCPU: Bool = false
+    private(set) var isHighMemory: Bool = false
+    private(set) var isHighTemperature: Bool = false
+    private var lastValidTemperature: (celsius: Double, source: String?)? = nil
+    private var consecutiveTempFailures: Int = 0
+
+    mutating func process(_ raw: SystemMetricsSnapshot) -> StabilizedSystemMetrics {
+        if let cpu = raw.cpuUsagePercent, cpu.isFinite {
+            if isHighCPU {
+                if cpu < Self.cpuExitHigh { isHighCPU = false }
+            } else if cpu >= Self.cpuEnterHigh {
+                isHighCPU = true
+            }
+        } else {
+            isHighCPU = false
+        }
+
+        if raw.memoryUsagePercent.isFinite {
+            if isHighMemory {
+                if raw.memoryUsagePercent < Self.memoryExitHigh { isHighMemory = false }
+            } else if raw.memoryUsagePercent >= Self.memoryEnterHigh {
+                isHighMemory = true
+            }
+        } else {
+            isHighMemory = false
+        }
+
+        let effectiveTemp: Double?
+        let effectiveSource: String?
+        if let temp = raw.temperatureCelsius, temp.isFinite {
+            lastValidTemperature = (temp, raw.temperatureSource)
+            consecutiveTempFailures = 0
+            effectiveTemp = temp
+            effectiveSource = raw.temperatureSource
+        } else {
+            consecutiveTempFailures += 1
+            if let cached = lastValidTemperature, consecutiveTempFailures < Self.temperatureFailureThreshold {
+                effectiveTemp = cached.celsius
+                effectiveSource = cached.source
+            } else {
+                lastValidTemperature = nil
+                effectiveTemp = nil
+                effectiveSource = nil
+            }
+        }
+
+        if let temp = effectiveTemp {
+            if isHighTemperature {
+                if temp < Self.temperatureExitHigh { isHighTemperature = false }
+            } else if temp >= Self.temperatureEnterHigh {
+                isHighTemperature = true
+            }
+        } else {
+            isHighTemperature = false
+        }
+
+        let stabilizedSnapshot = SystemMetricsSnapshot(
+            cpuUsagePercent: raw.cpuUsagePercent,
+            memoryUsedBytes: raw.memoryUsedBytes,
+            memoryTotalBytes: raw.memoryTotalBytes,
+            memoryUsagePercent: raw.memoryUsagePercent,
+            temperatureCelsius: effectiveTemp,
+            temperatureSource: effectiveSource
+        )
+        return StabilizedSystemMetrics(
+            snapshot: stabilizedSnapshot,
+            isHighCPU: isHighCPU,
+            isHighMemory: isHighMemory,
+            isHighTemperature: isHighTemperature
+        )
+    }
+
+    mutating func reset() {
+        isHighCPU = false
+        isHighMemory = false
+        isHighTemperature = false
+        lastValidTemperature = nil
+        consecutiveTempFailures = 0
+    }
+}
+
 /// Lightweight native macOS sampler for CPU usage, memory usage, and CPU/SoC temperature.
 /// Uses Mach host statistics + IOKit AppleSMC / IOHID without spawning external processes.
 /// Must be accessed on a single serial queue (not thread-safe by itself).
@@ -88,6 +187,18 @@ final class SystemMonitorService {
             return String(format: "%.1f/%dGB", usedGB, Int(roundedTotal))
         }
         return String(format: "%.1f/%.1fGB", usedGB, totalGB)
+    }
+
+    static func maxMemoryTemplateString(totalBytes: UInt64 = ProcessInfo.processInfo.physicalMemory) -> String {
+        guard totalBytes > 0 else { return "99.9/99GB" }
+        let totalGB = Double(totalBytes) / bytesPerGiB
+        let roundedTotal = totalGB.rounded()
+        if abs(totalGB - roundedTotal) < 0.05 && roundedTotal >= 1 {
+            let totalInt = Int(roundedTotal)
+            let maxUsedSample = max(9.9, Double(totalInt))
+            return String(format: "%.1f/%dGB", maxUsedSample, totalInt)
+        }
+        return String(format: "%.1f/%.1fGB", max(9.9, totalGB), totalGB)
     }
 
     static func formatTemperature(_ celsius: Double?) -> String {

@@ -4,7 +4,23 @@ final class BottomStatusBarView: NSView {
     private let topBorder = NSView()
     private let infoLabel = NSTextField(labelWithString: "")
     private let pomodoroCapsule = PomodoroStatusCapsuleView()
-    private let metricsLabel = NSTextField(labelWithString: "")
+
+    // Independent right-aligned metric slots (prevents reflow & sibling redraw flicker).
+    private let metricsContainer = NSStackView()
+    private let cpuTitleLabel = NSTextField(labelWithString: "CPU")
+    private let cpuValueLabel = NSTextField(labelWithString: "--%")
+    private let sep1Label = NSTextField(labelWithString: "|")
+    private let memoryTitleLabel = NSTextField(labelWithString: "内存")
+    private let memoryValueLabel = NSTextField(labelWithString: "--")
+    private let sep2Label = NSTextField(labelWithString: "|")
+    private let tempValueLabel = NSTextField(labelWithString: "--°C")
+    private let sep3Label = NSTextField(labelWithString: "|")
+    private let cliTitleLabel = NSTextField(labelWithString: "CLI")
+    private let cliValueLabel = NSTextField(labelWithString: "--")
+
+    private var cpuWidthConstraint: NSLayoutConstraint!
+    private var memoryWidthConstraint: NSLayoutConstraint!
+    private var tempWidthConstraint: NSLayoutConstraint!
 
     private var currentTheme: AppTheme = ThemeID.claudeCode.theme
     private var alignmentTimer: Timer?
@@ -14,11 +30,25 @@ final class BottomStatusBarView: NSView {
 
     private let metricsQueue = DispatchQueue(label: "com.myagy.system-monitor", qos: .utility)
     private let systemMonitor = SystemMonitorService()
-    private var latestMetrics: SystemMetricsSnapshot?
+    private var metricsStabilizer = SystemMetricsStabilizer()
+    private var latestStabilizedMetrics: StabilizedSystemMetrics?
     private var isSamplingMetrics = false
+
     private var lastRenderedClockKey: String = ""
-    private var lastRenderedMetricsKey: String = ""
     private var lastRenderedPomodoroKey: String = ""
+    private var lastRenderedMetricsStyleKey: String = ""
+    private var lastRenderedCPUKey: String = ""
+    private var lastRenderedMemoryKey: String = ""
+    private var lastRenderedTempKey: String = ""
+    private var lastRenderedCLIKey: String = ""
+    private var lastRenderedTooltipKey: String = ""
+    private var measuredMemoryTotalBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+
+    private var cpuSlotUpdateCount: Int = 0
+    private var memorySlotUpdateCount: Int = 0
+    private var tempSlotUpdateCount: Int = 0
+    private var cliSlotUpdateCount: Int = 0
+
     private var latestPomodoroSnapshot: PomodoroStatusSnapshot?
     private var isPomodoroSuppressedByPanel: Bool = false
     private var rawCLIVersion: String?
@@ -31,6 +61,57 @@ final class BottomStatusBarView: NSView {
 
     var isPomodoroSpacingActiveForTesting: Bool {
         infoBeforePomodoro.isActive && pomodoroBeforeMetrics.isActive
+    }
+
+    var metricsSlotValuesForTesting: (cpu: String, memory: String, temp: String, cli: String) {
+        (
+            cpuValueLabel.stringValue,
+            memoryValueLabel.stringValue,
+            tempValueLabel.stringValue,
+            cliValueLabel.stringValue
+        )
+    }
+
+    var metricsSlotUpdateCountsForTesting: (cpu: Int, memory: Int, temp: Int, cli: Int) {
+        (cpuSlotUpdateCount, memorySlotUpdateCount, tempSlotUpdateCount, cliSlotUpdateCount)
+    }
+
+    var metricsSlotWarningStatesForTesting: (cpu: Bool, memory: Bool, temp: Bool) {
+        (
+            latestStabilizedMetrics?.isHighCPU ?? false,
+            latestStabilizedMetrics?.isHighMemory ?? false,
+            latestStabilizedMetrics?.isHighTemperature ?? false
+        )
+    }
+
+    var areAllStatusFontsRegularForTesting: Bool {
+        let fm = NSFontManager.shared
+        let labels = [
+            cpuTitleLabel, cpuValueLabel,
+            memoryTitleLabel, memoryValueLabel,
+            tempValueLabel,
+            cliTitleLabel, cliValueLabel,
+            sep1Label, sep2Label, sep3Label,
+        ]
+        for label in labels {
+            guard let font = label.font, fm.weight(of: font) <= 5 else {
+                return false
+            }
+        }
+        let attr = infoLabel.attributedStringValue
+        var allRegular = true
+        attr.enumerateAttribute(.font, in: NSRange(location: 0, length: attr.length), options: []) { value, _, stop in
+            if let font = value as? NSFont, fm.weight(of: font) > 5 {
+                allRegular = false
+                stop.pointee = true
+            }
+        }
+        return allRegular
+    }
+
+    func applyMetricsSnapshotForTesting(_ snapshot: SystemMetricsSnapshot) {
+        latestStabilizedMetrics = metricsStabilizer.process(snapshot)
+        renderMetrics()
     }
 
     var onWindowOcclusionChanged: ((Bool) -> Void)?
@@ -114,8 +195,12 @@ final class BottomStatusBarView: NSView {
         layer?.backgroundColor = theme.headerBackground.cgColor
         topBorder.layer?.backgroundColor = theme.borderColor.cgColor
         lastRenderedClockKey = ""
-        lastRenderedMetricsKey = ""
         lastRenderedPomodoroKey = ""
+        lastRenderedMetricsStyleKey = ""
+        lastRenderedCPUKey = ""
+        lastRenderedMemoryKey = ""
+        lastRenderedTempKey = ""
+        lastRenderedCLIKey = ""
         refresh()
         renderMetrics()
         renderPomodoro()
@@ -141,29 +226,33 @@ final class BottomStatusBarView: NSView {
         guard clockKey != lastRenderedClockKey else { return }
         lastRenderedClockKey = clockKey
 
-        let regularFont = AppFonts.uiMonoDigit(11, weight: .regular)
-        let semiboldFont = AppFonts.uiMonoDigit(11, weight: .semibold)
+        let uiRegularFont = AppFonts.ui(11, weight: .regular)
+        let digitRegularFont = AppFonts.uiMonoDigit(11, weight: .regular)
 
-        let secondaryAttrs: [NSAttributedString.Key: Any] = [
-            .font: regularFont,
+        let secondaryTextAttrs: [NSAttributedString.Key: Any] = [
+            .font: uiRegularFont,
             .foregroundColor: currentTheme.secondaryText,
         ]
-        let primaryAttrs: [NSAttributedString.Key: Any] = [
-            .font: semiboldFont,
+        let secondaryDigitAttrs: [NSAttributedString.Key: Any] = [
+            .font: digitRegularFont,
+            .foregroundColor: currentTheme.secondaryText,
+        ]
+        let primaryDigitAttrs: [NSAttributedString.Key: Any] = [
+            .font: digitRegularFont,
             .foregroundColor: currentTheme.primaryText,
         ]
-        let accentAttrs: [NSAttributedString.Key: Any] = [
-            .font: regularFont,
+        let accentTextAttrs: [NSAttributedString.Key: Any] = [
+            .font: uiRegularFont,
             .foregroundColor: currentTheme.accentColor,
         ]
 
         let attr = NSMutableAttributedString()
-        attr.append(NSAttributedString(string: p.date, attributes: secondaryAttrs))
-        attr.append(NSAttributedString(string: " \(p.weekday) ", attributes: secondaryAttrs))
-        attr.append(NSAttributedString(string: p.time, attributes: primaryAttrs))
+        attr.append(NSAttributedString(string: p.date, attributes: secondaryDigitAttrs))
+        attr.append(NSAttributedString(string: " \(p.weekday) ", attributes: secondaryTextAttrs))
+        attr.append(NSAttributedString(string: p.time, attributes: primaryDigitAttrs))
         if !p.lunar.isEmpty {
-            attr.append(NSAttributedString(string: "  ·  农历", attributes: secondaryAttrs))
-            attr.append(NSAttributedString(string: p.lunar, attributes: accentAttrs))
+            attr.append(NSAttributedString(string: "  ·  农历", attributes: secondaryTextAttrs))
+            attr.append(NSAttributedString(string: p.lunar, attributes: accentTextAttrs))
         }
         infoLabel.attributedStringValue = attr
     }
@@ -180,12 +269,6 @@ final class BottomStatusBarView: NSView {
         infoLabel.lineBreakMode = .byTruncatingTail
         infoLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        metricsLabel.translatesAutoresizingMaskIntoConstraints = false
-        metricsLabel.alignment = .right
-        metricsLabel.lineBreakMode = .byTruncatingHead
-        metricsLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-        metricsLabel.setContentHuggingPriority(.required, for: .horizontal)
-
         pomodoroCapsule.translatesAutoresizingMaskIntoConstraints = false
         pomodoroCapsule.isHidden = true
         pomodoroCapsule.onTap = { [weak self] in
@@ -198,10 +281,12 @@ final class BottomStatusBarView: NSView {
             self?.onPomodoroOpenPanel?()
         }
 
+        setupMetricsSlots()
+
         addSubview(topBorder)
         addSubview(infoLabel)
         addSubview(pomodoroCapsule)
-        addSubview(metricsLabel)
+        addSubview(metricsContainer)
 
         infoBeforePomodoro = infoLabel.trailingAnchor.constraint(
             lessThanOrEqualTo: pomodoroCapsule.leadingAnchor,
@@ -209,7 +294,7 @@ final class BottomStatusBarView: NSView {
         )
         infoBeforePomodoro.priority = .defaultHigh
         pomodoroBeforeMetrics = pomodoroCapsule.trailingAnchor.constraint(
-            lessThanOrEqualTo: metricsLabel.leadingAnchor,
+            lessThanOrEqualTo: metricsContainer.leadingAnchor,
             constant: -10
         )
         pomodoroBeforeMetrics.priority = .defaultHigh
@@ -221,17 +306,69 @@ final class BottomStatusBarView: NSView {
             topBorder.heightAnchor.constraint(equalToConstant: 1),
 
             infoLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            infoLabel.trailingAnchor.constraint(lessThanOrEqualTo: metricsLabel.leadingAnchor, constant: -12),
+            infoLabel.trailingAnchor.constraint(lessThanOrEqualTo: metricsContainer.leadingAnchor, constant: -12),
             infoLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
 
             pomodoroCapsule.centerXAnchor.constraint(equalTo: centerXAnchor),
             pomodoroCapsule.centerYAnchor.constraint(equalTo: centerYAnchor),
 
-            metricsLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            metricsLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            metricsContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            metricsContainer.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
 
         applyTheme(currentTheme)
+    }
+
+    private func configureMetricLabel(_ label: NSTextField, alignment: NSTextAlignment) {
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.alignment = alignment
+        label.lineBreakMode = .byClipping
+        label.usesSingleLineMode = true
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
+    }
+
+    private func makeSlotGroup(title: NSTextField, value: NSTextField) -> NSStackView {
+        let group = NSStackView(views: [title, value])
+        group.translatesAutoresizingMaskIntoConstraints = false
+        group.orientation = .horizontal
+        group.alignment = .centerY
+        group.spacing = 3
+        group.setHuggingPriority(.required, for: .horizontal)
+        return group
+    }
+
+    private func setupMetricsSlots() {
+        for titleLabel in [cpuTitleLabel, memoryTitleLabel, cliTitleLabel, sep1Label, sep2Label, sep3Label] {
+            configureMetricLabel(titleLabel, alignment: .left)
+        }
+        for valueLabel in [cpuValueLabel, memoryValueLabel, tempValueLabel, cliValueLabel] {
+            configureMetricLabel(valueLabel, alignment: .right)
+        }
+
+        cpuWidthConstraint = cpuValueLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 32)
+        memoryWidthConstraint = memoryValueLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 56)
+        tempWidthConstraint = tempValueLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 32)
+        NSLayoutConstraint.activate([cpuWidthConstraint, memoryWidthConstraint, tempWidthConstraint])
+
+        let cpuGroup = makeSlotGroup(title: cpuTitleLabel, value: cpuValueLabel)
+        let memoryGroup = makeSlotGroup(title: memoryTitleLabel, value: memoryValueLabel)
+        let cliGroup = makeSlotGroup(title: cliTitleLabel, value: cliValueLabel)
+
+        metricsContainer.translatesAutoresizingMaskIntoConstraints = false
+        metricsContainer.orientation = .horizontal
+        metricsContainer.alignment = .centerY
+        metricsContainer.spacing = 6
+        metricsContainer.setHuggingPriority(.required, for: .horizontal)
+        metricsContainer.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        metricsContainer.addArrangedSubview(cpuGroup)
+        metricsContainer.addArrangedSubview(sep1Label)
+        metricsContainer.addArrangedSubview(memoryGroup)
+        metricsContainer.addArrangedSubview(sep2Label)
+        metricsContainer.addArrangedSubview(tempValueLabel)
+        metricsContainer.addArrangedSubview(sep3Label)
+        metricsContainer.addArrangedSubview(cliGroup)
     }
 
     private func renderPomodoro() {
@@ -262,71 +399,158 @@ final class BottomStatusBarView: NSView {
         pomodoroCapsule.render(snapshot: snap, theme: currentTheme)
     }
 
+    private func measureWidth(_ text: String, font: NSFont) -> CGFloat {
+        let width = NSAttributedString(string: text, attributes: [.font: font]).size().width
+        return ceil(width) + 1.0
+    }
+
+    private func applyMetricsSlotStyleIfNeeded(totalMemoryBytes: UInt64) {
+        let effectiveTotal = totalMemoryBytes > 0 ? totalMemoryBytes : measuredMemoryTotalBytes
+        let styleKey = "\(currentTheme.id.rawValue)|\(AppFonts.uiFamily)|\(AppFonts.uiSize)|\(effectiveTotal)"
+        guard styleKey != lastRenderedMetricsStyleKey else { return }
+        lastRenderedMetricsStyleKey = styleKey
+        measuredMemoryTotalBytes = effectiveTotal
+
+        let uiRegularFont = AppFonts.ui(11, weight: .regular)
+        let digitRegularFont = AppFonts.uiMonoDigit(11, weight: .regular)
+        let separatorColor = currentTheme.secondaryText.withAlphaComponent(0.55)
+
+        for label in [cpuTitleLabel, memoryTitleLabel, cliTitleLabel] {
+            label.font = uiRegularFont
+            label.textColor = currentTheme.secondaryText
+        }
+        for sep in [sep1Label, sep2Label, sep3Label] {
+            sep.font = uiRegularFont
+            sep.textColor = separatorColor
+        }
+        for valueLabel in [cpuValueLabel, memoryValueLabel, tempValueLabel, cliValueLabel] {
+            valueLabel.font = digitRegularFont
+        }
+
+        let cpuMinW = max(measureWidth("100%", font: digitRegularFont), measureWidth("--%", font: digitRegularFont))
+        let memTemplate = SystemMonitorService.maxMemoryTemplateString(totalBytes: effectiveTotal)
+        let memMinW = max(measureWidth(memTemplate, font: digitRegularFont), measureWidth("--", font: digitRegularFont))
+        let tempMinW = max(measureWidth("100°C", font: digitRegularFont), measureWidth("--°C", font: digitRegularFont))
+
+        cpuWidthConstraint.constant = cpuMinW
+        memoryWidthConstraint.constant = memMinW
+        tempWidthConstraint.constant = tempMinW
+    }
+
     private func renderMetrics() {
-        let styleKey = "\(currentTheme.id.rawValue)|\(AppFonts.uiFamily)|\(AppFonts.uiSize)"
+        let totalMemBytes = latestStabilizedMetrics?.snapshot.memoryTotalBytes ?? measuredMemoryTotalBytes
+        applyMetricsSlotStyleIfNeeded(totalMemoryBytes: totalMemBytes)
+
+        let styleTag = "\(currentTheme.id.rawValue)|\(AppFonts.uiFamily)|\(AppFonts.uiSize)"
         let cliValue = hasResolvedCLIVersion ? AccountService.formatCompactCLIVersion(rawCLIVersion) : "--"
         let hasCLIVersion = hasResolvedCLIVersion && AccountService.normalizedCLIVersionNumber(rawCLIVersion) != nil
         let cliTooltipLine = hasResolvedCLIVersion
             ? AccountService.formatCLIVersionLabel(rawCLIVersion)
             : "Antigravity CLI 检测中…"
 
-        let regularFont = AppFonts.uiMonoDigit(11, weight: .regular)
-        let semiboldFont = AppFonts.uiMonoDigit(11, weight: .semibold)
-        let labelAttrs: [NSAttributedString.Key: Any] = [
-            .font: regularFont,
-            .foregroundColor: currentTheme.secondaryText,
-        ]
-        let separatorAttrs: [NSAttributedString.Key: Any] = [
-            .font: regularFont,
-            .foregroundColor: currentTheme.secondaryText.withAlphaComponent(0.55),
-        ]
-        let valueAttrs: [NSAttributedString.Key: Any] = [
-            .font: semiboldFont,
-            .foregroundColor: currentTheme.primaryText,
-        ]
-        let warnValueAttrs: [NSAttributedString.Key: Any] = [
-            .font: semiboldFont,
-            .foregroundColor: currentTheme.accentColor,
-        ]
-
-        if let snapshot = latestMetrics {
-            let cpuValue = SystemMonitorService.formatCPU(snapshot.cpuUsagePercent)
-            let memValue = SystemMonitorService.formatMemory(
-                usedBytes: snapshot.memoryUsedBytes,
-                totalBytes: snapshot.memoryTotalBytes
-            )
-            let tempValue = SystemMonitorService.formatTemperature(snapshot.temperatureCelsius)
-            let metricsKey = "\(styleKey)|\(cpuValue)|\(snapshot.hasHighCPU)|\(memValue)|\(snapshot.hasHighMemory)|\(tempValue)|\(snapshot.hasHighTemperature)|\(cliValue)|\(hasCLIVersion)"
-            guard metricsKey != lastRenderedMetricsKey else { return }
-            lastRenderedMetricsKey = metricsKey
-
-            let attr = NSMutableAttributedString()
-            attr.append(NSAttributedString(string: "CPU ", attributes: labelAttrs))
-            attr.append(NSAttributedString(string: cpuValue, attributes: snapshot.hasHighCPU ? warnValueAttrs : valueAttrs))
-            attr.append(NSAttributedString(string: " | ", attributes: separatorAttrs))
-            attr.append(NSAttributedString(string: "内存 ", attributes: labelAttrs))
-            attr.append(NSAttributedString(string: memValue, attributes: snapshot.hasHighMemory ? warnValueAttrs : valueAttrs))
-            attr.append(NSAttributedString(string: " | ", attributes: separatorAttrs))
-            attr.append(NSAttributedString(string: tempValue, attributes: snapshot.hasHighTemperature ? warnValueAttrs : valueAttrs))
-            attr.append(NSAttributedString(string: " | ", attributes: separatorAttrs))
-            attr.append(NSAttributedString(string: "CLI ", attributes: labelAttrs))
-            attr.append(NSAttributedString(string: cliValue, attributes: hasCLIVersion ? valueAttrs : labelAttrs))
-
-            metricsLabel.attributedStringValue = attr
-            metricsLabel.toolTip = "\(SystemMonitorService.formatTooltip(snapshot))\n\(cliTooltipLine)"
+        // 1. CPU Slot
+        let cpuValue: String
+        let cpuWarn: Bool
+        let cpuPlaceholder: Bool
+        if let stabilized = latestStabilizedMetrics {
+            cpuValue = SystemMonitorService.formatCPU(stabilized.snapshot.cpuUsagePercent)
+            cpuWarn = stabilized.isHighCPU
+            cpuPlaceholder = (stabilized.snapshot.cpuUsagePercent == nil)
         } else {
-            let placeholderKey = "\(styleKey)|placeholder|\(cliValue)|\(hasCLIVersion)"
-            guard placeholderKey != lastRenderedMetricsKey else { return }
-            lastRenderedMetricsKey = placeholderKey
+            cpuValue = "--%"
+            cpuWarn = false
+            cpuPlaceholder = true
+        }
+        let cpuKey = "\(styleTag)|\(cpuValue)|\(cpuWarn)|\(cpuPlaceholder)"
+        if cpuKey != lastRenderedCPUKey {
+            lastRenderedCPUKey = cpuKey
+            cpuValueLabel.stringValue = cpuValue
+            if cpuWarn {
+                cpuValueLabel.textColor = currentTheme.accentColor
+            } else if cpuPlaceholder {
+                cpuValueLabel.textColor = currentTheme.secondaryText
+            } else {
+                cpuValueLabel.textColor = currentTheme.primaryText
+            }
+            cpuSlotUpdateCount += 1
+        }
 
-            let attr = NSMutableAttributedString()
-            attr.append(NSAttributedString(string: "CPU --% | 内存 -- | --°C", attributes: labelAttrs))
-            attr.append(NSAttributedString(string: " | ", attributes: separatorAttrs))
-            attr.append(NSAttributedString(string: "CLI ", attributes: labelAttrs))
-            attr.append(NSAttributedString(string: cliValue, attributes: hasCLIVersion ? valueAttrs : labelAttrs))
+        // 2. Memory Slot
+        let memValue: String
+        let memWarn: Bool
+        let memPlaceholder: Bool
+        if let stabilized = latestStabilizedMetrics {
+            memValue = SystemMonitorService.formatMemory(
+                usedBytes: stabilized.snapshot.memoryUsedBytes,
+                totalBytes: stabilized.snapshot.memoryTotalBytes
+            )
+            memWarn = stabilized.isHighMemory
+            memPlaceholder = (stabilized.snapshot.memoryTotalBytes == 0)
+        } else {
+            memValue = "--"
+            memWarn = false
+            memPlaceholder = true
+        }
+        let memKey = "\(styleTag)|\(memValue)|\(memWarn)|\(memPlaceholder)"
+        if memKey != lastRenderedMemoryKey {
+            lastRenderedMemoryKey = memKey
+            memoryValueLabel.stringValue = memValue
+            if memWarn {
+                memoryValueLabel.textColor = currentTheme.accentColor
+            } else if memPlaceholder {
+                memoryValueLabel.textColor = currentTheme.secondaryText
+            } else {
+                memoryValueLabel.textColor = currentTheme.primaryText
+            }
+            memorySlotUpdateCount += 1
+        }
 
-            metricsLabel.attributedStringValue = attr
-            metricsLabel.toolTip = "正在读取系统状态…\n\(cliTooltipLine)"
+        // 3. Temperature Slot
+        let tempValue: String
+        let tempWarn: Bool
+        let tempPlaceholder: Bool
+        if let stabilized = latestStabilizedMetrics {
+            tempValue = SystemMonitorService.formatTemperature(stabilized.snapshot.temperatureCelsius)
+            tempWarn = stabilized.isHighTemperature
+            tempPlaceholder = (stabilized.snapshot.temperatureCelsius == nil)
+        } else {
+            tempValue = "--°C"
+            tempWarn = false
+            tempPlaceholder = true
+        }
+        let tempKey = "\(styleTag)|\(tempValue)|\(tempWarn)|\(tempPlaceholder)"
+        if tempKey != lastRenderedTempKey {
+            lastRenderedTempKey = tempKey
+            tempValueLabel.stringValue = tempValue
+            if tempWarn {
+                tempValueLabel.textColor = currentTheme.accentColor
+            } else if tempPlaceholder {
+                tempValueLabel.textColor = currentTheme.secondaryText
+            } else {
+                tempValueLabel.textColor = currentTheme.primaryText
+            }
+            tempSlotUpdateCount += 1
+        }
+
+        // 4. CLI Slot
+        let cliKey = "\(styleTag)|\(cliValue)|\(hasCLIVersion)"
+        if cliKey != lastRenderedCLIKey {
+            lastRenderedCLIKey = cliKey
+            cliValueLabel.stringValue = cliValue
+            cliValueLabel.textColor = hasCLIVersion ? currentTheme.primaryText : currentTheme.secondaryText
+            cliSlotUpdateCount += 1
+        }
+
+        // 5. Tooltip
+        let tooltip: String
+        if let stabilized = latestStabilizedMetrics {
+            tooltip = "\(SystemMonitorService.formatTooltip(stabilized.snapshot))\n\(cliTooltipLine)"
+        } else {
+            tooltip = "正在读取系统状态…\n\(cliTooltipLine)"
+        }
+        if tooltip != lastRenderedTooltipKey {
+            lastRenderedTooltipKey = tooltip
+            metricsContainer.toolTip = tooltip
         }
     }
 
@@ -343,7 +567,7 @@ final class BottomStatusBarView: NSView {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.isSamplingMetrics = false
-                self.latestMetrics = snapshot
+                self.latestStabilizedMetrics = self.metricsStabilizer.process(snapshot)
                 self.renderMetrics()
             }
         }
@@ -486,7 +710,7 @@ private final class PomodoroStatusCapsuleView: HoverClickableView {
     private func updateColors() {
         guard let snap = currentSnapshot else { return }
         let isRunning = (snap.runState == .running)
-        label.font = AppFonts.uiMonoDigit(11, weight: isRunning ? .semibold : .regular)
+        label.font = AppFonts.uiMonoDigit(11, weight: .regular)
         if isRunning {
             let tint: NSColor = (snap.phase == .focus) ? currentTheme.accentColor : currentTheme.runningColor
             label.textColor = tint

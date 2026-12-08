@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 struct SavedWindowFrame: Codable, Equatable {
@@ -11,6 +12,75 @@ struct SavedWindowFrame: Codable, Equatable {
     }
 }
 
+enum TerminalWidthMode: String, Codable, CaseIterable, Equatable, Identifiable {
+    case full
+    case wide
+    case medium
+    case compact
+    case custom
+
+    static let customWidthRange: ClosedRange<Int> = 640...1440
+    static let defaultCustomWidth: Int = 960
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .full: return "铺满"
+        case .wide: return "宽"
+        case .medium: return "适中"
+        case .compact: return "紧凑"
+        case .custom: return "自定义"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .full: return "自适应窗口"
+        case .wide: return "1160 pt"
+        case .medium: return "960 pt"
+        case .compact: return "760 pt"
+        case .custom: return "自由调节"
+        }
+    }
+
+    var presetWidth: Int? {
+        switch self {
+        case .full: return nil
+        case .wide: return 1160
+        case .medium: return 960
+        case .compact: return 760
+        case .custom: return nil
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? ""
+        self = TerminalWidthMode(rawValue: raw) ?? .full
+    }
+
+    static func clampedCustomWidth(_ width: Int) -> Int {
+        max(customWidthRange.lowerBound, min(customWidthRange.upperBound, width))
+    }
+
+    static func resolvedMaxWidth(mode: TerminalWidthMode, customWidth: Int, presetMode: String) -> CGFloat? {
+        guard presetMode != "default" else { return nil }
+        switch mode {
+        case .full:
+            return nil
+        case .wide:
+            return 1160
+        case .medium:
+            return 960
+        case .compact:
+            return 760
+        case .custom:
+            return CGFloat(clampedCustomWidth(customWidth))
+        }
+    }
+}
+
 struct UserPreferences: Codable {
     var theme: ThemeID = .claudeCode
     var presetMode: String = "custom"
@@ -18,6 +88,8 @@ struct UserPreferences: Codable {
     var uiFontFamily: String = ""
     var uiFontSize: Int = 13
     var terminalFontFamily: String = ""
+    var terminalWidthMode: TerminalWidthMode = .full
+    var terminalCustomWidth: Int = TerminalWidthMode.defaultCustomWidth
     var customTitles: [String: String] = [:]
     var pinnedIds: Set<String> = []
     var deletedIds: Set<String> = []
@@ -47,6 +119,7 @@ struct UserPreferences: Codable {
     enum CodingKeys: String, CodingKey {
         case theme, presetMode, terminalFontSize
         case uiFontFamily, uiFontSize, terminalFontFamily
+        case terminalWidthMode, terminalCustomWidth
         case customTitles, pinnedIds, deletedIds, archivedIds, archiveFolders, archiveAssignments
         case customWorkspaces, workspaceOverrides, hiddenWorkspaces, workspacePathAliases
         case collapsedWorkspacePaths, collapsedArchiveFolderIds, defaultCardCollapsed, archiveCardCollapsed
@@ -66,6 +139,10 @@ struct UserPreferences: Codable {
         uiFontFamily = c.decodeOrDefault(.uiFontFamily, "")
         uiFontSize = max(11, min(16, c.decodeOrDefault(.uiFontSize, 13)))
         terminalFontFamily = c.decodeOrDefault(.terminalFontFamily, "")
+        terminalWidthMode = c.decodeOrDefault(.terminalWidthMode, .full)
+        terminalCustomWidth = TerminalWidthMode.clampedCustomWidth(
+            c.decodeOrDefault(.terminalCustomWidth, TerminalWidthMode.defaultCustomWidth)
+        )
         customTitles = c.decodeOrDefault(.customTitles, [:])
         pinnedIds = c.decodeOrDefault(.pinnedIds, [])
         deletedIds = c.decodeOrDefault(.deletedIds, [])

@@ -1,19 +1,19 @@
 import SwiftUI
 
 struct ToolboxInspectorView: View {
-    @ObservedObject var state: RightInspectorState
+    @ObservedObject var state: SettingsState
 
     private var headerBar: some View {
-        InspectorHeaderBar(
+        SettingsPageHeader(
             title: "工具箱",
-            subtitle: "工作区待办 · 番茄时钟 · 汇率速查",
-            onClose: { state.onClose?() }
+            subtitle: "工作区待办 · 番茄时钟 · 汇率速查（关闭设置窗口后后台计时与浮卡保持运行）"
         )
     }
 
     private var tabSegmentBar: some View {
         let containerRadius: CGFloat = 8
         let borderW: CGFloat = 1
+        let horizPad: CGFloat = 20
         return HStack(spacing: 4) {
             ForEach(ToolboxTab.allCases) { tab in
                 segmentButton(for: tab)
@@ -28,8 +28,8 @@ struct ToolboxInspectorView: View {
             RoundedRectangle(cornerRadius: containerRadius, style: .continuous)
                 .strokeBorder(PanelTheme.border, lineWidth: borderW)
         )
-        .padding(.horizontal, PanelTheme.pad)
-        .padding(.top, 10)
+        .padding(.horizontal, horizPad)
+        .padding(.top, 12)
         .padding(.bottom, 6)
     }
 

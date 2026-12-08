@@ -3,8 +3,6 @@ import SwiftUI
 
 enum RightInspectorTab: Equatable {
     case tokens
-    case appearance
-    case toolbox
 }
 
 enum ToolboxTab: String, CaseIterable, Equatable, Identifiable {
@@ -40,35 +38,16 @@ struct ToolboxWorkspaceOption: Identifiable, Equatable {
 final class RightInspectorState: ObservableObject {
     @Published var isVisible: Bool = false
     @Published var activeTab: RightInspectorTab = .tokens
-    @Published var activeToolboxTab: ToolboxTab = .todo
-    @Published var currentWorkspacePath: String? = nil
-    @Published var currentWorkspaceName: String? = nil
-    @Published var knownWorkspaces: [ToolboxWorkspaceOption] = []
-    @Published var isGlobalPrivacyEnabled: Bool = false
-    @Published var privateWorkspacePaths: Set<String> = []
     @Published var presetMode: String = "custom"
-    @Published var selectedThemeId: ThemeID = .claudeCode
-    @Published var terminalFontSize: Int = 13
     @Published var uiFontFamily: String = ""
     @Published var uiFontSize: Int = 13
-    @Published var terminalFontFamily: String = ""
     @Published var activeTheme: AppTheme = ThemeID.claudeCode.theme {
         didSet {
             PanelTheme.current = activeTheme
         }
     }
 
-    // Lazily resolved container (intentionally NOT @Published / @ObservedObject to keep root view isolated).
-    var toolbox: ToolboxContainer?
-
     var onClose: (() -> Void)?
-    var onSelectToolboxTab: ((ToolboxTab) -> Void)?
-    var onSetPresetMode: ((String) -> Void)?
-    var onSelectTheme: ((ThemeID) -> Void)?
-    var onAdjustFontSize: ((Int) -> Void)?
-    var onSetUIFontFamily: ((String) -> Void)?
-    var onAdjustUIFontSize: ((Int) -> Void)?
-    var onSetTerminalFontFamily: ((String) -> Void)?
 }
 
 // MARK: - Panel Palette (Follows Active AppTheme)
@@ -102,11 +81,7 @@ enum PanelTheme {
     static let sectionGap: CGFloat = 16
 
     static func sys(size: CGFloat, weight: Font.Weight = .regular, design: Font.Design = .default) -> Font {
-        let s = (size * AppFonts.scale * 2).rounded() / 2
-        if design == .default, !AppFonts.uiFamily.isEmpty {
-            return Font.custom(AppFonts.uiFamily, size: s).weight(weight)
-        }
-        return .system(size: s, weight: weight, design: design)
+        AppFonts.swiftUI(size, weight: weight, design: design)
     }
 }
 
@@ -164,7 +139,7 @@ extension InspectorHeaderBar where Trailing == EmptyView {
     }
 }
 
-// MARK: - Root Right Inspector View
+// MARK: - Root Right Inspector View (Tokens Only)
 
 struct RightInspectorRootView: View {
     @ObservedObject var state: RightInspectorState
@@ -177,19 +152,9 @@ struct RightInspectorRootView: View {
     var body: some View {
         Group {
             if state.isVisible {
-                ZStack {
-                    switch state.activeTab {
-                    case .tokens:
-                        TokenInspectorView(store: metricsStore, onClose: { state.onClose?() })
-                            .id(themeRefreshId)
-                    case .appearance:
-                        AppearanceInspectorView(state: state)
-                    case .toolbox:
-                        ToolboxInspectorView(state: state)
-                            .id(themeRefreshId)
-                    }
-                }
-                .environment(\.colorScheme, state.activeTheme.isDark ? .dark : .light)
+                TokenInspectorView(store: metricsStore, onClose: { state.onClose?() })
+                    .id(themeRefreshId)
+                    .environment(\.colorScheme, state.activeTheme.isDark ? .dark : .light)
             } else {
                 Color.clear
             }

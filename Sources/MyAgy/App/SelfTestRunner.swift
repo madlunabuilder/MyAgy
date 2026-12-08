@@ -1696,6 +1696,11 @@ enum SelfTestRunner {
             return 1
         }
 
+        // 21. Settings Window, Dynamic FontCatalog, BottomStatusBar Slots/Hysteresis & Terminal Width Suite
+        if runSettingsFontsStatusBarAndWidthSelfTests(baseTemp: baseTemp) != 0 {
+            return 1
+        }
+
         print("SELF_TEST_PASSED")
         return 0
     }
@@ -1946,6 +1951,7 @@ enum SelfTestRunner {
         func sidebarDidChangeDefaultCardCollapsed(_ collapsed: Bool) {}
         func sidebarDidChangeArchiveCardCollapsed(_ collapsed: Bool) {}
         func sidebarDidRequestToggleInspector(_ tab: RightInspectorTab) {}
+        func sidebarDidRequestOpenSettings() {}
         func sidebarDidRequestRefreshSessions() {}
         func sidebarDidToggleGlobalPrivacy() {}
         func sidebarDidToggleWorkspacePrivacy(_ path: String) {}
@@ -3326,6 +3332,344 @@ enum SelfTestRunner {
             fputs("FAIL: 20f handleWorkspaceRenamed did not update ArchiveFolder.sourceWorkspacePath\n", stderr)
             return 1
         }
+
+        return 0
+    }
+
+    private static func runSettingsFontsStatusBarAndWidthSelfTests(baseTemp: URL) -> Int32 {
+        let fm = FileManager.default
+        let suiteDir = baseTemp.appendingPathComponent("suite21-settings-fonts-width", isDirectory: true)
+        let agyDir = suiteDir.appendingPathComponent("agy", isDirectory: true)
+        let dataDir = suiteDir.appendingPathComponent("data", isDirectory: true)
+        try? fm.createDirectory(at: agyDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
+
+        // 21a. FontCatalog dynamic scanning, monospace detection, missing placeholder & uiMonoDigit
+        let savedUIFamily = AppFonts.uiFamily
+        let savedUISize = AppFonts.uiSize
+        defer {
+            AppFonts.uiFamily = savedUIFamily
+            AppFonts.uiSize = savedUISize
+        }
+
+        FontCatalog.refresh()
+        let uiChoices = FontCatalog.uiChoices()
+        guard uiChoices.first?.id == "",
+              uiChoices.count > 15,
+              !uiChoices.contains(where: { $0.id.hasPrefix(".") }) else {
+            fputs("FAIL: 21a FontCatalog.uiChoices dynamic scan mismatch (count=\(uiChoices.count))\n", stderr)
+            return 1
+        }
+
+        guard FontCatalog.isMonospacedFamily("Menlo") else {
+            fputs("FAIL: 21a Menlo must be detected as monospaced\n", stderr)
+            return 1
+        }
+        if FontCatalog.isInstalled(family: "Helvetica Neue") {
+            guard !FontCatalog.isMonospacedFamily("Helvetica Neue") else {
+                fputs("FAIL: 21a Helvetica Neue must not be detected as monospaced\n", stderr)
+                return 1
+            }
+        }
+
+        let monoTerminalChoices = FontCatalog.terminalChoices(includeAllFonts: false)
+        let allTerminalChoices = FontCatalog.terminalChoices(includeAllFonts: true)
+        guard monoTerminalChoices.contains(where: { $0.id == "" }),
+              monoTerminalChoices.contains(where: { $0.id == FontCatalog.systemMonoId }),
+              allTerminalChoices.count > monoTerminalChoices.count else {
+            fputs("FAIL: 21a terminalChoices mono vs all mismatch (mono=\(monoTerminalChoices.count), all=\(allTerminalChoices.count))\n", stderr)
+            return 1
+        }
+
+        let missingUIChoices = FontCatalog.uiChoices(selectedFamily: "NoSuchFont-Sync-XYZ")
+        let missingTermChoices = FontCatalog.terminalChoices(selectedFamily: "NoSuchMono-Sync-XYZ")
+        guard let missingUI = missingUIChoices.first(where: { $0.id == "NoSuchFont-Sync-XYZ" }),
+              !missingUI.isInstalled,
+              missingUI.label.contains("未安装"),
+              let missingTerm = missingTermChoices.first(where: { $0.id == "NoSuchMono-Sync-XYZ" }),
+              !missingTerm.isInstalled,
+              missingTerm.label.contains("未安装") else {
+            fputs("FAIL: 21a missing font placeholder mismatch\n", stderr)
+            return 1
+        }
+
+        for family in ["", "Helvetica Neue", "Georgia", "Times New Roman"] {
+            AppFonts.uiFamily = family
+            AppFonts.uiSize = 13
+            let monoDigitFont = AppFonts.uiMonoDigit(11, weight: .regular)
+            guard AppFonts.hasMonospacedDigits(monoDigitFont) else {
+                fputs("FAIL: 21a uiMonoDigit failed monospaced digit check for family='\(family)' resolved='\(monoDigitFont.fontName)'\n", stderr)
+                return 1
+            }
+        }
+        AppFonts.uiFamily = ""
+        AppFonts.uiSize = 13
+
+        // 21b. Terminal width preference persistence, legacy decode compatibility & TerminalLayoutCalculator
+        let legacyPrefsJSON = """
+        {
+          "theme": "Claude Code",
+          "presetMode": "custom",
+          "terminalFontSize": 14
+        }
+        """
+        let legacyPrefsURL = dataDir.appendingPathComponent("preferences.json")
+        try? legacyPrefsJSON.data(using: .utf8)?.write(to: legacyPrefsURL)
+
+        let widthStore = SessionStore(
+            dataDirectoryOverride: dataDir.path,
+            agyDirectoryOverride: agyDir.path,
+            useAsyncPersistence: false
+        )
+        widthStore.loadPreferencesOnly()
+        guard widthStore.terminalWidthMode == .full,
+              widthStore.terminalCustomWidth == TerminalWidthMode.defaultCustomWidth,
+              widthStore.effectiveTerminalMaxWidth == nil else {
+            fputs("FAIL: 21b legacy preferences terminal width default mismatch\n", stderr)
+            return 1
+        }
+
+        widthStore.setTerminalWidthMode(.medium)
+        guard widthStore.effectiveTerminalMaxWidth == 960 else {
+            fputs("FAIL: 21b medium terminal width expected 960\n", stderr)
+            return 1
+        }
+
+        widthStore.setTerminalCustomWidth(300)
+        guard widthStore.terminalWidthMode == .custom, widthStore.terminalCustomWidth == 640 else {
+            fputs("FAIL: 21b lower clamp failed: \(widthStore.terminalCustomWidth)\n", stderr)
+            return 1
+        }
+        widthStore.setTerminalCustomWidth(2000)
+        guard widthStore.terminalCustomWidth == 1440 else {
+            fputs("FAIL: 21b upper clamp failed: \(widthStore.terminalCustomWidth)\n", stderr)
+            return 1
+        }
+        widthStore.setTerminalCustomWidth(1020)
+        widthStore.flushPendingWrites()
+
+        let widthStoreReloaded = SessionStore(
+            dataDirectoryOverride: dataDir.path,
+            agyDirectoryOverride: agyDir.path,
+            useAsyncPersistence: false
+        )
+        widthStoreReloaded.loadPreferencesOnly()
+        guard widthStoreReloaded.terminalWidthMode == .custom,
+              widthStoreReloaded.terminalCustomWidth == 1020,
+              widthStoreReloaded.effectiveTerminalMaxWidth == 1020 else {
+            fputs("FAIL: 21b reloaded terminal width mismatch\n", stderr)
+            return 1
+        }
+
+        widthStoreReloaded.setPresetMode("default")
+        guard widthStoreReloaded.effectiveTerminalMaxWidth == nil else {
+            fputs("FAIL: 21b default presetMode must revert terminal width to full\n", stderr)
+            return 1
+        }
+        widthStoreReloaded.setPresetMode("custom")
+        guard widthStoreReloaded.effectiveTerminalMaxWidth == 1020 else {
+            fputs("FAIL: 21b switching back to custom presetMode must restore saved terminal width\n", stderr)
+            return 1
+        }
+
+        let mono13 = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        let centered = TerminalLayoutCalculator.computeHorizontalLayout(containerWidth: 1400, maxContentWidth: 960)
+        let narrowFallback = TerminalLayoutCalculator.computeHorizontalLayout(containerWidth: 800, maxContentWidth: 960)
+        let fullLayout = TerminalLayoutCalculator.computeHorizontalLayout(containerWidth: 1400, maxContentWidth: nil)
+        let centeredFrame = TerminalLayoutCalculator.expectedTerminalFrame(
+            containerBounds: NSRect(x: 0, y: 0, width: 1400, height: 700),
+            font: mono13,
+            backingScale: 2,
+            maxContentWidth: 960
+        )
+        let colsFull = TerminalLayoutCalculator.estimatedColumns(containerWidth: 1400, maxContentWidth: nil, font: mono13)
+        let colsMedium = TerminalLayoutCalculator.estimatedColumns(containerWidth: 1400, maxContentWidth: 960, font: mono13)
+        guard centered.inset == 220, centered.width == 960,
+              narrowFallback.inset == TerminalLayoutCalculator.horizontalPadding,
+              narrowFallback.width == 800 - TerminalLayoutCalculator.horizontalPadding * 2,
+              fullLayout.inset == TerminalLayoutCalculator.horizontalPadding,
+              fullLayout.width == 1400 - TerminalLayoutCalculator.horizontalPadding * 2,
+              centeredFrame.origin.x == 220, centeredFrame.width == 960,
+              colsMedium >= 10, colsFull > colsMedium else {
+            fputs("FAIL: 21b TerminalLayoutCalculator centered/narrow/cols mismatch\n", stderr)
+            return 1
+        }
+
+        // 21c. BottomStatusBarView independent slots, uniform regular weight, hysteresis & temperature debounce
+        let statusBar = BottomStatusBarView(frame: NSRect(x: 0, y: 0, width: 920, height: 24))
+        statusBar.updateCLIVersion("1.2.3")
+        guard statusBar.areAllStatusFontsRegularForTesting else {
+            fputs("FAIL: 21c BottomStatusBarView fonts must all be regular weight\n", stderr)
+            return 1
+        }
+
+        let totalMem: UInt64 = 16 * 1_073_741_824
+        let usedHalf: UInt64 = 8 * 1_073_741_824
+        statusBar.applyMetricsSnapshotForTesting(SystemMetricsSnapshot(
+            cpuUsagePercent: 12.0,
+            memoryUsedBytes: usedHalf,
+            memoryTotalBytes: totalMem,
+            memoryUsagePercent: 50.0,
+            temperatureCelsius: 55.0,
+            temperatureSource: "SoC/CPU"
+        ))
+        let counts1 = statusBar.metricsSlotUpdateCountsForTesting
+
+        // Only CPU changes: memory, temperature & CLI slots must NOT be rewritten
+        statusBar.applyMetricsSnapshotForTesting(SystemMetricsSnapshot(
+            cpuUsagePercent: 28.0,
+            memoryUsedBytes: usedHalf,
+            memoryTotalBytes: totalMem,
+            memoryUsagePercent: 50.0,
+            temperatureCelsius: 55.0,
+            temperatureSource: "SoC/CPU"
+        ))
+        let counts2 = statusBar.metricsSlotUpdateCountsForTesting
+        guard counts2.cpu == counts1.cpu + 1,
+              counts2.memory == counts1.memory,
+              counts2.temp == counts1.temp,
+              counts2.cli == counts1.cli else {
+            fputs("FAIL: 21c CPU-only update rewrote sibling slots: before=\(counts1) after=\(counts2)\n", stderr)
+            return 1
+        }
+
+        // Hysteresis checks (CPU: 85/80, Memory: 90/85, Temp: 85/80)
+        statusBar.applyMetricsSnapshotForTesting(SystemMetricsSnapshot(
+            cpuUsagePercent: 86.0,
+            memoryUsedBytes: UInt64(Double(totalMem) * 0.91),
+            memoryTotalBytes: totalMem,
+            memoryUsagePercent: 91.0,
+            temperatureCelsius: 86.0,
+            temperatureSource: "SoC/CPU"
+        ))
+        let warnHigh = statusBar.metricsSlotWarningStatesForTesting
+        guard warnHigh.cpu && warnHigh.memory && warnHigh.temp else {
+            fputs("FAIL: 21c high-load hysteresis did not enter warning: \(warnHigh)\n", stderr)
+            return 1
+        }
+
+        // Inside deadband (CPU 82, Mem 87, Temp 82): must remain high
+        statusBar.applyMetricsSnapshotForTesting(SystemMetricsSnapshot(
+            cpuUsagePercent: 82.0,
+            memoryUsedBytes: UInt64(Double(totalMem) * 0.87),
+            memoryTotalBytes: totalMem,
+            memoryUsagePercent: 87.0,
+            temperatureCelsius: 82.0,
+            temperatureSource: "SoC/CPU"
+        ))
+        let warnHold = statusBar.metricsSlotWarningStatesForTesting
+        guard warnHold.cpu && warnHold.memory && warnHold.temp else {
+            fputs("FAIL: 21c hysteresis failed to hold warning inside deadband: \(warnHold)\n", stderr)
+            return 1
+        }
+
+        // Below exit thresholds (CPU 79, Mem 84, Temp 79): must clear warning
+        statusBar.applyMetricsSnapshotForTesting(SystemMetricsSnapshot(
+            cpuUsagePercent: 79.0,
+            memoryUsedBytes: UInt64(Double(totalMem) * 0.84),
+            memoryTotalBytes: totalMem,
+            memoryUsagePercent: 84.0,
+            temperatureCelsius: 79.0,
+            temperatureSource: "SoC/CPU"
+        ))
+        let warnCleared = statusBar.metricsSlotWarningStatesForTesting
+        guard !warnCleared.cpu && !warnCleared.memory && !warnCleared.temp else {
+            fputs("FAIL: 21c hysteresis failed to exit warning below exit threshold: \(warnCleared)\n", stderr)
+            return 1
+        }
+
+        // Temperature transient nil debounce: retain on 1st & 2nd nil, degrade on 3rd nil
+        statusBar.applyMetricsSnapshotForTesting(SystemMetricsSnapshot(
+            cpuUsagePercent: 20.0,
+            memoryUsedBytes: usedHalf,
+            memoryTotalBytes: totalMem,
+            memoryUsagePercent: 50.0,
+            temperatureCelsius: 62.0,
+            temperatureSource: "SoC/CPU"
+        ))
+        guard statusBar.metricsSlotValuesForTesting.temp == "62°C" else {
+            fputs("FAIL: 21c initial temp value mismatch\n", stderr)
+            return 1
+        }
+        let nilTempSnap = SystemMetricsSnapshot(
+            cpuUsagePercent: 20.0,
+            memoryUsedBytes: usedHalf,
+            memoryTotalBytes: totalMem,
+            memoryUsagePercent: 50.0,
+            temperatureCelsius: nil,
+            temperatureSource: nil
+        )
+        statusBar.applyMetricsSnapshotForTesting(nilTempSnap)
+        let tempAfterNil1 = statusBar.metricsSlotValuesForTesting.temp
+        statusBar.applyMetricsSnapshotForTesting(nilTempSnap)
+        let tempAfterNil2 = statusBar.metricsSlotValuesForTesting.temp
+        statusBar.applyMetricsSnapshotForTesting(nilTempSnap)
+        let tempAfterNil3 = statusBar.metricsSlotValuesForTesting.temp
+        guard tempAfterNil1 == "62°C", tempAfterNil2 == "62°C", tempAfterNil3 == "--°C" else {
+            fputs("FAIL: 21c temp debounce mismatch: nil1=\(tempAfterNil1), nil2=\(tempAfterNil2), nil3=\(tempAfterNil3)\n", stderr)
+            return 1
+        }
+
+        // 21d. SettingsWindowController lifecycle (open, switch tabs, close destroys view tree, preserves toolbox state)
+        let settingsToolbox = ToolboxContainer(
+            storageDirectoryURL: dataDir,
+            pomodoroConfigProvider: { PomodoroConfig() },
+            onPomodoroConfigChanged: { _ in }
+        )
+        defer { settingsToolbox.flushAndStopForTermination() }
+
+        let settingsState = SettingsState()
+        settingsState.toolbox = settingsToolbox
+        let settingsWin = SettingsWindowController(state: settingsState)
+        var didFireClosed = false
+        settingsWin.onWindowClosed = { didFireClosed = true }
+
+        guard !settingsWin.isOpen, !settingsWin.hasMountedHostingViewForTesting else {
+            fputs("FAIL: 21d SettingsWindowController must start closed with no hosting view\n", stderr)
+            return 1
+        }
+
+        settingsWin.open(category: .appearance, activateWindow: false)
+        guard settingsWin.isOpen,
+              settingsWin.hasMountedHostingViewForTesting,
+              settingsState.selectedCategory == .appearance else {
+            fputs("FAIL: 21d SettingsWindowController open(.appearance) failed\n", stderr)
+            return 1
+        }
+
+        settingsWin.open(category: .terminal, activateWindow: false)
+        guard settingsState.selectedCategory == .terminal else {
+            fputs("FAIL: 21d SettingsWindowController switch to .terminal failed\n", stderr)
+            return 1
+        }
+
+        settingsWin.open(category: .toolbox, toolboxTab: .pomodoro, activateWindow: false)
+        settingsToolbox.pomodoroStore.toggleStartPause()
+        guard settingsState.selectedCategory == .toolbox,
+              settingsState.activeToolboxTab == .pomodoro,
+              settingsToolbox.pomodoroStoreIfLoaded?.currentSnapshot.isActiveSession == true else {
+            fputs("FAIL: 21d SettingsWindowController toolbox/pomodoro start failed\n", stderr)
+            return 1
+        }
+
+        settingsWin.closeSettings()
+        guard !settingsWin.isOpen,
+              !settingsWin.hasMountedHostingViewForTesting,
+              didFireClosed,
+              settingsToolbox.pomodoroStoreIfLoaded?.currentSnapshot.isActiveSession == true else {
+            fputs("FAIL: 21d SettingsWindowController close must destroy view tree while keeping pomodoro alive\n", stderr)
+            return 1
+        }
+
+        // Re-opening without explicit category must remember last category (.toolbox)
+        settingsWin.open(category: nil, toolboxTab: nil, activateWindow: false)
+        guard settingsWin.isOpen,
+              settingsWin.hasMountedHostingViewForTesting,
+              settingsState.selectedCategory == .toolbox else {
+            fputs("FAIL: 21d SettingsWindowController reopen did not remember last category\n", stderr)
+            return 1
+        }
+        settingsWin.closeSettings()
 
         return 0
     }
