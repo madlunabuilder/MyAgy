@@ -159,10 +159,10 @@ enum SidebarSessionQuery {
 
         candidates.sort { lhs, rhs in
             if filter == .active {
-                let lhsGen = (lhs.activity == .generating)
-                let rhsGen = (rhs.activity == .generating)
-                if lhsGen != rhsGen {
-                    return lhsGen && !rhsGen
+                let lhsRank = activePriority(lhs.activity)
+                let rhsRank = activePriority(rhs.activity)
+                if lhsRank != rhsRank {
+                    return lhsRank < rhsRank
                 }
             }
             if lhs.session.lastModifiedAt != rhs.session.lastModifiedAt {
@@ -196,9 +196,19 @@ enum SidebarSessionQuery {
         case .generating:
             return activity == .generating
         case .active:
-            return activity == .generating || activity == .ready
+            return activity == .generating || activity == .waiting || activity == .ready
         case .pinned:
             return session.isPinned
+        }
+    }
+
+    private static func activePriority(_ activity: SessionActivity) -> Int {
+        switch activity {
+        case .generating: return 0
+        case .waiting: return 1
+        case .ready: return 2
+        case .hibernated: return 3
+        case .exited: return 4
         }
     }
 }

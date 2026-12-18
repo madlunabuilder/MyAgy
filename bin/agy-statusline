@@ -30,6 +30,14 @@ MUTED = "\033[90m"
 IVORY = "\033[97m"
 
 ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+BG_TASK_START_RE = re.compile(r"background task with task id:\s*([^\s\"'<>]+)", re.IGNORECASE)
+BG_TASK_DONE_RE = re.compile(
+    r'Task id\s+"([^"]+)"\s+(?:finished|completed|failed|cancelled|canceled|killed|stopped)'
+    r'|sender=([^\s]+)[^\n]*(?:finished with result:|completed|cancelled|canceled|killed|stopped)'
+    r'|(?:Killed|Cancelled|Canceled|Stopped)\s+task\s+["\']?([^\s"\'<>]+)["\']?',
+    re.IGNORECASE,
+)
+BG_TASKS_RESET_MARKER = "All your subagents and background tasks have been stopped"
 AUTH_LOG_RE = re.compile(
     r"applyAuthResult:\s*email=([^\s,]+)|OAuth:\s*authenticated successfully as\s+([^\s,]+)|(Logging out current user)"
 )
@@ -317,11 +325,45 @@ def resolve_transcript_path(transcript_path, conversation_id):
     return ""
 
 
+def detect_pending_background_tasks(steps, now_ts) -> bool:
+    """Detect whether recent transcript tool steps have an unfinished background task."""
+    pending = {}
+    for s in steps:
+        content = s.get("content")
+        if not isinstance(content, str) or not content:
+            continue
+        if BG_TASKS_RESET_MARKER in content:
+            pending.clear()
+            continue
+
+        step_type = str(s.get("type") or "").upper()
+        if step_type == "GENERIC":
+            for m in BG_TASK_START_RE.finditer(content):
+                tid = m.group(1).strip()
+                if tid:
+                    ts = parse_iso(s.get("created_at"))
+                    pending[tid] = ts if ts is not None else now_ts
+
+        for m in BG_TASK_DONE_RE.finditer(content):
+            tid = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+            if tid:
+                pending.pop(tid, None)
+
+    if not pending:
+        return False
+    # Ignore ancient orphaned tasks older than 6 hours
+    for ts in pending.values():
+        if now_ts - ts <= 21600:
+            return True
+    return False
+
+
 def inspect_transcript(transcript_path, conversation_id, cw):
-    """Single-pass read of last 256 KiB of transcript.jsonl for live engine, tok/s, and step count."""
+    """Single-pass read of last 256 KiB of transcript.jsonl for live engine, tok/s, step count, and pending bg tasks."""
     last_engine = ""
     tok_s = None
     step_count = None
+    has_pending_bg_task = False
     now_ts = time.time()
 
     cache_key = conversation_id or "__default__"
@@ -399,6 +441,8 @@ def inspect_transcript(transcript_path, conversation_id, cw):
                 if step_count is not None and last_engine:
                     break
 
+            has_pending_bg_task = detect_pending_background_tasks(steps, now_ts)
+
             for min_tok in (10, 1):
                 for idx in range(len(steps) - 1, -1, -1):
                     s = steps[idx]
@@ -468,7 +512,7 @@ def inspect_transcript(transcript_path, conversation_id, cw):
         except Exception:
             pass
 
-    return last_engine, tok_s, step_count
+    return last_engine, tok_s, step_count, has_pending_bg_task
 
 
 def classify_buckets(quota):
@@ -760,26 +804,48 @@ def model_name_contains_effort(mname: str, effort: str) -> bool:
     return False
 
 
+def payload_indicates_waiting(payload) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("not_fully_idle") is True or payload.get("waiting") is True:
+        return True
+    for key in ("background_tasks", "active_tasks", "running_tasks", "pending_tasks"):
+        val = payload.get(key)
+        if isinstance(val, list) and len(val) > 0:
+            return True
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return True
+    return False
+
+
 def main():
     embedded = os.environ.get("MYAGY_EMBEDDED") == "1"
     raw = sys.stdin.read().strip()
     payload = json.loads(raw) if raw else {}
 
-    agent_state = str(payload.get("agent_state") or "idle").lower()
+    cw = payload.get("context_window") or {}
+    transcript_path = payload.get("transcript_path") or ""
+    conversation_id = payload.get("conversation_id") or payload.get("session_id") or ""
+    last_engine, tok_s, step_count, has_pending_bg_task = inspect_transcript(transcript_path, conversation_id, cw)
+
+    raw_agent_state = str(payload.get("agent_state") or "idle").strip().lower()
+    if raw_agent_state in ("waiting", "waiting_for_task", "waiting_for_background", "background_waiting", "not_fully_idle"):
+        agent_state = "waiting"
+    elif raw_agent_state in ("idle", "ready") and (payload_indicates_waiting(payload) or has_pending_bg_task):
+        agent_state = "waiting"
+    else:
+        agent_state = raw_agent_state or "idle"
+
     state_map = {
         "idle": f"{GREEN}{B}● READY  {R}",
         "working": f"{AMBER}{B}◆ WORKING{R}",
         "thinking": f"{AMBER}{B}◆ WORKING{R}",
+        "waiting": f"{AMBER}{B}◷ WAITING{R}",
         "tool_use": f"{TEAL}{B}⚙ TOOL   {R}",
         "reviewing": f"{BLUE}{B}◈ REVIEW {R}",
         "error": f"{RED}{B}✖ ERROR  {R}",
     }
     state_str = state_map.get(agent_state, f"{IVORY}{B}⏳ {agent_state.upper()}{R}")
-
-    cw = payload.get("context_window") or {}
-    transcript_path = payload.get("transcript_path") or ""
-    conversation_id = payload.get("conversation_id") or payload.get("session_id") or ""
-    last_engine, tok_s, step_count = inspect_transcript(transcript_path, conversation_id, cw)
 
     overrides = load_json_file(OVERRIDES_PATH)
     ov_entry = overrides.get(conversation_id) if isinstance(overrides, dict) and conversation_id else None

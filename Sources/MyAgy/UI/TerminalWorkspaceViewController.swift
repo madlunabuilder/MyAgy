@@ -98,7 +98,10 @@ enum TerminalLayoutCalculator {
 }
 
 enum WelcomeGreetingFormatter {
-    static func greetingPrefix(for date: Date = Date(), calendar: Calendar = .current) -> String {
+    static func greetingPrefix(
+        for date: Date = Date(),
+        calendar: Calendar = LunarDateFormatter.shanghaiCalendar
+    ) -> String {
         let hour = calendar.component(.hour, from: date)
         switch hour {
         case 5..<12:
@@ -118,7 +121,7 @@ enum WelcomeGreetingFormatter {
         accountName: String?,
         isPrivate: Bool,
         date: Date = Date(),
-        calendar: Calendar = .current
+        calendar: Calendar = LunarDateFormatter.shanghaiCalendar
     ) -> String {
         let prefix = greetingPrefix(for: date, calendar: calendar)
         guard !isPrivate,
@@ -129,7 +132,10 @@ enum WelcomeGreetingFormatter {
         return "\(prefix)，\(trimmed)"
     }
 
-    static func promptSubtitle(for date: Date = Date(), calendar: Calendar = .current) -> String {
+    static func promptSubtitle(
+        for date: Date = Date(),
+        calendar: Calendar = LunarDateFormatter.shanghaiCalendar
+    ) -> String {
         let hour = calendar.component(.hour, from: date)
         switch hour {
         case 5..<12:
@@ -149,6 +155,7 @@ enum WelcomeGreetingFormatter {
 enum WorkspaceSessionStatusKind: Equatable {
     case ready
     case working
+    case waiting
     case toolUse
     case reviewing
     case error
@@ -171,6 +178,7 @@ enum WorkspaceSessionStatusFormatter {
         runtimeState: SessionRuntimeState,
         rawAgentState: String?,
         agentStateUpdatedAt: Double?,
+        isWaitingForBackgroundTask: Bool = false,
         now: Date = Date()
     ) -> WorkspaceSessionStatusBadgeModel? {
         switch runtimeState {
@@ -187,9 +195,17 @@ enum WorkspaceSessionStatusFormatter {
         case .running:
             if let raw = rawAgentState?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                !raw.isEmpty {
+                let isWaitingState = (
+                    raw == "waiting"
+                    || raw == "waiting_for_task"
+                    || raw == "waiting_for_background"
+                    || raw == "background_waiting"
+                    || raw == "not_fully_idle"
+                )
                 let isFresh: Bool
                 if let updatedAt = agentStateUpdatedAt {
-                    isFresh = (now.timeIntervalSince1970 - updatedAt) <= 90.0
+                    let maxAge: TimeInterval = isWaitingState ? 21600.0 : 90.0
+                    isFresh = (now.timeIntervalSince1970 - updatedAt) <= maxAge
                 } else {
                     isFresh = true
                 }
@@ -223,7 +239,22 @@ enum WorkspaceSessionStatusFormatter {
                             label: "ERROR",
                             tooltip: "会话最近发生错误"
                         )
+                    case "waiting", "waiting_for_task", "waiting_for_background", "background_waiting", "not_fully_idle":
+                        return WorkspaceSessionStatusBadgeModel(
+                            kind: .waiting,
+                            symbol: "◷",
+                            label: "WAITING",
+                            tooltip: "等待后台任务完成"
+                        )
                     case "idle", "ready":
+                        if isWaitingForBackgroundTask {
+                            return WorkspaceSessionStatusBadgeModel(
+                                kind: .waiting,
+                                symbol: "◷",
+                                label: "WAITING",
+                                tooltip: "等待后台任务完成"
+                            )
+                        }
                         return WorkspaceSessionStatusBadgeModel(
                             kind: .ready,
                             symbol: "●",
@@ -234,6 +265,14 @@ enum WorkspaceSessionStatusFormatter {
                         break
                     }
                 }
+            }
+            if isWaitingForBackgroundTask {
+                return WorkspaceSessionStatusBadgeModel(
+                    kind: .waiting,
+                    symbol: "◷",
+                    label: "WAITING",
+                    tooltip: "等待后台任务完成"
+                )
             }
             return WorkspaceSessionStatusBadgeModel(
                 kind: .ready,
@@ -914,6 +953,10 @@ private final class WorkspaceSessionStatusBadgeView: NSView {
             tint = theme.runningColor
         case .working:
             tint = theme.accentColor
+        case .waiting:
+            tint = theme.isDark
+                ? NSColor(calibratedRed: 0.88, green: 0.70, blue: 0.34, alpha: 1.0)
+                : NSColor(calibratedRed: 0.68, green: 0.45, blue: 0.08, alpha: 1.0)
         case .toolUse:
             tint = theme.isDark
                 ? NSColor(calibratedRed: 0.36, green: 0.75, blue: 0.72, alpha: 1.0)

@@ -1,6 +1,15 @@
 import Foundation
 
 enum LunarDateFormatter {
+    static let shanghaiTimeZone: TimeZone =
+        TimeZone(identifier: "Asia/Shanghai") ?? TimeZone(secondsFromGMT: 8 * 3600)!
+
+    static let shanghaiCalendar: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = shanghaiTimeZone
+        return cal
+    }()
+
     private static let gan = Array("甲乙丙丁戊己庚辛壬癸")
     private static let zhi = Array("子丑寅卯辰巳午未申酉戌亥")
     private static let months = [
@@ -34,7 +43,7 @@ enum LunarDateFormatter {
         return df
     }()
 
-    static func lunarString(for date: Date, timeZone: TimeZone = .current) -> String {
+    static func lunarString(for date: Date, timeZone: TimeZone = shanghaiTimeZone) -> String {
         var cal = chineseCalendar
         cal.timeZone = timeZone
         let comps = cal.dateComponents([.year, .month, .day], from: date)
@@ -51,7 +60,7 @@ enum LunarDateFormatter {
 
     static func parts(
         for date: Date,
-        timeZone: TimeZone = .current
+        timeZone: TimeZone = shanghaiTimeZone
     ) -> (date: String, weekday: String, time: String, lunar: String) {
         formatterLock.lock()
         dateFormatter.timeZone = timeZone

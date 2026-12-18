@@ -221,7 +221,7 @@ final class BottomStatusBarView: NSView {
 
     func refresh() {
         let now = Date()
-        let p = LunarDateFormatter.parts(for: now)
+        let p = LunarDateFormatter.parts(for: now, timeZone: LunarDateFormatter.shanghaiTimeZone)
         let clockKey = "\(currentTheme.id.rawValue)|\(AppFonts.uiFamily)|\(AppFonts.uiSize)|\(p.date)|\(p.weekday)|\(p.time)|\(p.lunar)"
         guard clockKey != lastRenderedClockKey else { return }
         lastRenderedClockKey = clockKey

@@ -1335,17 +1335,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         case .exited(let code):
             return .exited(code)
         case .running:
-            let info = sessionStore.session(withId: id)?.agyConversationId.flatMap { cachedConversationStates[$0] }
+            let session = sessionStore.session(withId: id)
+            let info = session?.agyConversationId.flatMap { cachedConversationStates[$0] }
             guard let badge = WorkspaceSessionStatusFormatter.resolve(
                 runtimeState: runtimeState,
                 rawAgentState: info?.state,
-                agentStateUpdatedAt: info?.updatedAt
+                agentStateUpdatedAt: info?.updatedAt,
+                isWaitingForBackgroundTask: session?.isWaitingForBackgroundTask ?? false
             ) else {
                 return .ready
             }
             switch badge.kind {
             case .working, .toolUse, .reviewing:
                 return .generating
+            case .waiting:
+                return .waiting
             case .ready, .error, .exited:
                 return .ready
             }
@@ -1359,7 +1363,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         return WorkspaceSessionStatusFormatter.resolve(
             runtimeState: runtimeState,
             rawAgentState: info?.state,
-            agentStateUpdatedAt: info?.updatedAt
+            agentStateUpdatedAt: info?.updatedAt,
+            isWaitingForBackgroundTask: session.isWaitingForBackgroundTask
         )
     }
 

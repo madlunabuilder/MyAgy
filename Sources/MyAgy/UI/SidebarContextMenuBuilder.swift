@@ -115,7 +115,7 @@ enum SidebarContextMenuBuilder {
 
         let canHibernate: Bool
         switch activity {
-        case .generating, .ready, .exited:
+        case .generating, .waiting, .ready, .exited:
             canHibernate = true
         case .hibernated:
             canHibernate = false

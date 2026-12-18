@@ -328,7 +328,8 @@ final class SessionStore {
     func createNewAgySession(workspacePath: String?, title: String? = nil) -> SessionItem {
         let normalizedWorkspace = workspacePath.flatMap { AgyDataService.normalizeWorkspacePath($0) }
         if let normalizedWorkspace {
-            addCustomWorkspaceInternal(normalizedWorkspace)
+            preferences.hiddenWorkspaces.remove(normalizedWorkspace)
+            preferences.workspacePathAliases.removeValue(forKey: normalizedWorkspace)
         }
 
         let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -527,9 +528,16 @@ final class SessionStore {
     }
 
     func markDeleted(id: String) {
+        let deletedWorkspacePath = session(withId: id)?.workspacePath
         preferences.deletedIds.insert(id)
         if preferences.privateSessionIds.remove(id) != nil {
             rollbackPrivateSessionIds.insert(id)
+        }
+        if let ws = deletedWorkspacePath {
+            let hasOtherActive = allSessions.contains { !$0.isArchived && $0.id != id && $0.workspacePath == ws }
+            if !hasOtherActive {
+                preferences.customWorkspaces.removeAll(where: { $0 == ws })
+            }
         }
         if selectedSessionId == id {
             selectedSessionId = nil
@@ -680,6 +688,11 @@ final class SessionStore {
                 .filter { !preferences.hiddenWorkspaces.contains($0) && WorkspaceFileService.directoryExists(at: $0) }
         )
 
+        let canRestoreToWorkspace: (String) -> Bool = { ws in
+            liveWorkspaces.contains(ws)
+                || (!self.preferences.hiddenWorkspaces.contains(ws) && WorkspaceFileService.directoryExists(at: ws))
+        }
+
         var overrideBatch: [SharedOverrideMutation] = []
 
         if let sourcePath = normalizedSource {
@@ -714,7 +727,7 @@ final class SessionStore {
                         overrideBatch.append(SharedOverrideMutation(cid: session.id, title: nil, workspaceOverride: "__default__"))
                     }
                 } else if let ws = sessionWs {
-                    if !liveWorkspaces.contains(ws) {
+                    if !canRestoreToWorkspace(ws) {
                         preferences.workspaceOverrides[session.id] = "__default__"
                         overrideBatch.append(SharedOverrideMutation(cid: session.id, title: nil, workspaceOverride: "__default__"))
                     }
@@ -726,7 +739,7 @@ final class SessionStore {
                 preferences.archiveAssignments.removeValue(forKey: session.id)
 
                 if let ws = session.workspacePath.flatMap({ AgyDataService.normalizeWorkspacePath($0) }),
-                   !liveWorkspaces.contains(ws) {
+                   !canRestoreToWorkspace(ws) {
                     preferences.workspaceOverrides[session.id] = "__default__"
                     overrideBatch.append(SharedOverrideMutation(cid: session.id, title: nil, workspaceOverride: "__default__"))
                 }
@@ -1196,7 +1209,8 @@ final class SessionStore {
                     stepCount: conv.stepCount,
                     lastModifiedAt: conv.lastModifiedAt,
                     relativeTimeText: conv.relativeTimeText,
-                    isArchived: preferences.archivedIds.contains(conv.id)
+                    isArchived: preferences.archivedIds.contains(conv.id),
+                    isWaitingForBackgroundTask: conv.notFullyIdle
                 )
             )
         }
@@ -1209,9 +1223,6 @@ final class SessionStore {
         for s in sessions {
             if s.isArchived {
                 archivedSessions.append(s)
-                if let ws = s.workspacePath, !preferences.hiddenWorkspaces.contains(ws) {
-                    workspaceSet.insert(ws)
-                }
             } else if let ws = s.workspacePath {
                 workspaceSet.insert(ws)
                 activeByWorkspace[ws, default: []].append(s)
@@ -1219,13 +1230,12 @@ final class SessionStore {
                 defaultActive.append(s)
             }
         }
-        for ws in trustedWorkspaces {
-            if let resolved = resolveWorkspaceAlias(ws), !preferences.hiddenWorkspaces.contains(resolved) {
-                workspaceSet.insert(resolved)
-            }
-        }
+        // Only keep explicitly added customWorkspaces that still have active sessions or exist on disk.
+        // Do not inject empty workspaces from CLI's historical trustedWorkspaces or archived-only sessions.
         for ws in preferences.customWorkspaces where !preferences.hiddenWorkspaces.contains(ws) {
-            workspaceSet.insert(ws)
+            if activeByWorkspace[ws] != nil || WorkspaceFileService.directoryExists(at: ws) {
+                workspaceSet.insert(ws)
+            }
         }
 
         // Compute true latest activity per workspace (max across all sessions, not sessions.first which may be an old pinned session).

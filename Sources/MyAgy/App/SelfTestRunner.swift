@@ -503,6 +503,14 @@ enum SelfTestRunner {
             fputs("FAIL: WelcomeGreetingFormatter mismatch\n", stderr)
             return 1
         }
+        // Default calendar must always resolve in Asia/Shanghai regardless of system timezone (e.g. America/Los_Angeles)
+        guard let fixedUTCDate = ISO8601DateFormatter().date(from: "2026-12-18T01:30:00Z"),
+              WelcomeGreetingFormatter.greetingPrefix(for: fixedUTCDate) == "早上好",
+              WelcomeGreetingFormatter.headline(accountName: "rook", isPrivate: false, date: fixedUTCDate) == "早上好，rook",
+              WelcomeGreetingFormatter.promptSubtitle(for: fixedUTCDate) == "今天想推进点什么？" else {
+            fputs("FAIL: WelcomeGreetingFormatter default Shanghai timezone mismatch\n", stderr)
+            return 1
+        }
 
         // 4h. Test SystemMonitorService
         let sysMonitor = SystemMonitorService()
@@ -583,6 +591,16 @@ enum SelfTestRunner {
                 fputs("FAIL: lunar mismatch for \(y)-\(m)-\(d): expected \(expected), got \(actual)\n", stderr)
                 return 1
             }
+        }
+        // Default LunarDateFormatter.parts(for:) must be fixed to Asia/Shanghai (UTC+8) regardless of system timezone
+        let shanghaiParts = LunarDateFormatter.parts(for: fixedUTCDate)
+        guard LunarDateFormatter.shanghaiTimeZone.secondsFromGMT(for: fixedUTCDate) == 8 * 3600,
+              shanghaiParts.date == "2026-12-18",
+              shanghaiParts.weekday == "周五",
+              shanghaiParts.time == "09:30",
+              !shanghaiParts.lunar.isEmpty else {
+            fputs("FAIL: LunarDateFormatter default Shanghai timezone mismatch: \(shanghaiParts)\n", stderr)
+            return 1
         }
 
         // 6. Test AccountService
@@ -1698,6 +1716,11 @@ enum SelfTestRunner {
 
         // 21. Settings Window, Dynamic FontCatalog, BottomStatusBar Slots/Hysteresis & Terminal Width Suite
         if runSettingsFontsStatusBarAndWidthSelfTests(baseTemp: baseTemp) != 0 {
+            return 1
+        }
+
+        // 22. Empty Workspace Ghost Prevention & Background Task WAITING Status Suite
+        if runEmptyWorkspaceAndWaitingStatusSelfTests(baseTemp: baseTemp) != 0 {
             return 1
         }
 
@@ -3670,6 +3693,374 @@ enum SelfTestRunner {
             return 1
         }
         settingsWin.closeSettings()
+
+        return 0
+    }
+
+    private static func runEmptyWorkspaceAndWaitingStatusSelfTests(baseTemp: URL) -> Int32 {
+        let fm = FileManager.default
+        let agyDir = baseTemp.appendingPathComponent("s22-agy", isDirectory: true)
+        let dataDir = baseTemp.appendingPathComponent("s22-data", isDirectory: true)
+        let cacheDir = baseTemp.appendingPathComponent("s22-cache", isDirectory: true)
+        let wsTrustedExisting = baseTemp.appendingPathComponent("s22-ws-trusted-existing", isDirectory: true)
+        let wsTrustedMissing = baseTemp.appendingPathComponent("s22-ws-trusted-missing", isDirectory: true)
+        let wsDeleteSole = baseTemp.appendingPathComponent("s22-ws-delete-sole", isDirectory: true)
+        let wsArchiveSole = baseTemp.appendingPathComponent("s22-ws-archive-sole", isDirectory: true)
+        let wsWaitDb = baseTemp.appendingPathComponent("s22-ws-wait-db", isDirectory: true)
+        let wsCustomExisting = baseTemp.appendingPathComponent("s22-ws-custom-existing", isDirectory: true)
+        let wsCustomMissing = baseTemp.appendingPathComponent("s22-ws-custom-missing", isDirectory: true)
+
+        let cDeleteSole = "22000001-1111-1111-1111-111111111111"
+        let cArchiveSole = "22000002-1111-1111-1111-111111111111"
+        let cWaitTrue = "22000003-1111-1111-1111-111111111111"
+        let cWaitFalse = "22000004-1111-1111-1111-111111111111"
+
+        do {
+            for dir in [agyDir, dataDir, cacheDir, wsTrustedExisting, wsDeleteSole, wsArchiveSole, wsWaitDb, wsCustomExisting] {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            // settings.json with trustedWorkspaces pointing to 0-session dirs (one exists, one missing)
+            let settingsObj: [String: Any] = [
+                "trustedWorkspaces": [wsTrustedExisting.path, wsTrustedMissing.path]
+            ]
+            let settingsData = try JSONSerialization.data(withJSONObject: settingsObj, options: [.prettyPrinted])
+            try settingsData.write(to: agyDir.appendingPathComponent("settings.json"))
+
+            let dbPath = agyDir.appendingPathComponent("conversation_summaries.db").path
+            var db: OpaquePointer?
+            guard sqlite3_open(dbPath, &db) == SQLITE_OK, let db else {
+                fputs("FAIL: 22 open db failed\n", stderr)
+                return 1
+            }
+            let sql = """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                step_count INTEGER NOT NULL DEFAULT 0,
+                last_modified_time DATETIME NOT NULL,
+                workspace_uris TEXT NOT NULL,
+                project_id TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0,
+                killed NUMERIC NOT NULL DEFAULT false,
+                app_data_dir TEXT NOT NULL DEFAULT '',
+                not_fully_idle NUMERIC NOT NULL DEFAULT false
+            );
+            INSERT INTO conversation_summaries VALUES
+            ('\(cDeleteSole)', 'Delete Sole', 'DS', 2, '2026-12-18 10:00:00+00:00', '["file://\(wsDeleteSole.path)"]', 'p', '', 0, 0, 'antigravity-cli', 0),
+            ('\(cArchiveSole)', 'Archive Sole', 'AS', 2, '2026-12-18 09:00:00+00:00', '["file://\(wsArchiveSole.path)"]', 'p', '', 0, 0, 'antigravity-cli', 0),
+            ('\(cWaitTrue)', 'Wait True', 'WT', 4, '2026-12-18 08:00:00+00:00', '["file://\(wsWaitDb.path)"]', 'p', '', 0, 0, 'antigravity-cli', 1),
+            ('\(cWaitFalse)', 'Wait False', 'WF', 4, '2026-12-18 07:00:00+00:00', '["file://\(wsWaitDb.path)"]', 'p', '', 0, 0, 'antigravity-cli', 0);
+            """
+            if sqlite3_exec(db, sql, nil, nil, nil) != SQLITE_OK {
+                sqlite3_close(db)
+                fputs("FAIL: 22 create table failed\n", stderr)
+                return 1
+            }
+            sqlite3_close(db)
+        } catch {
+            fputs("FAIL: 22 fixture setup error: \(error)\n", stderr)
+            return 1
+        }
+
+        // 22a. Empty workspace ghost prevention
+        let store = SessionStore(dataDirectoryOverride: dataDir.path, agyDirectoryOverride: agyDir.path)
+        store.load()
+
+        // trustedWorkspaces with 0 sessions must NOT appear
+        guard !store.workspaceGroups.contains(where: { $0.path == wsTrustedExisting.path }),
+              !store.workspaceGroups.contains(where: { $0.path == wsTrustedMissing.path }) else {
+            fputs("FAIL: 22a trustedWorkspaces 0-session dirs should not appear in workspaceGroups\n", stderr)
+            return 1
+        }
+
+        // Verify 22c right away: SQLite not_fully_idle column mapped to SessionItem.isWaitingForBackgroundTask
+        guard let waitTrueSession = store.session(withId: cWaitTrue),
+              let waitFalseSession = store.session(withId: cWaitFalse),
+              waitTrueSession.isWaitingForBackgroundTask == true,
+              waitFalseSession.isWaitingForBackgroundTask == false else {
+            fputs("FAIL: 22c SQLite not_fully_idle mapping mismatch\n", stderr)
+            return 1
+        }
+
+        // Creating a new session in wsDeleteSole + deleting both sessions must NOT leave an empty workspace
+        let pendingNew = store.createNewAgySession(workspacePath: wsDeleteSole.path)
+        store.removePendingSession(id: pendingNew.id)
+        store.markDeleted(id: cDeleteSole)
+        guard !store.workspaceGroups.contains(where: { $0.path == wsDeleteSole.path }) else {
+            fputs("FAIL: 22a deleting all sessions in workspace should remove empty workspace\n", stderr)
+            return 1
+        }
+
+        // Archiving the sole session of wsArchiveSole must NOT leave a 0-session empty workspace
+        store.archiveSession(id: cArchiveSole, folderId: nil)
+        guard !store.workspaceGroups.contains(where: { $0.path == wsArchiveSole.path }) else {
+            fputs("FAIL: 22a archiving sole session should not leave empty workspace\n", stderr)
+            return 1
+        }
+
+        // Explicitly adding an existing empty directory DOES appear; non-existent dir does NOT
+        store.addCustomWorkspace(path: wsCustomExisting.path)
+        store.addCustomWorkspace(path: wsCustomMissing.path)
+        guard store.workspaceGroups.contains(where: { $0.path == wsCustomExisting.path }),
+              !store.workspaceGroups.contains(where: { $0.path == wsCustomMissing.path }) else {
+            fputs("FAIL: 22a addCustomWorkspace existing/missing filtering mismatch\n", stderr)
+            return 1
+        }
+
+        // Reloading from disk preserves the clean state (no resurrected ghost workspaces)
+        let reloadedStore = SessionStore(dataDirectoryOverride: dataDir.path, agyDirectoryOverride: agyDir.path)
+        reloadedStore.load()
+        guard !reloadedStore.workspaceGroups.contains(where: { $0.path == wsTrustedExisting.path }),
+              !reloadedStore.workspaceGroups.contains(where: { $0.path == wsTrustedMissing.path }),
+              !reloadedStore.workspaceGroups.contains(where: { $0.path == wsDeleteSole.path }),
+              !reloadedStore.workspaceGroups.contains(where: { $0.path == wsArchiveSole.path }),
+              reloadedStore.workspaceGroups.contains(where: { $0.path == wsCustomExisting.path }),
+              !reloadedStore.workspaceGroups.contains(where: { $0.path == wsCustomMissing.path }) else {
+            fputs("FAIL: 22a reloaded SessionStore resurrected empty ghost workspace\n", stderr)
+            return 1
+        }
+
+        // 22b. WorkspaceSessionStatusFormatter WAITING resolution
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let freshTs = now.timeIntervalSince1970 - 5.0
+        let midTs = now.timeIntervalSince1970 - 300.0
+        let staleTs = now.timeIntervalSince1970 - 30_000.0
+
+        let bWaitingDirect = WorkspaceSessionStatusFormatter.resolve(
+            runtimeState: .running,
+            rawAgentState: "waiting",
+            agentStateUpdatedAt: freshTs,
+            isWaitingForBackgroundTask: false,
+            now: now
+        )
+        let bWaitingFromDB = WorkspaceSessionStatusFormatter.resolve(
+            runtimeState: .running,
+            rawAgentState: "idle",
+            agentStateUpdatedAt: freshTs,
+            isWaitingForBackgroundTask: true,
+            now: now
+        )
+        let bWorkingWins = WorkspaceSessionStatusFormatter.resolve(
+            runtimeState: .running,
+            rawAgentState: "working",
+            agentStateUpdatedAt: freshTs,
+            isWaitingForBackgroundTask: true,
+            now: now
+        )
+        let bWaitingFromDBStale = WorkspaceSessionStatusFormatter.resolve(
+            runtimeState: .running,
+            rawAgentState: "idle",
+            agentStateUpdatedAt: staleTs,
+            isWaitingForBackgroundTask: true,
+            now: now
+        )
+        let bWaitingLong = WorkspaceSessionStatusFormatter.resolve(
+            runtimeState: .running,
+            rawAgentState: "waiting",
+            agentStateUpdatedAt: midTs,
+            isWaitingForBackgroundTask: false,
+            now: now
+        )
+        let bHibernated = WorkspaceSessionStatusFormatter.resolve(
+            runtimeState: .hibernated,
+            rawAgentState: "waiting",
+            agentStateUpdatedAt: freshTs,
+            isWaitingForBackgroundTask: true,
+            now: now
+        )
+        guard bWaitingDirect?.kind == .waiting,
+              bWaitingDirect?.displayText == "◷ WAITING",
+              bWaitingFromDB?.kind == .waiting,
+              bWorkingWins?.kind == .working,
+              bWaitingFromDBStale?.kind == .waiting,
+              bWaitingLong?.kind == .waiting,
+              bHibernated == nil else {
+            fputs("FAIL: 22b WorkspaceSessionStatusFormatter WAITING resolution mismatch\n", stderr)
+            return 1
+        }
+
+        // 22d. bin/agy-statusline background task detection
+        if let statuslineScript = locateStatuslineScript() {
+            let convRunning = "22000010-aaaa-bbbb-cccc-111111111111"
+            let convDone = "22000011-aaaa-bbbb-cccc-111111111111"
+            let convMentionOnly = "22000012-aaaa-bbbb-cccc-111111111111"
+            let convPayloadFlag = "22000013-aaaa-bbbb-cccc-111111111111"
+
+            let writeTranscript: (String, [String]) throws -> Void = { cid, lines in
+                let logDir = agyDir
+                    .appendingPathComponent("brain", isDirectory: true)
+                    .appendingPathComponent(cid, isDirectory: true)
+                    .appendingPathComponent(".system_generated", isDirectory: true)
+                    .appendingPathComponent("logs", isDirectory: true)
+                try fm.createDirectory(at: logDir, withIntermediateDirectories: true)
+                let body = lines.joined(separator: "\n") + "\n"
+                try body.write(to: logDir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+            }
+
+            let isoFormatter = ISO8601DateFormatter()
+            isoFormatter.formatOptions = [.withInternetDateTime]
+            let nowIso = isoFormatter.string(from: Date())
+            do {
+                // Case 1: GENERIC background task started, then PLANNER_RESPONSE DONE -> waiting
+                try writeTranscript(convRunning, [
+                    #"{"step":1,"source":"MODEL","type":"GENERIC","status":"RUNNING","timestamp":"\#(nowIso)","content":"Tool is running as a background task with task id: \#(convRunning)/task-1"}"#,
+                    #"{"step":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","timestamp":"\#(nowIso)","content":"Started script, waiting..."}"#
+                ])
+                // Case 2: Task started then SYSTEM_MESSAGE finished -> idle
+                try writeTranscript(convDone, [
+                    #"{"step":1,"source":"MODEL","type":"GENERIC","status":"RUNNING","timestamp":"\#(nowIso)","content":"Tool is running as a background task with task id: \#(convDone)/task-2"}"#,
+                    #"{"step":2,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","timestamp":"\#(nowIso)","content":"sender=\#(convDone)/task-2 Task id \"\#(convDone)/task-2\" finished with result: ok"}"#,
+                    #"{"step":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","timestamp":"\#(nowIso)","content":"Done!"}"#
+                ])
+                // Case 3: Only PLANNER_RESPONSE mentions the phrase (no GENERIC step) -> stays idle
+                try writeTranscript(convMentionOnly, [
+                    #"{"step":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","timestamp":"\#(nowIso)","content":"Example: Tool is running as a background task with task id: fake/task-3"}"#
+                ])
+            } catch {
+                fputs("FAIL: 22d failed to write transcript fixtures: \(error)\n", stderr)
+                return 1
+            }
+
+            let makePayload: (String, String) -> String = { cid, extra in
+                let suffix = extra.isEmpty ? "" : ", \(extra)"
+                return #"{"conversation_id":"\#(cid)","agent_state":"idle","model":{"id":"gemini-3-pro","display_name":"Gemini 3 Pro","effort":"high"},"context_window":{"used_percentage":12.0,"context_window_size":200000},"terminal_width":160\#(suffix)}"#
+            }
+
+            let readConvState: (String) -> String? = { cid in
+                let path = cacheDir.appendingPathComponent("conv_state", isDirectory: true).appendingPathComponent("\(cid).json")
+                guard let data = try? Data(contentsOf: path),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    return nil
+                }
+                return obj["agent_state"] as? String
+            }
+
+            guard let outRunning = runStatuslineScript(
+                scriptPath: statuslineScript,
+                jsonInput: makePayload(convRunning, ""),
+                embedded: false,
+                cacheDir: cacheDir.path,
+                agyDir: agyDir.path
+            ),
+            let _ = runStatuslineScript(
+                scriptPath: statuslineScript,
+                jsonInput: makePayload(convDone, ""),
+                embedded: true,
+                cacheDir: cacheDir.path,
+                agyDir: agyDir.path
+            ),
+            let _ = runStatuslineScript(
+                scriptPath: statuslineScript,
+                jsonInput: makePayload(convMentionOnly, ""),
+                embedded: true,
+                cacheDir: cacheDir.path,
+                agyDir: agyDir.path
+            ),
+            let _ = runStatuslineScript(
+                scriptPath: statuslineScript,
+                jsonInput: makePayload(convPayloadFlag, #""not_fully_idle":true"#),
+                embedded: true,
+                cacheDir: cacheDir.path,
+                agyDir: agyDir.path
+            ) else {
+                fputs("FAIL: 22d failed to run bin/agy-statusline\n", stderr)
+                return 1
+            }
+
+            let plainRunning = stripANSI(outRunning)
+            let stateRunning = readConvState(convRunning)
+            let stateDone = readConvState(convDone)
+            let stateMention = readConvState(convMentionOnly)
+            let statePayload = readConvState(convPayloadFlag)
+
+            guard plainRunning.contains("◷ WAITING"),
+                  stateRunning == "waiting",
+                  stateDone == "idle",
+                  stateMention == "idle",
+                  statePayload == "waiting" else {
+                fputs("FAIL: 22d statusline waiting detection mismatch: plain='\(plainRunning)', running=\(stateRunning ?? "nil"), done=\(stateDone ?? "nil"), mention=\(stateMention ?? "nil"), payload=\(statePayload ?? "nil")\n", stderr)
+                return 1
+            }
+        } else {
+            fputs("FAIL: 22d could not locate bin/agy-statusline\n", stderr)
+            return 1
+        }
+
+        // 22e. SidebarSessionQuery includes .waiting in .active filter and orders generating < waiting < ready
+        let sGen = SessionItem(
+            id: "s22-gen", agyConversationId: "s22-gen", title: "Gen",
+            workspacePath: wsWaitDb.path, originalWorkspacePath: wsWaitDb.path,
+            isWorkspaceOverridden: false, isPinned: false, stepCount: 1,
+            lastModifiedAt: now.addingTimeInterval(-30), relativeTimeText: "1m"
+        )
+        let sWait = SessionItem(
+            id: "s22-wait", agyConversationId: "s22-wait", title: "Wait",
+            workspacePath: wsWaitDb.path, originalWorkspacePath: wsWaitDb.path,
+            isWorkspaceOverridden: false, isPinned: false, stepCount: 1,
+            lastModifiedAt: now.addingTimeInterval(-20), relativeTimeText: "1m",
+            isWaitingForBackgroundTask: true
+        )
+        let sReady = SessionItem(
+            id: "s22-ready", agyConversationId: "s22-ready", title: "Ready",
+            workspacePath: wsWaitDb.path, originalWorkspacePath: wsWaitDb.path,
+            isWorkspaceOverridden: false, isPinned: false, stepCount: 1,
+            lastModifiedAt: now.addingTimeInterval(-10), relativeTimeText: "1m"
+        )
+        let sHib = SessionItem(
+            id: "s22-hib", agyConversationId: "s22-hib", title: "Hib",
+            workspacePath: wsWaitDb.path, originalWorkspacePath: wsWaitDb.path,
+            isWorkspaceOverridden: false, isPinned: false, stepCount: 1,
+            lastModifiedAt: now, relativeTimeText: "1m"
+        )
+        let grp = WorkspaceGroup(
+            path: wsWaitDb.path,
+            name: "s22-ws-wait-db",
+            displayPath: wsWaitDb.path,
+            sessions: [sHib, sReady, sWait, sGen]
+        )
+        let actProvider: (String) -> SessionActivity = { sid in
+            switch sid {
+            case "s22-gen": return .generating
+            case "s22-wait": return .waiting
+            case "s22-ready": return .ready
+            default: return .hibernated
+            }
+        }
+        let emptyPrivacy = PrivacyState(
+            isGlobalPrivacyEnabled: false,
+            privateWorkspacePaths: [],
+            privateArchiveFolderIds: [],
+            privateSessionIds: [],
+            archiveAssignments: [:]
+        )
+        let activeRes = SidebarSessionQuery.filter(
+            workspaceGroups: [grp],
+            defaultSessions: [],
+            archiveFolders: [],
+            unfiledArchivedSessions: [],
+            filter: .active,
+            searchQuery: "",
+            privacyState: emptyPrivacy,
+            activityProvider: actProvider
+        )
+        let genRes = SidebarSessionQuery.filter(
+            workspaceGroups: [grp],
+            defaultSessions: [],
+            archiveFolders: [],
+            unfiledArchivedSessions: [],
+            filter: .generating,
+            searchQuery: "",
+            privacyState: emptyPrivacy,
+            activityProvider: actProvider
+        )
+        guard activeRes.map(\.session.id) == ["s22-gen", "s22-wait", "s22-ready"],
+              genRes.map(\.session.id) == ["s22-gen"] else {
+            fputs("FAIL: 22e SidebarSessionQuery waiting ordering mismatch: active=\(activeRes.map(\.session.id)), gen=\(genRes.map(\.session.id))\n", stderr)
+            return 1
+        }
 
         return 0
     }

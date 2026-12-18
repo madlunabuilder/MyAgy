@@ -660,6 +660,8 @@ final class ArchiveFolderCellView: NSTableCellView {
 
 final class SessionStatusIconView: NSView {
     private static let readyImage = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "就绪")
+    private static let waitingImage = NSImage(systemSymbolName: "clock.fill", accessibilityDescription: "等待任务中")
+        ?? NSImage(systemSymbolName: "hourglass", accessibilityDescription: "等待任务中")
     private static let hibernatedImage = NSImage(systemSymbolName: "moon.zzz.fill", accessibilityDescription: "已休眠")
         ?? NSImage(systemSymbolName: "moon.fill", accessibilityDescription: "已休眠")
     private static let exitedImage = NSImage(systemSymbolName: "exclamationmark.circle.fill", accessibilityDescription: "已退出")
@@ -778,6 +780,14 @@ final class SessionStatusIconView: NSView {
             CATransaction.commit()
             updateSpinnerGeometry()
             syncSpinAnimation()
+        case .waiting:
+            spinnerLayer.removeAnimation(forKey: "spin")
+            spinnerLayer.isHidden = true
+            imageView.isHidden = false
+            imageView.image = Self.waitingImage
+            imageView.contentTintColor = theme.isDark
+                ? NSColor(calibratedRed: 0.88, green: 0.70, blue: 0.34, alpha: 1.0)
+                : NSColor(calibratedRed: 0.68, green: 0.45, blue: 0.08, alpha: 1.0)
         case .ready:
             spinnerLayer.removeAnimation(forKey: "spin")
             spinnerLayer.isHidden = true

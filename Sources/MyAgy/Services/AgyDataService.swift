@@ -8,6 +8,7 @@ struct DiscoveredConversation {
     let stepCount: Int
     let lastModifiedAt: Date
     let relativeTimeText: String
+    let notFullyIdle: Bool
 }
 
 struct ReadOnlySQLiteHandle {
@@ -329,8 +330,12 @@ final class AgyDataService {
         }
         defer { Self.closeReadOnlySQLite(handle) }
 
+        let hasNotFullyIdleColumn = tableHasColumn(handle.db, table: "conversation_summaries", column: "not_fully_idle")
+        let selectCols = hasNotFullyIdleColumn
+            ? "conversation_id, title, preview, workspace_uris, project_id, step_count, last_modified_time, not_fully_idle"
+            : "conversation_id, title, preview, workspace_uris, project_id, step_count, last_modified_time"
         let sql = """
-        SELECT conversation_id, title, preview, workspace_uris, project_id, step_count, last_modified_time
+        SELECT \(selectCols)
         FROM conversation_summaries
         WHERE (app_data_dir = 'antigravity-cli' OR app_data_dir = '' OR app_data_dir IS NULL)
           AND (parent_conversation_id = '' OR parent_conversation_id IS NULL)
@@ -371,6 +376,13 @@ final class AgyDataService {
                     let projectId = columnText(stmt, index: 4)
                     let stepCount = Int(sqlite3_column_int(stmt, 5))
                     let modifiedStr = columnText(stmt, index: 6)
+                    let notFullyIdle: Bool = {
+                        guard hasNotFullyIdleColumn else { return false }
+                        let intVal = sqlite3_column_int(stmt, 7)
+                        if intVal != 0 { return true }
+                        let strVal = columnText(stmt, index: 7).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        return strVal == "true" || strVal == "1"
+                    }()
 
                     let annotationTitle = loadAnnotationTitle(
                         conversationId: id,
@@ -393,7 +405,8 @@ final class AgyDataService {
                             workspacePath: workspacePath,
                             stepCount: stepCount,
                             lastModifiedAt: modifiedAt,
-                            relativeTimeText: relText
+                            relativeTimeText: relText,
+                            notFullyIdle: notFullyIdle
                         )
                     )
                 }
@@ -415,6 +428,21 @@ final class AgyDataService {
         stateLock.unlock()
 
         return results
+    }
+
+    private func tableHasColumn(_ db: OpaquePointer, table: String, column: String) -> Bool {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA table_info(\(table));", -1, &stmt, nil) == SQLITE_OK,
+              let stmt else {
+            return false
+        }
+        defer { sqlite3_finalize(stmt) }
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if columnText(stmt, index: 1).caseInsensitiveCompare(column) == .orderedSame {
+                return true
+            }
+        }
+        return false
     }
 
     private func columnText(_ stmt: OpaquePointer, index: Int32) -> String {

@@ -33,6 +33,7 @@ enum SessionRuntimeState: Equatable {
 
 enum SessionActivity: Equatable {
     case generating
+    case waiting
     case ready
     case hibernated
     case exited(Int32?)
@@ -41,6 +42,8 @@ enum SessionActivity: Equatable {
         switch self {
         case .generating:
             return "生成中"
+        case .waiting:
+            return "等待任务中"
         case .ready:
             return "就绪 · 等待输入"
         case .hibernated:
@@ -66,6 +69,7 @@ struct SessionItem: Identifiable, Equatable {
     var lastModifiedAt: Date
     var relativeTimeText: String
     var isArchived: Bool = false
+    var isWaitingForBackgroundTask: Bool = false
 
     private static let cachedHomePath = FileManager.default.homeDirectoryForCurrentUser.path
     private static let cachedHomePrefix = cachedHomePath + "/"
