@@ -366,49 +366,51 @@ final class AgyDataService {
 
         var stepRC = sqlite3_step(stmt)
         while stepRC == SQLITE_ROW {
-            let id = columnText(stmt, index: 0)
-            if !id.isEmpty {
-                seenIds.insert(id)
-                let dbTitle = columnText(stmt, index: 1)
-                let preview = columnText(stmt, index: 2)
-                if !preview.contains("请以资深 macOS SwiftUI 交互设计师") {
-                    let workspaceURIs = columnText(stmt, index: 3)
-                    let projectId = columnText(stmt, index: 4)
-                    let stepCount = Int(sqlite3_column_int(stmt, 5))
-                    let modifiedStr = columnText(stmt, index: 6)
-                    let notFullyIdle: Bool = {
-                        guard hasNotFullyIdleColumn else { return false }
-                        let intVal = sqlite3_column_int(stmt, 7)
-                        if intVal != 0 { return true }
-                        let strVal = columnText(stmt, index: 7).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                        return strVal == "true" || strVal == "1"
-                    }()
+            autoreleasepool {
+                let id = columnText(stmt, index: 0)
+                if !id.isEmpty {
+                    seenIds.insert(id)
+                    let dbTitle = columnText(stmt, index: 1)
+                    let preview = columnText(stmt, index: 2)
+                    if !preview.contains("请以资深 macOS SwiftUI 交互设计师") {
+                        let workspaceURIs = columnText(stmt, index: 3)
+                        let projectId = columnText(stmt, index: 4)
+                        let stepCount = Int(sqlite3_column_int(stmt, 5))
+                        let modifiedStr = columnText(stmt, index: 6)
+                        let notFullyIdle: Bool = {
+                            guard hasNotFullyIdleColumn else { return false }
+                            let intVal = sqlite3_column_int(stmt, 7)
+                            if intVal != 0 { return true }
+                            let strVal = columnText(stmt, index: 7).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            return strVal == "true" || strVal == "1"
+                        }()
 
-                    let annotationTitle = loadAnnotationTitle(
-                        conversationId: id,
-                        annotationsDirUnchanged: annotationsDirUnchanged
-                    )
-                    let title = resolveTitle(
-                        id: id,
-                        annotationTitle: annotationTitle,
-                        dbTitle: dbTitle,
-                        preview: preview
-                    )
-                    let workspacePath = resolveWorkspacePath(workspaceURIsJSON: workspaceURIs, projectId: projectId)
-                    let modifiedAt = parseDate(modifiedStr) ?? Date(timeIntervalSince1970: 0)
-                    let relText = SessionItem.relativeText(for: modifiedAt, now: now)
-
-                    results.append(
-                        DiscoveredConversation(
-                            id: id,
-                            title: title,
-                            workspacePath: workspacePath,
-                            stepCount: stepCount,
-                            lastModifiedAt: modifiedAt,
-                            relativeTimeText: relText,
-                            notFullyIdle: notFullyIdle
+                        let annotationTitle = loadAnnotationTitle(
+                            conversationId: id,
+                            annotationsDirUnchanged: annotationsDirUnchanged
                         )
-                    )
+                        let title = resolveTitle(
+                            id: id,
+                            annotationTitle: annotationTitle,
+                            dbTitle: dbTitle,
+                            preview: preview
+                        )
+                        let workspacePath = resolveWorkspacePath(workspaceURIsJSON: workspaceURIs, projectId: projectId)
+                        let modifiedAt = parseDate(modifiedStr) ?? Date(timeIntervalSince1970: 0)
+                        let relText = SessionItem.relativeText(for: modifiedAt, now: now)
+
+                        results.append(
+                            DiscoveredConversation(
+                                id: id,
+                                title: title,
+                                workspacePath: workspacePath,
+                                stepCount: stepCount,
+                                lastModifiedAt: modifiedAt,
+                                relativeTimeText: relText,
+                                notFullyIdle: notFullyIdle
+                            )
+                        )
+                    }
                 }
             }
             stepRC = sqlite3_step(stmt)

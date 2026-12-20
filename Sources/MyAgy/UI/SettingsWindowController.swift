@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 
 enum SettingsCategory: String, CaseIterable, Equatable, Identifiable {
@@ -177,6 +178,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         isOpen = false
         hostingView = nil
         window?.contentView = NSView()
+        DispatchQueue.global(qos: .utility).async {
+            malloc_zone_pressure_relief(nil, 0)
+        }
     }
 
     private func positionWindowInitially(_ window: NSWindow, relativeTo parentWindow: NSWindow?) {

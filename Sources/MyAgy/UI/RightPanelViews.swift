@@ -95,11 +95,11 @@ struct InspectorHeaderBar<Trailing: View>: View {
 
     var body: some View {
         let closeSize: CGFloat = 24
-        let minH: CGFloat = 50
+        let minH: CGFloat = 44
         HStack(alignment: .center, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(PanelTheme.sys(size: 15, weight: .semibold))
+                    .font(PanelTheme.sys(size: 14.5, weight: .semibold))
                     .foregroundColor(PanelTheme.text)
                 Text(subtitle)
                     .font(PanelTheme.sys(size: 11))
@@ -125,8 +125,8 @@ struct InspectorHeaderBar<Trailing: View>: View {
         }
         .frame(minHeight: minH)
         .padding(.horizontal, PanelTheme.pad)
-        .padding(.top, 10)
-        .padding(.bottom, 8)
+        .padding(.top, 6)
+        .padding(.bottom, 6)
     }
 }
 

@@ -118,6 +118,7 @@ final class SessionStore {
             presetMode: preferences.presetMode
         )
     }
+    var isSidebarCollapsed: Bool { preferences.sidebarCollapsed }
     var isTodoFloatingCardCollapsed: Bool { preferences.todoFloatingCardCollapsed }
     var isGlobalPrivacyEnabled: Bool { preferences.isGlobalPrivacyEnabled }
     var privateWorkspacePaths: Set<String> { preferences.privateWorkspacePaths }
@@ -1034,6 +1035,12 @@ final class SessionStore {
     func setArchiveCardCollapsed(_ collapsed: Bool) {
         guard preferences.archiveCardCollapsed != collapsed else { return }
         preferences.archiveCardCollapsed = collapsed
+        repository.savePreferences(preferences)
+    }
+
+    func setSidebarCollapsed(_ collapsed: Bool) {
+        guard preferences.sidebarCollapsed != collapsed else { return }
+        preferences.sidebarCollapsed = collapsed
         repository.savePreferences(preferences)
     }
 

@@ -104,6 +104,7 @@ struct UserPreferences: Codable {
     var collapsedArchiveFolderIds: Set<String> = []
     var defaultCardCollapsed: Bool? = nil
     var archiveCardCollapsed: Bool? = nil
+    var sidebarCollapsed: Bool = false
     var todoFloatingCardCollapsed: Bool = false
     var pomodoroFocusMinutes: Int = 25
     var pomodoroShortBreakMinutes: Int = 5
@@ -123,7 +124,7 @@ struct UserPreferences: Codable {
         case customTitles, pinnedIds, deletedIds, archivedIds, archiveFolders, archiveAssignments
         case customWorkspaces, workspaceOverrides, hiddenWorkspaces, workspacePathAliases
         case collapsedWorkspacePaths, collapsedArchiveFolderIds, defaultCardCollapsed, archiveCardCollapsed
-        case todoFloatingCardCollapsed
+        case sidebarCollapsed, todoFloatingCardCollapsed
         case pomodoroFocusMinutes, pomodoroShortBreakMinutes, pomodoroLongBreakMinutes, pomodoroSoundEnabled
         case isGlobalPrivacyEnabled, privateWorkspacePaths, privateArchiveFolderIds, privateSessionIds
         case sessionModels, mainWindowFrame
@@ -157,6 +158,7 @@ struct UserPreferences: Codable {
         collapsedArchiveFolderIds = c.decodeOrDefault(.collapsedArchiveFolderIds, [])
         defaultCardCollapsed = try? c.decodeIfPresent(Bool.self, forKey: .defaultCardCollapsed)
         archiveCardCollapsed = try? c.decodeIfPresent(Bool.self, forKey: .archiveCardCollapsed)
+        sidebarCollapsed = c.decodeOrDefault(.sidebarCollapsed, false)
         todoFloatingCardCollapsed = c.decodeOrDefault(.todoFloatingCardCollapsed, false)
         pomodoroFocusMinutes = max(1, min(90, c.decodeOrDefault(.pomodoroFocusMinutes, 25)))
         pomodoroShortBreakMinutes = max(1, min(30, c.decodeOrDefault(.pomodoroShortBreakMinutes, 5)))

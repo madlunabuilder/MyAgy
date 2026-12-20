@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SQLite3
 
@@ -132,17 +133,95 @@ func pricingForModel(_ rawModel: String) -> ModelPricing {
     return ModelPricing(displayName: clean, inputPerM: 2.00, cacheReadPerM: 0.20, cacheWritePerM: 2.00, outputPerM: 12.00)
 }
 
+private func trimTrailingDecimalZeros(_ formatted: String) -> String {
+    guard formatted.contains(".") else { return formatted }
+    var s = formatted
+    while s.last == "0" {
+        s.removeLast()
+    }
+    if s.last == "." {
+        s.removeLast()
+    }
+    return s
+}
+
+/// Formats token counts using Chinese unit conventions (万 / 亿).
 func formatCompactTokens(_ n: Int) -> String {
-    if n >= 1_000_000_000 {
-        return String(format: "%.2fB", Double(n) / 1_000_000_000.0)
+    let negative = n < 0
+    let absVal = n.magnitude
+    let prefix = negative ? "-" : ""
+
+    if absVal >= 99_995_000 {
+        let yi = Double(absVal) / 100_000_000.0
+        let raw = String(format: "%.2f", yi)
+        return "\(prefix)\(trimTrailingDecimalZeros(raw))亿"
     }
-    if n >= 1_000_000 {
-        return String(format: "%.2fM", Double(n) / 1_000_000.0)
+    if absVal >= 1_000_000 {
+        let wan = Double(absVal) / 10_000.0
+        let raw = String(format: "%.1f", wan)
+        return "\(prefix)\(trimTrailingDecimalZeros(raw))万"
     }
-    if n >= 1_000 {
-        return String(format: "%.1fK", Double(n) / 1_000.0)
+    if absVal >= 10_000 {
+        let wan = Double(absVal) / 10_000.0
+        let raw = String(format: "%.2f", wan)
+        return "\(prefix)\(trimTrailingDecimalZeros(raw))万"
     }
-    return "\(n)"
+    return formatCommaNumber(n)
+}
+
+/// Converts statusline compact strings such as "64k", "200k", "1.0M" into Chinese 万 / 亿 format.
+func formatChineseTokenString(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return "" }
+    if trimmed.contains("万") || trimmed.contains("亿") {
+        return trimmed
+    }
+
+    let last = trimmed.last
+    let multiplier: Double
+    let numberPart: Substring
+    switch last {
+    case "k", "K":
+        multiplier = 1_000.0
+        numberPart = trimmed.dropLast()
+    case "m", "M":
+        multiplier = 1_000_000.0
+        numberPart = trimmed.dropLast()
+    case "b", "B":
+        multiplier = 1_000_000_000.0
+        numberPart = trimmed.dropLast()
+    default:
+        multiplier = 1.0
+        numberPart = trimmed[...]
+    }
+
+    let cleaned = numberPart.replacingOccurrences(of: ",", with: "")
+    guard let value = Double(cleaned), value.isFinite else {
+        return trimmed
+    }
+    let count = Int(round(value * multiplier))
+    return formatCompactTokens(count)
+}
+
+func formatChineseRate(_ tokPerSec: Double, compact: Bool = false) -> String {
+    if tokPerSec >= 10_000.0 {
+        let countText = formatCompactTokens(Int(round(tokPerSec)))
+        return compact ? "\(countText)/秒" : "\(countText) Token/秒"
+    }
+    if compact {
+        return "\(Int(round(tokPerSec))) 词/秒"
+    }
+    return String(format: "%.1f Token/秒", tokPerSec)
+}
+
+func formatChineseMonthDay(_ mmdd: String) -> String {
+    let parts = mmdd.split(separator: "-")
+    guard parts.count == 2,
+          let m = Int(parts[0]),
+          let d = Int(parts[1]) else {
+        return mmdd
+    }
+    return "\(m)月\(d)日"
 }
 
 func formatCommaNumber(_ n: Int) -> String {
@@ -173,6 +252,10 @@ func formatUSD(_ usd: Double) -> String {
 
 func formatCNY(_ usd: Double) -> String {
     let cny = usd * 7.25
+    if cny >= 10_000.0 {
+        let wan = cny / 10_000.0
+        return "¥\(trimTrailingDecimalZeros(String(format: "%.2f", wan)))万"
+    }
     if cny < 0.01 && cny > 0 {
         return String(format: "¥%.3f", cny)
     }
@@ -501,7 +584,7 @@ private struct TranscriptCacheEntry {
     let size: UInt64
     let modDate: Date
     var parsedOffset: UInt64
-    var lite: [LiteStep]
+    var trailingLite: LiteStep?
     var steps: [ParsedStep]
     var rollup: TranscriptRollup
 }
@@ -626,6 +709,80 @@ final class TokenMetricsStore: ObservableObject {
         }
     }
 
+    /// Lightweight refresh used while the Token Inspector drawer is closed:
+    /// scans ONLY transcript files modified today (`modDate >= startOfToday`) so startup
+    /// and background badge ticks never load historical transcripts into memory.
+    func refreshTodayBadgeOnly(onComplete: (() -> Void)? = nil) {
+        if isRefreshing {
+            if let onComplete {
+                pendingCompletions.append(onComplete)
+            }
+            return
+        }
+        isRefreshing = true
+        let targetSessionId = self.selectedSessionId
+        let targetSessionTitle = self.selectedSessionTitle
+
+        cacheQueue.async { [weak self] in
+            guard let self else { return }
+            let result: (live: [String: Any], todaySnap: TokenSnapshot) = autoreleasepool {
+                let live = readCachedJSONDict(at: self.livePath)
+                let snap = self.computeTodayOnlySnapshot(
+                    live: live,
+                    preferredSessionId: targetSessionId,
+                    preferredSessionTitle: targetSessionTitle
+                )
+                return (live, snap)
+            }
+            malloc_zone_pressure_relief(nil, 0)
+
+            DispatchQueue.main.async {
+                self.snapshotsByScope[.today] = result.todaySnap
+                let nextTodayCost = result.todaySnap.totalCostUSD
+                if self.todayCostUSD != nextTodayCost {
+                    self.todayCostUSD = nextTodayCost
+                }
+                self.applyLiveState(result.live)
+
+                let needsFollowUp = self.pendingRefresh
+                let nextForce = self.pendingForceRefresh
+                if needsFollowUp {
+                    self.pendingRefresh = false
+                    self.pendingForceRefresh = false
+                }
+                self.isRefreshing = false
+
+                if needsFollowUp {
+                    self.refresh(force: nextForce)
+                    onComplete?()
+                } else {
+                    let queued = self.pendingCompletions
+                    self.pendingCompletions.removeAll()
+                    onComplete?()
+                    for cb in queued {
+                        cb()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drops historical transcript rollups and unused snapshots when the Token Inspector closes.
+    func evictInactiveCaches() {
+        snapshotsByScope.removeValue(forKey: .allTime)
+        snapshotsByScope.removeValue(forKey: .currentSession)
+        let startOfToday = Calendar.current.startOfDay(for: Date())
+        cacheQueue.async { [weak self] in
+            guard let self else { return }
+            var kept: [String: TranscriptCacheEntry] = [:]
+            for (path, entry) in self.fileCache where entry.modDate >= startOfToday {
+                kept[path] = entry
+            }
+            self.fileCache = kept
+            malloc_zone_pressure_relief(nil, 0)
+        }
+    }
+
     func refresh(force: Bool, onComplete: (() -> Void)? = nil) {
         if isRefreshing {
             pendingRefresh = true
@@ -644,17 +801,23 @@ final class TokenMetricsStore: ObservableObject {
 
         cacheQueue.async { [weak self] in
             guard let self else { return }
-            if force {
-                invalidateCachedJSONDict(at: self.livePath)
+            let computed: (live: [String: Any], all: [MetricsScope: TokenSnapshot]) = autoreleasepool {
+                if force {
+                    invalidateCachedJSONDict(at: self.livePath)
+                }
+                let live = readCachedJSONDict(at: self.livePath)
+                let all = self.computeAllSnapshots(
+                    live: live,
+                    preferredSessionId: targetSessionId,
+                    preferredSessionTitle: targetSessionTitle
+                )
+                return (live, all)
             }
-            let live = readCachedJSONDict(at: self.livePath)
-            let all = self.computeAllSnapshots(
-                live: live,
-                preferredSessionId: targetSessionId,
-                preferredSessionTitle: targetSessionTitle
-            )
+            malloc_zone_pressure_relief(nil, 0)
 
             DispatchQueue.main.async {
+                let live = computed.live
+                let all = computed.all
                 let epochMatches = (self.selectionEpoch == capturedEpoch)
 
                 if let todaySnap = all[.today] {
@@ -765,17 +928,15 @@ final class TokenMetricsStore: ObservableObject {
         let isHistoricalFile = modDate < startOfToday
         if var cached = fileCache[path], cached.size == fileSize, cached.modDate == modDate {
             if cached.rollup.timeZoneId == timeZoneId {
-                // Evict raw steps once a file ages past today (only if no steps fall in today).
                 let canEvict = isHistoricalFile && (cached.rollup.maxDate == nil || cached.rollup.maxDate! < startOfToday)
-                if canEvict && (!cached.steps.isEmpty || !cached.lite.isEmpty || cached.parsedOffset != 0) {
-                    cached.lite = []
+                if canEvict && (!cached.steps.isEmpty || cached.trailingLite != nil || cached.parsedOffset != 0) {
+                    cached.trailingLite = nil
                     cached.steps = []
                     cached.parsedOffset = 0
                     fileCache[path] = cached
                 }
                 return cached
             }
-            // Timezone changed: rebuild rollup from steps if retained; otherwise fall through to re-parse.
             if !cached.steps.isEmpty || !cached.rollup.hasSteps {
                 cached.rollup = TranscriptRollup.build(from: cached.steps, timeZoneId: timeZoneId)
                 fileCache[path] = cached
@@ -784,39 +945,43 @@ final class TokenMetricsStore: ObservableObject {
         }
 
         let startOffset: UInt64
-        var liteSteps: [LiteStep]
+        var parsed: [ParsedStep]
+        var trailingLite: LiteStep?
         if let cached = fileCache[path],
            cached.parsedOffset > 0,
            fileSize >= cached.parsedOffset,
            fileSize >= cached.size {
             startOffset = cached.parsedOffset
-            liteSteps = cached.lite
+            parsed = cached.steps
+            trailingLite = cached.trailingLite
         } else {
             startOffset = 0
-            liteSteps = []
+            parsed = []
+            trailingLite = nil
         }
 
         var newParsedOffset = startOffset
         if fileSize > startOffset {
             guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
             defer { try? fh.close() }
-            let chunk: Data
             do {
                 try fh.seek(toOffset: startOffset)
-                chunk = (try fh.readToEnd()) ?? Data()
             } catch {
                 return nil
             }
 
-            if let lastNL = chunk.lastIndex(of: 0x0A) {
-                let completeSlice = chunk[chunk.startIndex..<lastNL]
-                newParsedOffset = startOffset + UInt64(lastNL - chunk.startIndex) + 1
+            let readChunkSize = 65_536
+            var carry = Data()
+            var consumedBytes: UInt64 = 0
 
-                for lineSlice in completeSlice.split(separator: 0x0A, omittingEmptySubsequences: true) {
+            func processLine(_ lineSlice: Data.SubSequence) {
+                guard !lineSlice.isEmpty else { return }
+                autoreleasepool {
                     let src = extractTopLevelJSONString(from: lineSlice, keyBytes: sourceKeyBytes) ?? ""
+                    let nextLite: LiteStep
                     if src == "MODEL" {
                         guard let obj = try? JSONSerialization.jsonObject(with: Data(lineSlice)) as? [String: Any] else {
-                            continue
+                            return
                         }
                         let objSrc = (obj["source"] as? String) ?? ""
                         let mod = (obj["model"] as? String) ?? ""
@@ -828,7 +993,7 @@ final class TokenMetricsStore: ObservableObject {
                         let cacheWrite = (obj["cache_creation_input_tokens"] as? NSNumber)?.intValue
                             ?? (obj["cache_write_tokens"] as? NSNumber)?.intValue ?? 0
                         let outTok = (obj["output_tokens"] as? NSNumber)?.intValue ?? 0
-                        liteSteps.append(LiteStep(
+                        nextLite = LiteStep(
                             source: objSrc,
                             model: mod,
                             status: status,
@@ -837,11 +1002,11 @@ final class TokenMetricsStore: ObservableObject {
                             cacheRead: cacheRead,
                             cacheWrite: cacheWrite,
                             output: outTok
-                        ))
+                        )
                     } else {
                         let createdRaw = extractTopLevelJSONString(from: lineSlice, keyBytes: createdAtKeyBytes)
                         let dt = parseISO8601Date(createdRaw)
-                        liteSteps.append(LiteStep(
+                        nextLite = LiteStep(
                             source: src,
                             model: "",
                             status: "",
@@ -850,46 +1015,112 @@ final class TokenMetricsStore: ObservableObject {
                             cacheRead: 0,
                             cacheWrite: 0,
                             output: 0
+                        )
+                    }
+
+                    // Finalize previous trailing MODEL step's speed now that we have its successor line.
+                    if let prev = trailingLite,
+                       prev.source == "MODEL",
+                       !prev.model.isEmpty,
+                       let prevDate = prev.date,
+                       !parsed.isEmpty {
+                        var speed: Double? = nil
+                        if prev.output >= 10, nextLite.source != "USER_EXPLICIT", let nextDate = nextLite.date {
+                            let dt = nextDate.timeIntervalSince(prevDate)
+                            if dt >= 0.2 && dt <= 300.0 {
+                                speed = Double(prev.output) / dt
+                            }
+                        }
+                        let lastIdx = parsed.count - 1
+                        let old = parsed[lastIdx]
+                        parsed[lastIdx] = ParsedStep(
+                            model: old.model,
+                            date: old.date,
+                            inputTokens: old.inputTokens,
+                            cacheReadTokens: old.cacheReadTokens,
+                            cacheWriteTokens: old.cacheWriteTokens,
+                            outputTokens: old.outputTokens,
+                            speedTokS: speed
+                        )
+                    }
+
+                    if nextLite.source == "MODEL", !nextLite.model.isEmpty, let stepDate = nextLite.date {
+                        parsed.append(ParsedStep(
+                            model: nextLite.model,
+                            date: stepDate,
+                            inputTokens: nextLite.input,
+                            cacheReadTokens: nextLite.cacheRead,
+                            cacheWriteTokens: nextLite.cacheWrite,
+                            outputTokens: nextLite.output,
+                            speedTokS: nil
                         ))
                     }
+                    trailingLite = nextLite
                 }
             }
-        }
 
-        var parsed: [ParsedStep] = []
-        parsed.reserveCapacity(liteSteps.count / 2 + 1)
-        for i in 0..<liteSteps.count {
-            let s = liteSteps[i]
-            guard s.source == "MODEL", !s.model.isEmpty else { continue }
-            guard let stepDate = s.date else { continue }
+            while true {
+                let part: Data
+                do {
+                    guard let readData = try fh.read(upToCount: readChunkSize), !readData.isEmpty else {
+                        break
+                    }
+                    part = readData
+                } catch {
+                    return nil
+                }
 
-            var speed: Double? = nil
-            if s.output >= 10 {
-                if i + 1 < liteSteps.count {
-                    let next = liteSteps[i + 1]
-                    if next.source != "USER_EXPLICIT", let nextDate = next.date {
-                        let dt = nextDate.timeIntervalSince(stepDate)
-                        if dt >= 0.2 && dt <= 300.0 {
-                            speed = Double(s.output) / dt
+                if carry.isEmpty {
+                    var lineStart = part.startIndex
+                    while let nl = part[lineStart...].firstIndex(of: 0x0A) {
+                        processLine(part[lineStart..<nl])
+                        consumedBytes += UInt64(nl - lineStart + 1)
+                        lineStart = nl + 1
+                    }
+                    if lineStart < part.endIndex {
+                        carry.append(part[lineStart..<part.endIndex])
+                    }
+                } else {
+                    carry.append(part)
+                    var lineStart = carry.startIndex
+                    while let nl = carry[lineStart...].firstIndex(of: 0x0A) {
+                        processLine(carry[lineStart..<nl])
+                        consumedBytes += UInt64(nl - lineStart + 1)
+                        lineStart = nl + 1
+                    }
+                    if lineStart > carry.startIndex {
+                        if lineStart < carry.endIndex {
+                            carry = Data(carry[lineStart..<carry.endIndex])
+                        } else {
+                            carry.removeAll(keepingCapacity: false)
                         }
                     }
-                } else if s.status == "DONE" {
-                    let dt = modDate.timeIntervalSince(stepDate)
-                    if dt >= 0.2 && dt <= 300.0 {
-                        speed = Double(s.output) / dt
-                    }
                 }
             }
+            newParsedOffset = startOffset + consumedBytes
+        }
 
-            parsed.append(ParsedStep(
-                model: s.model,
-                date: stepDate,
-                inputTokens: s.input,
-                cacheReadTokens: s.cacheRead,
-                cacheWriteTokens: s.cacheWrite,
-                outputTokens: s.output,
+        // Update the very last trailing MODEL step using file modDate when status == DONE.
+        if let last = trailingLite,
+           last.source == "MODEL",
+           !last.model.isEmpty,
+           last.status == "DONE",
+           last.output >= 10,
+           let stepDate = last.date,
+           !parsed.isEmpty {
+            let dt = modDate.timeIntervalSince(stepDate)
+            let speed: Double? = (dt >= 0.2 && dt <= 300.0) ? (Double(last.output) / dt) : nil
+            let lastIdx = parsed.count - 1
+            let old = parsed[lastIdx]
+            parsed[lastIdx] = ParsedStep(
+                model: old.model,
+                date: old.date,
+                inputTokens: old.inputTokens,
+                cacheReadTokens: old.cacheReadTokens,
+                cacheWriteTokens: old.cacheWriteTokens,
+                outputTokens: old.outputTokens,
                 speedTokS: speed
-            ))
+            )
         }
 
         let rollup = TranscriptRollup.build(from: parsed, timeZoneId: timeZoneId)
@@ -898,7 +1129,7 @@ final class TokenMetricsStore: ObservableObject {
             size: fileSize,
             modDate: modDate,
             parsedOffset: shouldEvict ? 0 : newParsedOffset,
-            lite: shouldEvict ? [] : liteSteps,
+            trailingLite: shouldEvict ? nil : trailingLite,
             steps: shouldEvict ? [] : parsed,
             rollup: rollup
         )
@@ -1145,6 +1376,68 @@ final class TokenMetricsStore: ObservableObject {
             snap.sessionTitle = "全部历史会话"
         }
         return snap
+    }
+
+    private func computeTodayOnlySnapshot(
+        live: [String: Any],
+        preferredSessionId: String?,
+        preferredSessionTitle: String?
+    ) -> TokenSnapshot {
+        let now = Date()
+        let liveCid = (live["conversation_id"] as? String) ?? ""
+        let timeZoneId = TimeZone.current.identifier
+        let startOfToday = Calendar.current.startOfDay(for: now)
+        let fm = FileManager.default
+
+        let allFiles = discoverTranscriptFiles()
+        var todayAcc = ScopeAccumulator(snap: makeBaseSnapshot(
+            scope: .today,
+            live: live,
+            liveCid: liveCid,
+            targetCid: liveCid,
+            preferredSessionId: preferredSessionId,
+            preferredSessionTitle: preferredSessionTitle
+        ))
+
+        for (cid, path) in allFiles {
+            guard let attrs = try? fm.attributesOfItem(atPath: path),
+                  let modDate = attrs[.modificationDate] as? Date,
+                  modDate >= startOfToday else {
+                continue
+            }
+            guard let entry = parseTranscriptEntry(
+                convId: cid,
+                path: path,
+                timeZoneId: timeZoneId,
+                startOfToday: startOfToday
+            ) else {
+                continue
+            }
+            let rollup = entry.rollup
+            guard rollup.hasSteps, let maxDate = rollup.maxDate, maxDate >= startOfToday else {
+                continue
+            }
+            if let minDate = rollup.minDate, minDate >= startOfToday {
+                todayAcc.mergeRollup(rollup, cid: cid, targetCid: liveCid, trackDays: false)
+            } else {
+                var matchedToday = false
+                for step in entry.steps where step.date >= startOfToday {
+                    matchedToday = true
+                    todayAcc.addStep(step, cid: cid, targetCid: liveCid)
+                }
+                if matchedToday {
+                    todayAcc.activeConvIds.insert(cid)
+                }
+            }
+        }
+
+        return todayAcc.finalize(
+            live: live,
+            liveCid: liveCid,
+            targetCid: liveCid,
+            now: now,
+            includeDailySeries: false
+        )
     }
 
     private func computeAllSnapshots(

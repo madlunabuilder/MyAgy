@@ -103,31 +103,33 @@ enum AccountService {
     ) -> String? {
         if let regex = authRegex {
             for path in logCandidatePaths {
-                guard let text = readLogSample(atPath: path) else { continue }
-                let nsText = text as NSString
-                let matches = regex.matches(in: text, options: [], range: NSRange(location: 0, length: nsText.length))
-                guard let lastMatch = matches.last else { continue }
+                let matched: String? = autoreleasepool {
+                    guard let text = readLogSample(atPath: path) else { return nil }
+                    let nsText = text as NSString
+                    let matches = regex.matches(in: text, options: [], range: NSRange(location: 0, length: nsText.length))
+                    guard let lastMatch = matches.last else { return nil }
 
-                let logoutRange = lastMatch.range(at: 3)
-                if logoutRange.location != NSNotFound {
-                    return "未登录"
-                }
-                let r1 = lastMatch.range(at: 1)
-                let r2 = lastMatch.range(at: 2)
-                let emailRaw: String
-                if r1.location != NSNotFound {
-                    emailRaw = nsText.substring(with: r1)
-                } else if r2.location != NSNotFound {
-                    emailRaw = nsText.substring(with: r2)
-                } else {
-                    emailRaw = ""
-                }
-                let trimmed = emailRaw.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    let prefix = trimmed.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? trimmed
-                    if !prefix.isEmpty {
-                        return prefix
+                    let logoutRange = lastMatch.range(at: 3)
+                    if logoutRange.location != NSNotFound {
+                        return "未登录"
                     }
+                    let r1 = lastMatch.range(at: 1)
+                    let r2 = lastMatch.range(at: 2)
+                    let emailRaw: String
+                    if r1.location != NSNotFound {
+                        emailRaw = nsText.substring(with: r1)
+                    } else if r2.location != NSNotFound {
+                        emailRaw = nsText.substring(with: r2)
+                    } else {
+                        emailRaw = ""
+                    }
+                    let trimmed = emailRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return nil }
+                    let prefix = trimmed.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? trimmed
+                    return prefix.isEmpty ? nil : prefix
+                }
+                if let matched {
+                    return matched
                 }
             }
         }

@@ -45,15 +45,17 @@ private struct CompactSpeedometerCardView: View {
     }
 
     private var avgText: String {
-        snap.avgTokS.map { "\(String(format: "%.1f", $0)) tok/s" } ?? "-- tok/s"
+        snap.avgTokS.map { formatChineseRate($0) } ?? "-- Token/秒"
     }
 
     private var peakText: String {
-        snap.peakTokS.map { "\(String(format: "%.1f", $0)) tok/s" } ?? "-- tok/s"
+        snap.peakTokS.map { formatChineseRate($0) } ?? "-- Token/秒"
     }
 
     private var contextLabelText: String {
-        "\(snap.contextUsedFmt) / \(snap.contextSizeFmt) · \(String(format: "%.1f", snap.contextUsedPct))%"
+        let used = formatChineseTokenString(snap.contextUsedFmt)
+        let size = formatChineseTokenString(snap.contextSizeFmt)
+        return "\(used) / \(size) · \(String(format: "%.1f", snap.contextUsedPct))%"
     }
 
     @ViewBuilder
@@ -105,7 +107,7 @@ private struct CompactSpeedometerCardView: View {
 
     private func gaugeView(curProg: Double, avgProg: Double, peakProg: Double) -> some View {
         let curText: String = snap.currentTokS.map { "\(Int(round($0)))" } ?? "--"
-        let maxText = "\(Int(maxScale))"
+        let maxText = formatCompactTokens(Int(maxScale))
         let trimEnd: CGFloat = CGFloat((240.0 / 360.0) * curProg)
         let needleDeg: Double = 150.0 + curProg * 240.0
         let gaugeSize: CGFloat = 118
@@ -162,8 +164,8 @@ private struct CompactSpeedometerCardView: View {
                     .monospacedDigit()
                     .foregroundColor(PanelTheme.text)
                     .contentTransition(.numericText())
-                Text("tok/s")
-                    .font(PanelTheme.sys(size: 9.5, weight: .medium, design: .monospaced))
+                Text("Token/秒")
+                    .font(PanelTheme.sys(size: 9.0, weight: .medium, design: .monospaced))
                     .foregroundColor(PanelTheme.text2)
             }
             .offset(y: 33)
@@ -323,13 +325,13 @@ private struct DailyTokenBarChartView: View {
                 .foregroundColor(PanelTheme.text)
             Spacer()
             if let pt = hoveredPoint {
-                Text("\(pt.dateLabel) · \(formatCompactTokens(pt.totalTokens)) · \(formatUSD(pt.costUSD))")
+                Text("\(formatChineseMonthDay(pt.dateLabel)) · \(formatCompactTokens(pt.totalTokens)) · \(formatCNY(pt.costUSD))")
                     .font(PanelTheme.sys(size: 10.5, weight: .medium, design: .monospaced))
                     .monospacedDigit()
                     .foregroundColor(PanelTheme.accent)
                     .lineLimit(1)
             } else if let pk = peakPoint, pk.totalTokens > 0 {
-                Text("近 \(points.count) 日峰值 \(pk.dateLabel) · \(formatCompactTokens(pk.totalTokens))")
+                Text("近 \(points.count) 日峰值 \(formatChineseMonthDay(pk.dateLabel)) · \(formatCompactTokens(pk.totalTokens))")
                     .font(PanelTheme.sys(size: 10.5, design: .monospaced))
                     .monospacedDigit()
                     .foregroundColor(PanelTheme.text2)
@@ -502,17 +504,17 @@ private struct UnifiedPricingCardView: View {
 
     private var headerRow: some View {
         HStack(spacing: 5) {
-            Text("官方刊例价折算")
+            Text("预估费用（人民币）")
                 .font(PanelTheme.sys(size: 11.5, weight: .medium))
                 .foregroundColor(PanelTheme.text2)
             Image(systemName: "info.circle")
                 .font(PanelTheme.sys(size: 10.5))
                 .foregroundColor(PanelTheme.text4)
-                .help("按 2026 官方公开 API 输入 / 缓存读取 / 输出刊例价估算折算")
+                .help("按 2026 官方公开 API 输入 / 缓存读取 / 输出刊例价及参考汇率折算为人民币")
             Spacer()
             if snap.savedByCacheUSD > 0 {
                 HStack(spacing: 5) {
-                    Text("缓存节省 \(formatUSD(snap.savedByCacheUSD))")
+                    Text("缓存节省 \(formatCNY(snap.savedByCacheUSD))")
                         .font(PanelTheme.sys(size: 10.5, design: .monospaced))
                         .monospacedDigit()
                         .foregroundColor(PanelTheme.text2)
@@ -529,13 +531,13 @@ private struct UnifiedPricingCardView: View {
 
     private var costSummaryRow: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(formatUSD(snap.totalCostUSD))
+            Text(formatCNY(snap.totalCostUSD))
                 .font(PanelTheme.sys(size: 22, weight: .semibold, design: .rounded))
                 .monospacedDigit()
                 .foregroundColor(PanelTheme.text)
                 .contentTransition(.numericText())
 
-            Text("≈ \(formatCNY(snap.totalCostUSD))")
+            Text("≈ \(formatUSD(snap.totalCostUSD))")
                 .font(PanelTheme.sys(size: 11, weight: .medium, design: .monospaced))
                 .monospacedDigit()
                 .foregroundColor(PanelTheme.text2)
@@ -550,7 +552,7 @@ private struct UnifiedPricingCardView: View {
 
     private var breakdownList: some View {
         let dotSize: CGFloat = 6
-        let costColW: CGFloat = 58
+        let costColW: CGFloat = 66
         let rowH: CGFloat = 20
         return VStack(spacing: 4) {
             ForEach(Array(snap.modelBreakdown.prefix(maxListRows).enumerated()), id: \.element.id) { idx, item in
@@ -567,7 +569,7 @@ private struct UnifiedPricingCardView: View {
                         .font(PanelTheme.sys(size: 10.5, design: .monospaced))
                         .monospacedDigit()
                         .foregroundColor(PanelTheme.text4)
-                    Text(formatUSD(item.costUSD))
+                    Text(formatCNY(item.costUSD))
                         .font(PanelTheme.sys(size: 11.5, weight: .medium, design: .monospaced))
                         .monospacedDigit()
                         .foregroundColor(PanelTheme.text)
@@ -666,21 +668,21 @@ struct TokenInspectorView: View {
         return LazyVGrid(columns: columns, spacing: gridSpacing) {
             UnifiedMetricTileView(
                 icon: "arrow.down",
-                title: "新输入 (Input)",
+                title: "新输入",
                 value: formatCompactTokens(snap.inputTokens),
                 subtitle: formatCommaNumber(snap.inputTokens),
                 tileHeight: tileH
             )
             UnifiedMetricTileView(
                 icon: "arrow.up",
-                title: "模型输出 (Output)",
+                title: "模型输出",
                 value: formatCompactTokens(snap.outputTokens),
                 subtitle: formatCommaNumber(snap.outputTokens),
                 tileHeight: tileH
             )
             UnifiedMetricTileView(
                 icon: "bolt",
-                title: "缓存命中 (Cache)",
+                title: "缓存命中",
                 value: formatCompactTokens(snap.cacheReadTokens),
                 subtitle: formatCommaNumber(snap.cacheReadTokens),
                 badgeText: String(format: "命中 %.1f%%", snap.cacheHitRatePct),
@@ -688,7 +690,7 @@ struct TokenInspectorView: View {
             )
             UnifiedMetricTileView(
                 icon: "sum",
-                title: "总计吞吐 (Total)",
+                title: "总计用量",
                 value: formatCompactTokens(snap.totalTokens),
                 subtitle: formatCommaNumber(snap.totalTokens),
                 isAccentValue: true,
@@ -700,7 +702,7 @@ struct TokenInspectorView: View {
     var body: some View {
         VStack(spacing: 0) {
             InspectorHeaderBar(
-                title: "Token 仪表盘",
+                title: "用量统计",
                 subtitle: headerSubtitle,
                 onClose: onClose
             ) {

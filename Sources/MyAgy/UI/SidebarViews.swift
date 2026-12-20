@@ -57,6 +57,7 @@ final class FramedCardView: NSView {
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
         layer?.cornerRadius = 8
+        layer?.cornerCurve = .continuous
         layer?.borderWidth = 1
         layer?.masksToBounds = true
     }
@@ -191,7 +192,7 @@ final class AccountAvatarView: HoverClickableView {
         layer?.masksToBounds = true
 
         initialLabel.translatesAutoresizingMaskIntoConstraints = false
-        initialLabel.font = AppFonts.ui(12, weight: .bold)
+        initialLabel.font = AppFonts.ui(12, weight: .semibold)
         initialLabel.alignment = .center
         initialLabel.textColor = .white
         addSubview(initialLabel)
@@ -214,7 +215,7 @@ final class AccountAvatarView: HoverClickableView {
 
     func applyTheme(_ theme: AppTheme) {
         self.theme = theme
-        initialLabel.font = AppFonts.ui(12, weight: .bold)
+        initialLabel.font = AppFonts.ui(12, weight: .semibold)
         initialLabel.textColor = .white
         needsDisplay = true
     }
@@ -347,7 +348,7 @@ final class AccountPrivacyToggleButton: HoverClickableView {
         iconView.imageScaling = .scaleProportionallyDown
 
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
-        statusLabel.font = AppFonts.ui(10.5, weight: .medium)
+        statusLabel.font = AppFonts.ui(11, weight: .regular)
         statusLabel.lineBreakMode = .byClipping
         statusLabel.isHidden = true
 
@@ -387,7 +388,7 @@ final class AccountPrivacyToggleButton: HoverClickableView {
     }
 
     func applyFont() {
-        statusLabel.font = AppFonts.ui(10.5, weight: .medium)
+        statusLabel.font = AppFonts.ui(11, weight: .regular)
     }
 
     func configure(isPrivacyMode: Bool, theme: AppTheme) {
@@ -451,7 +452,7 @@ final class SidebarNavButtonView: HoverClickableView {
 
         badgeLabel.translatesAutoresizingMaskIntoConstraints = false
         badgeLabel.stringValue = badge
-        badgeLabel.font = AppFonts.uiMonoDigit(11, weight: .medium)
+        badgeLabel.font = AppFonts.uiMonoDigit(11, weight: .regular)
         badgeLabel.alignment = .right
         badgeLabel.lineBreakMode = .byTruncatingTail
 
@@ -505,7 +506,7 @@ final class SidebarNavButtonView: HoverClickableView {
         self.theme = theme
         self.isActive = isActive
         titleLabel.font = AppFonts.ui(12.5, weight: .medium)
-        badgeLabel.font = AppFonts.uiMonoDigit(11, weight: .medium)
+        badgeLabel.font = AppFonts.uiMonoDigit(11, weight: .regular)
         refreshColors()
     }
 
@@ -558,7 +559,7 @@ final class WorkspaceGroupCellView: NSTableCellView {
         folderLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         countLabel.translatesAutoresizingMaskIntoConstraints = false
-        countLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
+        countLabel.font = AppFonts.uiMonoDigit(11, weight: .regular)
         countLabel.setContentHuggingPriority(.required, for: .horizontal)
         countLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
@@ -593,7 +594,7 @@ final class WorkspaceGroupCellView: NSTableCellView {
         self.workspacePath = group.path
         self.onAddSession = onAdd
         folderLabel.font = AppFonts.ui(12, weight: .semibold)
-        countLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
+        countLabel.font = AppFonts.uiMonoDigit(11, weight: .regular)
         folderLabel.stringValue = isPrivate ? "📁 \(SessionStore.privacyMask)" : "📁 \(group.name)"
         folderLabel.textColor = theme.primaryText
         folderLabel.toolTip = isPrivate ? SessionStore.privacyMask : group.displayPath
@@ -630,7 +631,7 @@ final class ArchiveFolderCellView: NSTableCellView {
         folderLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         countLabel.translatesAutoresizingMaskIntoConstraints = false
-        countLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
+        countLabel.font = AppFonts.uiMonoDigit(11, weight: .regular)
         countLabel.setContentHuggingPriority(.required, for: .horizontal)
         countLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
@@ -649,7 +650,7 @@ final class ArchiveFolderCellView: NSTableCellView {
 
     func configure(group: ArchiveFolderGroup, theme: AppTheme, isPrivate: Bool) {
         folderLabel.font = AppFonts.ui(12, weight: .semibold)
-        countLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
+        countLabel.font = AppFonts.uiMonoDigit(11, weight: .regular)
         folderLabel.stringValue = isPrivate ? "🗂 \(SessionStore.privacyMask)" : "🗂 \(group.folder.name)"
         folderLabel.textColor = theme.primaryText
         folderLabel.toolTip = isPrivate ? SessionStore.privacyMask : group.folder.name
@@ -905,7 +906,7 @@ final class SessionItemCellView: NSTableCellView {
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         sourceTagLabel.translatesAutoresizingMaskIntoConstraints = false
-        sourceTagLabel.font = AppFonts.ui(10, weight: .regular)
+        sourceTagLabel.font = AppFonts.ui(11, weight: .regular)
         sourceTagLabel.alignment = .right
         sourceTagLabel.lineBreakMode = .byTruncatingTail
         sourceTagLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
@@ -913,7 +914,7 @@ final class SessionItemCellView: NSTableCellView {
         sourceTagLabel.isHidden = true
 
         timeLabel.translatesAutoresizingMaskIntoConstraints = false
-        timeLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
+        timeLabel.font = AppFonts.uiMonoDigit(11, weight: .regular)
         timeLabel.alignment = .right
         timeLabel.setContentHuggingPriority(.required, for: .horizontal)
         timeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -965,8 +966,8 @@ final class SessionItemCellView: NSTableCellView {
         if lastFontKey != fontKey {
             lastFontKey = fontKey
             titleLabel.font = AppFonts.ui(12.5, weight: .medium)
-            sourceTagLabel.font = AppFonts.ui(10, weight: .regular)
-            timeLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
+            sourceTagLabel.font = AppFonts.ui(11, weight: .regular)
+            timeLabel.font = AppFonts.uiMonoDigit(11, weight: .regular)
         }
 
         if lastThemeId != theme.id {

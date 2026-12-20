@@ -41,6 +41,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainWindowController?.openToolboxSettings(sender)
     }
 
+    @objc func toggleSidebar(_ sender: Any?) {
+        mainWindowController?.toggleSidebar(sender)
+    }
+
     @objc func toggleTokensInspector(_ sender: Any?) {
         mainWindowController?.toggleTokensInspector(sender)
     }
@@ -85,7 +89,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         sessionMenu.addItem(hibernateItem)
 
         sessionMenu.addItem(NSMenuItem.separator())
-        sessionMenu.addItem(withTitle: "切换侧边栏", action: #selector(MainWindowController.toggleSidebar(_:)), keyEquivalent: "b")
+        let sidebarItem = NSMenuItem(title: "切换侧边栏", action: #selector(AppDelegate.toggleSidebar(_:)), keyEquivalent: "b")
+        sidebarItem.target = self
+        sessionMenu.addItem(sidebarItem)
         let tokensItem = NSMenuItem(title: "统计", action: #selector(AppDelegate.toggleTokensInspector(_:)), keyEquivalent: "k")
         tokensItem.target = self
         sessionMenu.addItem(tokensItem)

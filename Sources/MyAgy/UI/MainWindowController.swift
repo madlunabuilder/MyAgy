@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftTerm
 
 final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarViewControllerDelegate, TerminalWorkspaceViewControllerDelegate {
@@ -8,6 +9,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
     private let toolboxContainer: ToolboxContainer
 
     private let splitViewController = NSSplitViewController()
+    private let mainSplitView = MainCanvasSplitView()
     private let containerController: MainContainerViewController
     private let sidebarController = SidebarViewController()
     private let workspaceController = TerminalWorkspaceViewController()
@@ -18,11 +20,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
 
     private var sidebarItem: NSSplitViewItem!
     private var inspectorItem: NSSplitViewItem!
+    private var sidebarCollapseObserver: NSKeyValueObservation?
     private var inspectorCollapseObserver: NSKeyValueObservation?
 
     private var activeInspectorTab: RightInspectorTab? = nil
+    private var isSplitModeEnabled: Bool = false
+    private var activePane: WorkspacePaneSlot = .primary
+    private var primarySessionId: String? = nil
+    private var secondarySessionId: String? = nil
+    private var sidebarWasVisibleBeforeSplit: Bool = false
+    private var suppressSidebarCollapsePersistence: Bool = false
     private var explicitlyHibernatedIds: Set<String> = []
     private var refreshTimer: Timer?
+    private var windowFrameSaveWorkItem: DispatchWorkItem?
     private var pollTickCount: Int = 0
     private var lastSidebarSignature: String = ""
 
@@ -71,24 +81,31 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         window.titleVisibility = .hidden
         window.minSize = NSSize(width: 820, height: 520)
         window.appearance = NSAppearance(named: initialTheme.isDark ? .darkAqua : .aqua)
-        window.backgroundColor = initialTheme.terminalBackground
+        window.backgroundColor = initialTheme.sidebarBackground
 
         super.init(window: window)
 
         sidebarController.delegate = self
         workspaceController.delegate = self
 
+        mainSplitView.isVertical = true
+        mainSplitView.dividerStyle = .thin
+        mainSplitView.applyTheme(initialTheme)
+        splitViewController.splitView = mainSplitView
+
         sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarController)
         sidebarItem.minimumThickness = 250
         sidebarItem.maximumThickness = 360
         sidebarItem.canCollapse = true
+        sidebarItem.collapseBehavior = .preferResizingSiblingsWithFixedSplitView
+        sidebarItem.isCollapsed = sessionStore.isSidebarCollapsed
 
         let workspaceItem = NSSplitViewItem(viewController: workspaceController)
         workspaceItem.minimumThickness = 380
 
         inspectorItem = NSSplitViewItem(viewController: inspectorController)
-        inspectorItem.minimumThickness = 448
-        inspectorItem.maximumThickness = 480
+        inspectorItem.minimumThickness = 468
+        inspectorItem.maximumThickness = 500
         inspectorItem.canCollapse = true
         inspectorItem.isCollapsed = true
 
@@ -110,11 +127,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         )
 
         wireCallbacks()
+        workspaceController.setSidebarCollapsed(sidebarItem.isCollapsed)
+        workspaceController.setInspectorVisible(!inspectorItem.isCollapsed)
+        sidebarController.setWindowVisible(isWindowVisible && !sidebarItem.isCollapsed)
         syncInspectorStateFromStore()
         applyCurrentAppearance()
         syncMetricsSessionTitle(applyImmediately: false)
         refreshAllUI(wakeSelectedIfNeeded: false)
-        refreshTokenMetrics(force: true)
+        refreshTodayTokenBadge()
         refreshAccount()
         startPollingTimer()
     }
@@ -125,6 +145,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
     }
 
     deinit {
+        windowFrameSaveWorkItem?.cancel()
+        sidebarCollapseObserver?.invalidate()
         inspectorCollapseObserver?.invalidate()
         stopPollingTimer()
     }
@@ -134,8 +156,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
     }
 
     func prepareForTermination() {
+        windowFrameSaveWorkItem?.cancel()
+        windowFrameSaveWorkItem = nil
         persistCurrentWindowFrameIfAppropriate(allowClosing: true)
         isTerminating = true
+        sidebarCollapseObserver?.invalidate()
+        sidebarCollapseObserver = nil
         inspectorCollapseObserver?.invalidate()
         inspectorCollapseObserver = nil
         stopPollingTimer()
@@ -216,15 +242,29 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         )
     }
 
+    private func scheduleDebouncedWindowFrameSave() {
+        guard !isApplyingInitialWindowFrame, !isTerminating else { return }
+        windowFrameSaveWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.windowFrameSaveWorkItem = nil
+            self.persistCurrentWindowFrameIfAppropriate()
+        }
+        windowFrameSaveWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+    }
+
     func windowDidResize(_ notification: Notification) {
-        persistCurrentWindowFrameIfAppropriate()
+        scheduleDebouncedWindowFrameSave()
     }
 
     func windowDidMove(_ notification: Notification) {
-        persistCurrentWindowFrameIfAppropriate()
+        scheduleDebouncedWindowFrameSave()
     }
 
     func windowWillClose(_ notification: Notification) {
+        windowFrameSaveWorkItem?.cancel()
+        windowFrameSaveWorkItem = nil
         persistCurrentWindowFrameIfAppropriate(allowClosing: true)
         settingsController.closeSettings()
     }
@@ -252,12 +292,195 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
 
     @objc func refreshDataNow(_ sender: Any?) {
         reloadFromCLIAsync(force: true)
-        refreshTokenMetrics(force: true)
+        if activeInspectorTab == .tokens {
+            refreshTokenMetrics(force: true)
+        } else {
+            refreshTodayTokenBadge()
+        }
         refreshAccount(forceCLIVersion: true)
     }
 
     @objc func toggleSidebar(_ sender: Any?) {
-        splitViewController.toggleSidebar(sender)
+        setSidebarCollapsed(!sidebarItem.isCollapsed, animated: true, persistPreference: true)
+    }
+
+    private func setSidebarCollapsed(_ targetCollapsed: Bool, animated: Bool, persistPreference: Bool) {
+        if !persistPreference {
+            suppressSidebarCollapsePersistence = true
+        }
+        if animated {
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.22
+                context.allowsImplicitAnimation = true
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                sidebarItem.animator().isCollapsed = targetCollapsed
+            }, completionHandler: { [weak self] in
+                guard let self, !self.isTerminating else { return }
+                self.handleSidebarCollapseStateChanged(
+                    self.sidebarItem.isCollapsed,
+                    syncTerminalLayout: true,
+                    persistPreference: persistPreference
+                )
+                if !persistPreference {
+                    self.suppressSidebarCollapsePersistence = false
+                }
+            })
+        } else {
+            sidebarItem.isCollapsed = targetCollapsed
+            handleSidebarCollapseStateChanged(
+                targetCollapsed,
+                syncTerminalLayout: true,
+                persistPreference: persistPreference
+            )
+            if !persistPreference {
+                DispatchQueue.main.async { [weak self] in
+                    self?.suppressSidebarCollapsePersistence = false
+                }
+            }
+            return
+        }
+        handleSidebarCollapseStateChanged(
+            targetCollapsed,
+            syncTerminalLayout: false,
+            persistPreference: persistPreference
+        )
+    }
+
+    private func handleSidebarCollapseStateChanged(
+        _ collapsed: Bool,
+        syncTerminalLayout: Bool,
+        persistPreference: Bool = true
+    ) {
+        workspaceController.setSidebarCollapsed(collapsed)
+        if persistPreference && !suppressSidebarCollapsePersistence {
+            sessionStore.setSidebarCollapsed(collapsed)
+        }
+        sidebarController.setWindowVisible(isWindowVisible && !collapsed)
+        if syncTerminalLayout {
+            workspaceController.refreshActiveTerminalLayout()
+            let containerW = workspaceController.currentTerminalContainerWidth
+            if containerW >= 160 && abs(settingsState.mainTerminalContainerWidth - containerW) >= 1.0 {
+                settingsState.mainTerminalContainerWidth = containerW
+            }
+            if window?.isKeyWindow == true {
+                workspaceController.focusActiveTerminal(from: terminalManager.allMountedTerminalViews())
+            }
+        }
+    }
+
+    // MARK: - Split Mode
+
+    private func sessionId(for slot: WorkspacePaneSlot) -> String? {
+        switch slot {
+        case .primary: return primarySessionId
+        case .secondary: return secondarySessionId
+        }
+    }
+
+    private func setSessionId(_ id: String?, for slot: WorkspacePaneSlot) {
+        switch slot {
+        case .primary: primarySessionId = id
+        case .secondary: secondarySessionId = id
+        }
+    }
+
+    private func syncSelectedSessionWithActivePane(notifySidebar: Bool) {
+        let resolved: String? = isSplitModeEnabled
+            ? (sessionId(for: activePane) ?? primarySessionId)
+            : primarySessionId
+        sessionStore.selectSession(id: resolved, notify: false)
+        if notifySidebar {
+            sidebarController.selectSessionIfNeeded(resolved)
+        }
+        if let resolved, let item = sessionStore.session(withId: resolved) {
+            metricsStore.selectedSessionId = item.agyConversationId ?? item.id
+            metricsStore.updateDisplayedSessionTitle(effectiveMetricsTitle(for: item))
+        }
+    }
+
+    private func enterSplitMode() {
+        guard !isSplitModeEnabled else { return }
+        if primarySessionId == nil {
+            primarySessionId = sessionStore.selectedSessionId
+        }
+        sidebarWasVisibleBeforeSplit = !sidebarItem.isCollapsed
+
+        // Strategy A: adopt another already-running non-private session at 0 cost; otherwise open Quick Launcher.
+        secondarySessionId = SplitSessionSelectionPolicy.defaultSecondarySessionId(
+            excluding: primarySessionId,
+            allSessions: sessionStore.allSessions,
+            runningSessionIds: Set(terminalManager.runningSessionIds()),
+            privacyState: sessionStore.privacyState,
+            activityProvider: { [weak self] id in
+                self?.activity(for: id) ?? .hibernated
+            }
+        )
+
+        isSplitModeEnabled = true
+        activePane = .secondary
+
+        ensureWindowWidthForSplitMode()
+        if !sidebarItem.isCollapsed {
+            setSidebarCollapsed(true, animated: true, persistPreference: false)
+        }
+
+        workspaceController.setSplitMode(true, activePane: activePane)
+        syncSelectedSessionWithActivePane(notifySidebar: true)
+        refreshWorkspace(wakeSelectedIfNeeded: false)
+    }
+
+    private func exitSplitMode(keepPane: WorkspacePaneSlot) {
+        guard isSplitModeEnabled else { return }
+        let keptId: String?
+        switch keepPane {
+        case .primary:
+            keptId = primarySessionId
+        case .secondary:
+            keptId = secondarySessionId ?? primarySessionId
+        }
+
+        primarySessionId = keptId
+        secondarySessionId = nil
+        isSplitModeEnabled = false
+        activePane = .primary
+
+        workspaceController.setSplitMode(false, activePane: .primary)
+
+        let restoreCollapsed = !sidebarWasVisibleBeforeSplit
+        sidebarWasVisibleBeforeSplit = false
+        if sidebarItem.isCollapsed != restoreCollapsed {
+            setSidebarCollapsed(restoreCollapsed, animated: true, persistPreference: false)
+        }
+
+        syncSelectedSessionWithActivePane(notifySidebar: true)
+        refreshWorkspace(wakeSelectedIfNeeded: false)
+    }
+
+    private func swapSplitPanes() {
+        guard isSplitModeEnabled else { return }
+        let oldPrimary = primarySessionId
+        primarySessionId = secondarySessionId
+        secondarySessionId = oldPrimary
+        activePane = (activePane == .primary) ? .secondary : .primary
+        workspaceController.setActivePane(activePane)
+        syncSelectedSessionWithActivePane(notifySidebar: true)
+        refreshWorkspace(wakeSelectedIfNeeded: false)
+    }
+
+    private func ensureWindowWidthForSplitMode() {
+        guard let window else { return }
+        let minSplitWindowWidth: CGFloat = 940
+        guard window.frame.width < minSplitWindowWidth else { return }
+        let screenFrame = (window.screen ?? NSScreen.main)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let targetWidth = min(min(1120, screenFrame.width), max(window.frame.width, minSplitWindowWidth))
+        guard targetWidth > window.frame.width + 2 else { return }
+        var frame = window.frame
+        frame.size.width = targetWidth
+        if frame.maxX > screenFrame.maxX {
+            frame.origin.x = max(screenFrame.minX, screenFrame.maxX - targetWidth)
+        }
+        window.setFrame(frame, display: true, animate: true)
     }
 
     @objc func toggleTokensInspector(_ sender: Any?) {
@@ -284,7 +507,33 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
     // MARK: - SidebarViewControllerDelegate
 
     func sidebarDidSelectSession(_ id: String) {
+        if isSplitModeEnabled {
+            let otherSlot: WorkspacePaneSlot = (activePane == .primary) ? .secondary : .primary
+            if sessionId(for: otherSlot) == id {
+                activePane = otherSlot
+                workspaceController.setActivePane(otherSlot)
+                syncSelectedSessionWithActivePane(notifySidebar: false)
+                _ = workspaceController.focusTerminal(for: otherSlot)
+                syncMetricsSessionTitle(applyImmediately: true)
+                syncToolboxWorkspaceContext()
+                refreshFloatingTodos()
+                if activeInspectorTab == .tokens {
+                    refreshTokenMetrics(force: true)
+                }
+                return
+            }
+            explicitlyHibernatedIds.remove(id)
+            setSessionId(id, for: activePane)
+            syncSelectedSessionWithActivePane(notifySidebar: false)
+            refreshWorkspace(wakeSelectedIfNeeded: true)
+            if activeInspectorTab == .tokens {
+                refreshTokenMetrics(force: true)
+            }
+            return
+        }
+
         explicitlyHibernatedIds.remove(id)
+        primarySessionId = id
         sessionStore.selectSession(id: id, notify: false)
         if let item = sessionStore.session(withId: id) {
             metricsStore.selectedSessionId = item.agyConversationId ?? item.id
@@ -297,8 +546,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
     }
 
     func sidebarDidRequestNewSession(workspacePath: String?) {
+        let targetSlot: WorkspacePaneSlot = isSplitModeEnabled ? activePane : .primary
+        createNewSession(in: targetSlot, workspacePath: workspacePath)
+    }
+
+    private func createNewSession(in slot: WorkspacePaneSlot, workspacePath: String?) {
         let created = sessionStore.createNewAgySession(workspacePath: workspacePath)
         explicitlyHibernatedIds.remove(created.id)
+        setSessionId(created.id, for: slot)
+        if isSplitModeEnabled {
+            activePane = slot
+            workspaceController.setActivePane(slot)
+        }
         metricsStore.selectedSessionId = created.id
         metricsStore.updateDisplayedSessionTitle(effectiveMetricsTitle(for: created))
         if let workspacePath {
@@ -685,7 +944,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
 
     func sidebarDidRequestRefreshSessions() {
         reloadFromCLIAsync(force: true)
-        refreshTokenMetrics(force: true)
+        if activeInspectorTab == .tokens {
+            refreshTokenMetrics(force: true)
+        } else {
+            refreshTodayTokenBadge()
+        }
         refreshAccount(forceCLIVersion: true)
     }
 
@@ -744,17 +1007,80 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
 
     // MARK: - TerminalWorkspaceViewControllerDelegate
 
-    func workspaceDidRequestToggleHibernateCurrentSession() {
-        guard let id = sessionStore.selectedSessionId else { return }
-        if terminalManager.runtimeState(for: id) == .running {
-            hibernateSession(id: id)
+    func workspaceDidRequestToggleSidebar() {
+        toggleSidebar(nil)
+    }
+
+    func workspaceDidRequestToggleSplitMode() {
+        if isSplitModeEnabled {
+            exitSplitMode(keepPane: activePane)
         } else {
-            wakeSession(id: id)
+            enterSplitMode()
         }
     }
 
-    func workspaceDidRequestNewSession() {
-        sidebarDidRequestNewSession(workspacePath: nil)
+    func workspaceDidRequestCloseSecondaryPane() {
+        exitSplitMode(keepPane: .primary)
+    }
+
+    func workspaceDidRequestSwapSplitPanes() {
+        swapSplitPanes()
+    }
+
+    func workspaceDidFocusPane(_ slot: WorkspacePaneSlot) {
+        guard isSplitModeEnabled, activePane != slot else { return }
+        activePane = slot
+        workspaceController.setActivePane(slot)
+        syncSelectedSessionWithActivePane(notifySidebar: true)
+        syncMetricsSessionTitle(applyImmediately: true)
+        syncToolboxWorkspaceContext()
+        refreshFloatingTodos()
+        if activeInspectorTab == .tokens {
+            refreshTokenMetrics(force: true)
+        }
+    }
+
+    func workspaceDidRequestToggleHibernateSession(in slot: WorkspacePaneSlot) {
+        let targetSlot: WorkspacePaneSlot = isSplitModeEnabled ? slot : .primary
+        guard let id = sessionId(for: targetSlot) ?? (targetSlot == .primary ? sessionStore.selectedSessionId : nil) else {
+            return
+        }
+        if isSplitModeEnabled && activePane != targetSlot {
+            activePane = targetSlot
+            workspaceController.setActivePane(targetSlot)
+            syncSelectedSessionWithActivePane(notifySidebar: true)
+        }
+        if terminalManager.runtimeState(for: id) == .running {
+            hibernateSession(id: id)
+        } else {
+            wakeSession(id: id, in: targetSlot)
+        }
+    }
+
+    func workspaceDidRequestNewSession(in slot: WorkspacePaneSlot, workspacePath: String?) {
+        let targetSlot: WorkspacePaneSlot = isSplitModeEnabled ? slot : .primary
+        createNewSession(in: targetSlot, workspacePath: workspacePath)
+    }
+
+    func workspaceDidSelectSessionFromSplitLauncher(_ sessionId: String) {
+        guard isSplitModeEnabled else {
+            sidebarDidSelectSession(sessionId)
+            return
+        }
+        if primarySessionId == sessionId {
+            workspaceDidFocusPane(.primary)
+            _ = workspaceController.focusTerminal(for: .primary)
+            return
+        }
+        explicitlyHibernatedIds.remove(sessionId)
+        activePane = .secondary
+        secondarySessionId = sessionId
+        workspaceController.setActivePane(.secondary)
+        syncSelectedSessionWithActivePane(notifySidebar: true)
+        refreshWorkspace(wakeSelectedIfNeeded: true)
+        if activeInspectorTab == .tokens {
+            refreshTokenMetrics(force: true)
+        }
     }
 
     func workspaceDidToggleFloatingTodoCollapsed() {
@@ -801,7 +1127,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
     private func showInspector(_ tab: RightInspectorTab) {
         activeInspectorTab = tab
         inspectorState.activeTab = tab
-        inspectorState.isVisible = true
+        inspectorController.setDrawerVisible(true)
+        workspaceController.setInspectorVisible(true)
         syncInspectorStateFromStore()
 
         if inspectorItem.isCollapsed {
@@ -817,7 +1144,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
 
     private func collapseInspector() {
         activeInspectorTab = nil
-        inspectorState.isVisible = false
+        inspectorController.setDrawerVisible(false)
+        workspaceController.setInspectorVisible(false)
+        metricsStore.evictInactiveCaches()
         inspectorItem.animator().isCollapsed = true
         updateSidebarInspectorBadges()
         workspaceController.focusActiveTerminal(from: terminalManager.allMountedTerminalViews())
@@ -825,11 +1154,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
 
     private func syncCollapsedInspectorState() {
         guard inspectorItem.isCollapsed,
-              activeInspectorTab != nil || inspectorState.isVisible else {
+              activeInspectorTab != nil || inspectorState.isVisible || inspectorController.hasMountedHostingViewForTesting else {
             return
         }
         activeInspectorTab = nil
-        inspectorState.isVisible = false
+        inspectorController.setDrawerVisible(false)
+        workspaceController.setInspectorVisible(false)
+        metricsStore.evictInactiveCaches()
         updateSidebarInspectorBadges()
         workspaceController.focusActiveTerminal(from: terminalManager.allMountedTerminalViews())
     }
@@ -867,8 +1198,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
             self.lastSidebarSignature = self.sidebarSignature()
             self.sidebarController.refreshVisibleSessionCells()
             if !self.isSuppressingStateChangeWorkspaceRefresh,
-               self.sessionStore.selectedSessionId == sessionId {
+               (self.sessionStore.selectedSessionId == sessionId
+                || self.primarySessionId == sessionId
+                || self.secondarySessionId == sessionId) {
                 self.refreshWorkspace(wakeSelectedIfNeeded: false)
+            }
+        }
+
+        sidebarCollapseObserver = sidebarItem.observe(\.isCollapsed, options: [.new]) { [weak self] _, change in
+            guard let self, let collapsed = change.newValue else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isTerminating else { return }
+                self.handleSidebarCollapseStateChanged(collapsed, syncTerminalLayout: true)
             }
         }
 
@@ -931,7 +1272,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
             let changed = (visible != self.isWindowVisible)
             self.isWindowVisible = visible
             self.toolboxContainer.setWindowVisible(visible)
-            self.sidebarController.setWindowVisible(visible)
+            self.sidebarController.setWindowVisible(visible && !self.sidebarItem.isCollapsed)
             if visible {
                 self.workspaceController.refreshGreetingIfVisible()
                 if changed {
@@ -940,6 +1281,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
                 }
             } else {
                 self.stopPollingTimer()
+                if changed {
+                    DispatchQueue.global(qos: .utility).async {
+                        malloc_zone_pressure_relief(nil, 0)
+                    }
+                }
             }
         }
         containerController.bottomBar.onPomodoroTogglePause = { [weak self] in
@@ -1061,8 +1407,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
 
                 var didReloadSidebar = false
                 if let discovered {
+                    let beforeWorkspaceSig = self.displayedWorkspaceSignature()
                     self.sessionStore.applyDiscoveredResult(discovered)
-                    self.refreshWorkspace(wakeSelectedIfNeeded: false)
+                    if self.displayedWorkspaceSignature() != beforeWorkspaceSig {
+                        self.refreshWorkspace(wakeSelectedIfNeeded: false)
+                    } else if self.settingsController.isOpen {
+                        self.syncToolboxWorkspaceContext()
+                    }
                     didReloadSidebar = true
                 }
 
@@ -1082,8 +1433,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
                     self.applyResolvedAccount(name: account, cliVersion: cliVersion)
                 }
 
-                if self.activeInspectorTab == .tokens || shouldRefreshTodayCost {
+                if self.activeInspectorTab == .tokens {
                     self.refreshTokenMetrics(force: false)
+                } else if shouldRefreshTodayCost {
+                    self.refreshTodayTokenBadge()
                 } else {
                     self.updateSidebarInspectorBadges()
                 }
@@ -1124,8 +1477,26 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         )
     }
 
+    private func displayedWorkspaceSignature() -> String {
+        let pId = isSplitModeEnabled ? primarySessionId : sessionStore.selectedSessionId
+        let sId = isSplitModeEnabled ? secondarySessionId : nil
+        let p = sessionStore.session(withId: pId)
+        let s = sessionStore.session(withId: sId)
+        let pSig = p.map { "\($0.id)|\($0.title)|\($0.workspacePath ?? "")|\($0.isWaitingForBackgroundTask)|\($0.isArchived)" } ?? "nil"
+        let sSig = s.map { "\($0.id)|\($0.title)|\($0.workspacePath ?? "")|\($0.isWaitingForBackgroundTask)|\($0.isArchived)" } ?? "nil"
+        let needsCount = (p == nil) || (isSplitModeEnabled && s == nil)
+        let extra = needsCount ? "|\(sessionStore.allSessions.count)" : ""
+        return "\(isSplitModeEnabled)|\(pSig)|\(sSig)\(extra)"
+    }
+
     private func refreshTokenMetrics(force: Bool) {
         metricsStore.refresh(force: force) { [weak self] in
+            self?.updateSidebarInspectorBadges()
+        }
+    }
+
+    private func refreshTodayTokenBadge() {
+        metricsStore.refreshTodayBadgeOnly { [weak self] in
             self?.updateSidebarInspectorBadges()
         }
     }
@@ -1154,7 +1525,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
 
         let theme = sessionStore.currentTheme
         window?.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
-        window?.backgroundColor = theme.terminalBackground
+        window?.backgroundColor = theme.sidebarBackground
+        mainSplitView.applyTheme(theme)
         sidebarController.applyTheme(theme)
         workspaceController.applyTheme(theme)
         inspectorController.applyTheme(theme)
@@ -1176,9 +1548,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         let isActiveGen = metricsStore.isActivelyGenerating && speed != nil
         let tokenBadge: String
         if isActiveGen, let speed {
-            tokenBadge = speed >= 1000.0 ? String(format: "%.1fk t/s", speed / 1000.0) : "\(Int(round(speed))) t/s"
+            tokenBadge = formatChineseRate(speed, compact: true)
         } else if metricsStore.todayCostUSD > 0 {
-            tokenBadge = "今日 \(formatUSD(metricsStore.todayCostUSD))"
+            tokenBadge = "今日 \(formatCNY(metricsStore.todayCostUSD))"
         } else {
             tokenBadge = "查看"
         }
@@ -1307,6 +1679,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
             }
             if sessionStore.adoptPendingSession(pendingId: pid, conversationId: cid) {
                 changed = true
+                if primarySessionId == pid {
+                    primarySessionId = cid
+                }
+                if secondarySessionId == pid {
+                    secondarySessionId = cid
+                }
                 if sessionStore.selectedSessionId == cid, let item = sessionStore.session(withId: cid) {
                     metricsStore.selectedSessionId = cid
                     metricsStore.updateDisplayedSessionTitle(effectiveMetricsTitle(for: item))
@@ -1369,8 +1747,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
     }
 
     private func refreshCurrentSessionStatusBadge() {
-        let session = sessionStore.session(withId: sessionStore.selectedSessionId)
-        workspaceController.updateSessionStatus(currentSessionStatusBadge(for: session))
+        if isSplitModeEnabled {
+            let primarySession = sessionStore.session(withId: primarySessionId)
+            let secondarySession = sessionStore.session(withId: secondarySessionId)
+            workspaceController.updateSessionStatus(currentSessionStatusBadge(for: primarySession), for: .primary)
+            workspaceController.updateSessionStatus(currentSessionStatusBadge(for: secondarySession), for: .secondary)
+        } else {
+            let session = sessionStore.session(withId: primarySessionId ?? sessionStore.selectedSessionId)
+            workspaceController.updateSessionStatus(currentSessionStatusBadge(for: session), for: .primary)
+        }
     }
 
     private func sidebarSignature() -> String {
@@ -1403,14 +1788,43 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
 
     private func refreshWorkspace(wakeSelectedIfNeeded: Bool) {
         let totalCount = sessionStore.allSessions.count
-        guard let session = sessionStore.session(withId: sessionStore.selectedSessionId) else {
+
+        if !isSplitModeEnabled {
+            primarySessionId = sessionStore.selectedSessionId
+            guard let session = sessionStore.session(withId: primarySessionId) else {
+                primarySessionId = nil
+                workspaceController.showSession(
+                    nil,
+                    terminalView: nil,
+                    runtimeState: .hibernated,
+                    allMountedViews: terminalManager.allMountedTerminalViews(),
+                    totalDiscoveredCount: totalCount,
+                    isPrivate: false
+                )
+                syncMetricsSessionTitle(applyImmediately: true)
+                syncToolboxWorkspaceContext()
+                refreshFloatingTodos()
+                return
+            }
+
+            let model = buildPaneRenderModel(
+                for: session,
+                slot: .primary,
+                totalDiscoveredCount: totalCount,
+                wakeIfNeeded: wakeSelectedIfNeeded
+            )
+            let expectedMetricsId = session.agyConversationId ?? session.id
+            if metricsStore.selectedSessionId != expectedMetricsId {
+                metricsStore.selectedSessionId = expectedMetricsId
+            }
             workspaceController.showSession(
-                nil,
-                terminalView: nil,
-                runtimeState: .hibernated,
+                model.session,
+                terminalView: model.terminalView,
+                runtimeState: model.runtimeState,
                 allMountedViews: terminalManager.allMountedTerminalViews(),
                 totalDiscoveredCount: totalCount,
-                isPrivate: false
+                isPrivate: model.isPrivate,
+                statusBadge: model.statusBadge
             )
             syncMetricsSessionTitle(applyImmediately: true)
             syncToolboxWorkspaceContext()
@@ -1418,33 +1832,111 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
             return
         }
 
-        var viewToShow = terminalManager.activeTerminalView(for: session.id)
-        if viewToShow == nil && wakeSelectedIfNeeded && !explicitlyHibernatedIds.contains(session.id) {
-            let expectedFrame = workspaceController.expectedTerminalFrame(for: terminalManager.currentResolvedTerminalFont)
-            isSuppressingStateChangeWorkspaceRefresh = true
-            viewToShow = terminalManager.startOrGetTerminal(for: session, initialFrame: expectedFrame)
-            isSuppressingStateChangeWorkspaceRefresh = false
+        // Split mode: validate both slots independently (clear deleted/archived/duplicate slots).
+        if let pId = primarySessionId,
+           sessionStore.session(withId: pId) == nil {
+            primarySessionId = nil
+        }
+        if let sId = secondarySessionId,
+           (sessionStore.session(withId: sId) == nil || sId == primarySessionId) {
+            secondarySessionId = nil
         }
 
-        let latestState = terminalManager.runtimeState(for: session.id)
-        let isPrivate = sessionStore.isSessionPrivate(session)
-        let statusBadge = currentSessionStatusBadge(for: session)
-        let expectedMetricsId = session.agyConversationId ?? session.id
-        if metricsStore.selectedSessionId != expectedMetricsId {
-            metricsStore.selectedSessionId = expectedMetricsId
-        }
-        workspaceController.showSession(
-            session,
-            terminalView: viewToShow,
-            runtimeState: latestState,
-            allMountedViews: terminalManager.allMountedTerminalViews(),
+        let primarySession = sessionStore.session(withId: primarySessionId)
+        let secondarySession = sessionStore.session(withId: secondarySessionId)
+
+        let primaryModel = buildPaneRenderModel(
+            for: primarySession,
+            slot: .primary,
             totalDiscoveredCount: totalCount,
-            isPrivate: isPrivate,
-            statusBadge: statusBadge
+            wakeIfNeeded: wakeSelectedIfNeeded && activePane == .primary
+        )
+        let secondaryModel = buildPaneRenderModel(
+            for: secondarySession,
+            slot: .secondary,
+            totalDiscoveredCount: totalCount,
+            wakeIfNeeded: wakeSelectedIfNeeded && activePane == .secondary
+        )
+
+        let quickCandidates: [SplitQuickPickCandidate]
+        let primaryWsPath: String?
+        let primaryWsLabel: String?
+        if secondarySession == nil {
+            quickCandidates = SplitSessionSelectionPolicy.quickPickCandidates(
+                excluding: primarySessionId,
+                allSessions: sessionStore.allSessions,
+                privacyState: sessionStore.privacyState,
+                activityProvider: { [weak self] id in
+                    self?.activity(for: id) ?? .hibernated
+                }
+            )
+            primaryWsPath = primarySession?.workspacePath
+            if let ws = primaryWsPath {
+                if sessionStore.isWorkspacePrivate(ws) {
+                    primaryWsLabel = SessionStore.privacyMask
+                } else {
+                    let folder = URL(fileURLWithPath: ws).lastPathComponent
+                    primaryWsLabel = folder.isEmpty ? ws : folder
+                }
+            } else {
+                primaryWsLabel = nil
+            }
+        } else {
+            quickCandidates = []
+            primaryWsPath = nil
+            primaryWsLabel = nil
+        }
+
+        syncSelectedSessionWithActivePane(notifySidebar: false)
+        let focusSlot: WorkspacePaneSlot? = (window?.isKeyWindow == true || wakeSelectedIfNeeded) ? activePane : nil
+        workspaceController.showSplitPanes(
+            primary: primaryModel,
+            secondary: secondaryModel,
+            allMountedViews: terminalManager.allMountedTerminalViews(),
+            quickLauncherCandidates: quickCandidates,
+            primaryWorkspacePath: primaryWsPath,
+            primaryWorkspaceDisplayName: primaryWsLabel,
+            focusSlot: focusSlot
         )
         syncMetricsSessionTitle(applyImmediately: true)
         syncToolboxWorkspaceContext()
         refreshFloatingTodos()
+    }
+
+    private func buildPaneRenderModel(
+        for session: SessionItem?,
+        slot: WorkspacePaneSlot,
+        totalDiscoveredCount: Int,
+        wakeIfNeeded: Bool
+    ) -> WorkspacePaneRenderModel {
+        guard let session else {
+            return WorkspacePaneRenderModel(
+                session: nil,
+                terminalView: nil,
+                runtimeState: .hibernated,
+                totalDiscoveredCount: totalDiscoveredCount,
+                isPrivate: false,
+                statusBadge: nil
+            )
+        }
+        var viewToShow = terminalManager.activeTerminalView(for: session.id)
+        if viewToShow == nil && wakeIfNeeded && !explicitlyHibernatedIds.contains(session.id) {
+            let expectedFrame = workspaceController.expectedTerminalFrame(
+                for: terminalManager.currentResolvedTerminalFont,
+                in: slot
+            )
+            isSuppressingStateChangeWorkspaceRefresh = true
+            viewToShow = terminalManager.startOrGetTerminal(for: session, initialFrame: expectedFrame)
+            isSuppressingStateChangeWorkspaceRefresh = false
+        }
+        return WorkspacePaneRenderModel(
+            session: session,
+            terminalView: viewToShow,
+            runtimeState: terminalManager.runtimeState(for: session.id),
+            totalDiscoveredCount: totalDiscoveredCount,
+            isPrivate: sessionStore.isSessionPrivate(session),
+            statusBadge: currentSessionStatusBadge(for: session)
+        )
     }
 
     private func handleSessionExitedCleanly(id: String) {
@@ -1490,11 +1982,33 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         refreshWorkspace(wakeSelectedIfNeeded: false)
     }
 
-    private func wakeSession(id: String) {
+    private func wakeSession(id: String, in preferredSlot: WorkspacePaneSlot? = nil) {
         guard let session = sessionStore.session(withId: id) else { return }
         explicitlyHibernatedIds.remove(id)
-        sessionStore.selectSession(id: id)
-        let expectedFrame = workspaceController.expectedTerminalFrame(for: terminalManager.currentResolvedTerminalFont)
+        let targetSlot: WorkspacePaneSlot
+        if isSplitModeEnabled {
+            if let preferredSlot {
+                targetSlot = preferredSlot
+            } else if secondarySessionId == id {
+                targetSlot = .secondary
+            } else if primarySessionId == id {
+                targetSlot = .primary
+            } else {
+                targetSlot = activePane
+            }
+            activePane = targetSlot
+            setSessionId(id, for: targetSlot)
+            workspaceController.setActivePane(targetSlot)
+            syncSelectedSessionWithActivePane(notifySidebar: true)
+        } else {
+            targetSlot = .primary
+            primarySessionId = id
+            sessionStore.selectSession(id: id)
+        }
+        let expectedFrame = workspaceController.expectedTerminalFrame(
+            for: terminalManager.currentResolvedTerminalFont,
+            in: targetSlot
+        )
         isSuppressingStateChangeWorkspaceRefresh = true
         _ = terminalManager.startOrGetTerminal(for: session, initialFrame: expectedFrame)
         isSuppressingStateChangeWorkspaceRefresh = false
@@ -1504,8 +2018,28 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
     private func restartSession(id: String) {
         guard let session = sessionStore.session(withId: id) else { return }
         explicitlyHibernatedIds.remove(id)
-        sessionStore.selectSession(id: id, notify: false)
-        let expectedFrame = workspaceController.expectedTerminalFrame(for: terminalManager.currentResolvedTerminalFont)
+        let targetSlot: WorkspacePaneSlot
+        if isSplitModeEnabled {
+            if secondarySessionId == id {
+                targetSlot = .secondary
+            } else if primarySessionId == id {
+                targetSlot = .primary
+            } else {
+                targetSlot = activePane
+            }
+            activePane = targetSlot
+            setSessionId(id, for: targetSlot)
+            workspaceController.setActivePane(targetSlot)
+            syncSelectedSessionWithActivePane(notifySidebar: false)
+        } else {
+            targetSlot = .primary
+            primarySessionId = id
+            sessionStore.selectSession(id: id, notify: false)
+        }
+        let expectedFrame = workspaceController.expectedTerminalFrame(
+            for: terminalManager.currentResolvedTerminalFont,
+            in: targetSlot
+        )
         isSuppressingStateChangeWorkspaceRefresh = true
         _ = terminalManager.restartSession(session: session, initialFrame: expectedFrame)
         isSuppressingStateChangeWorkspaceRefresh = false
@@ -1591,6 +2125,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
             let response = panel.runModal()
             completion(response == .OK ? panel.url : nil)
         }
+    }
+}
+
+/// Seamless canvas-colored main split view so three-column rounded cards float with uniform 10pt gutters
+/// without a dark vertical hairline slicing across the top/bottom margins, while remaining fully draggable.
+private final class MainCanvasSplitView: NSSplitView {
+    private var canvasColor: NSColor = ThemeID.claudeCode.theme.sidebarBackground
+
+    override var dividerThickness: CGFloat { 1.0 }
+
+    override var dividerColor: NSColor { canvasColor }
+
+    func applyTheme(_ theme: AppTheme) {
+        canvasColor = theme.sidebarBackground
+        needsDisplay = true
     }
 }
 

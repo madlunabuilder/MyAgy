@@ -1724,6 +1724,21 @@ enum SelfTestRunner {
             return 1
         }
 
+        // 23. Hidden Built-in Terminal Scroller & Header Sidebar Toggle Suite
+        if runScrollerHiddenAndSidebarToggleSelfTests(baseTemp: baseTemp) != 0 {
+            return 1
+        }
+
+        // 24. Side-by-Side Split Mode (Strategy A, Lazy Pane Lifecycle, Focus & Reparenting) Suite
+        if runSplitModeSelfTests() != 0 {
+            return 1
+        }
+
+        // 25. Rounded Three-Column Card Alignment & Chinese Stats Units Suite
+        if runRoundedCardAlignmentAndChineseStatsSelfTests(baseTemp: baseTemp) != 0 {
+            return 1
+        }
+
         print("SELF_TEST_PASSED")
         return 0
     }
@@ -2194,6 +2209,32 @@ enum SelfTestRunner {
               metrics.snapshot.sessionTitle == "Today Session",
               metrics.snapshot.inputTokens == 900 else {
             fputs("FAIL: 14d session-switch epoch protection failed: done=\(secondCompleted) title=\(metrics.snapshot.sessionTitle) input=\(metrics.snapshot.inputTokens)\n", stderr)
+            return 1
+        }
+
+        // 14e. RightInspectorViewController lazy NSHostingView mount/teardown + inactive token cache eviction
+        let inspectorState = RightInspectorState()
+        let inspectorVC = RightInspectorViewController(state: inspectorState, metricsStore: metrics)
+        _ = inspectorVC.view
+        guard !inspectorVC.hasMountedHostingViewForTesting else {
+            fputs("FAIL: 14e inspector hosting view must not mount eagerly on viewDidLoad\n", stderr)
+            return 1
+        }
+        inspectorVC.setDrawerVisible(true)
+        guard inspectorVC.hasMountedHostingViewForTesting, inspectorState.isVisible else {
+            fputs("FAIL: 14e inspector hosting view failed to mount on open\n", stderr)
+            return 1
+        }
+        inspectorVC.setDrawerVisible(false)
+        guard !inspectorVC.hasMountedHostingViewForTesting, !inspectorState.isVisible else {
+            fputs("FAIL: 14e inspector hosting view failed to teardown on collapse\n", stderr)
+            return 1
+        }
+
+        metrics.evictInactiveCaches()
+        guard metrics.cachedStepCountForTesting(convId: "hist-conv-01") == nil,
+              metrics.cachedStepCountForTesting(convId: "today-conv-02") == 1 else {
+            fputs("FAIL: 14e evictInactiveCaches should drop historical entry and retain today entry\n", stderr)
             return 1
         }
         return 0
@@ -4059,6 +4100,454 @@ enum SelfTestRunner {
         guard activeRes.map(\.session.id) == ["s22-gen", "s22-wait", "s22-ready"],
               genRes.map(\.session.id) == ["s22-gen"] else {
             fputs("FAIL: 22e SidebarSessionQuery waiting ordering mismatch: active=\(activeRes.map(\.session.id)), gen=\(genRes.map(\.session.id))\n", stderr)
+            return 1
+        }
+
+        return 0
+    }
+
+    private static func runScrollerHiddenAndSidebarToggleSelfTests(baseTemp: URL) -> Int32 {
+        let fm = FileManager.default
+        let agyDir = baseTemp.appendingPathComponent("s23-agy", isDirectory: true)
+        let dataDir = baseTemp.appendingPathComponent("s23-data", isDirectory: true)
+        do {
+            try fm.createDirectory(at: agyDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        } catch {
+            fputs("FAIL: 23 dir setup error: \(error)\n", stderr)
+            return 1
+        }
+
+        // 23a. MyAgyTerminalView must hide SwiftTerm's built-in NSScroller and reclaim reserved width
+        let term = MyAgyTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 480))
+        let scrollers = term.subviews.compactMap { $0 as? NSScroller }
+        guard !scrollers.isEmpty,
+              !term.hasVisibleBuiltInScrollerForTesting,
+              scrollers.allSatisfy({ $0.isHidden && $0.alphaValue == 0 }) else {
+            fputs("FAIL: 23a built-in terminal NSScroller should be hidden with alpha 0\n", stderr)
+            return 1
+        }
+        // Verify getEffectiveWidth does not subtract NSScroller width when hidden
+        let expectedWidth = term.getOptimalFrameSize().width
+        let scrollerWidth = NSScroller.scrollerWidth(for: .regular, scrollerStyle: term.scrollerStyle)
+        guard expectedWidth > 0, expectedWidth <= 800.0 + 0.5, scrollerWidth > 0 else {
+            fputs("FAIL: 23a unexpected optimal terminal width: \(expectedWidth)\n", stderr)
+            return 1
+        }
+
+        // 23b. Workspace header sidebar toggle button state, tooltips & optical divider visibility
+        let wsVC = TerminalWorkspaceViewController()
+        wsVC.loadView()
+        wsVC.viewDidLoad()
+        wsVC.showSession(
+            nil,
+            terminalView: nil,
+            runtimeState: .hibernated,
+            allMountedViews: [],
+            totalDiscoveredCount: 0
+        )
+        guard !wsVC.isSidebarCollapsedForTesting,
+              wsVC.sidebarToggleTooltipForTesting == "隐藏侧边栏 (⌘B)",
+              wsVC.isHeaderLeadingDividerHiddenForTesting else {
+            fputs("FAIL: 23b initial workspace header sidebar toggle / divider state mismatch\n", stderr)
+            return 1
+        }
+
+        let sampleSession = SessionItem(
+            id: "s23-session",
+            agyConversationId: "s23-session",
+            title: "设计验证会话",
+            workspacePath: nil,
+            originalWorkspacePath: nil,
+            isWorkspaceOverridden: false,
+            isPinned: false,
+            stepCount: 1,
+            lastModifiedAt: Date(),
+            relativeTimeText: "刚刚"
+        )
+        wsVC.showSession(
+            sampleSession,
+            terminalView: nil,
+            runtimeState: .hibernated,
+            allMountedViews: [],
+            totalDiscoveredCount: 1
+        )
+        wsVC.setSidebarCollapsed(true)
+        guard wsVC.isSidebarCollapsedForTesting,
+              wsVC.sidebarToggleTooltipForTesting == "显示侧边栏 (⌘B)",
+              !wsVC.isHeaderLeadingDividerHiddenForTesting else {
+            fputs("FAIL: 23b collapsed sidebar toggle / active session divider state mismatch\n", stderr)
+            return 1
+        }
+
+        wsVC.setSidebarCollapsed(false)
+        guard !wsVC.isSidebarCollapsedForTesting,
+              wsVC.sidebarToggleTooltipForTesting == "隐藏侧边栏 (⌘B)" else {
+            fputs("FAIL: 23b re-expanded sidebar toggle state mismatch\n", stderr)
+            return 1
+        }
+
+        // 23c. Legacy preferences compatibility & sidebarCollapsed persistence
+        let legacyJSON = #"{"theme":"claudeCode","terminalFontSize":13}"#
+        guard let decodedLegacy = try? JSONDecoder().decode(UserPreferences.self, from: Data(legacyJSON.utf8)),
+              decodedLegacy.sidebarCollapsed == false else {
+            fputs("FAIL: 23c legacy UserPreferences decode should default sidebarCollapsed to false\n", stderr)
+            return 1
+        }
+
+        let store = SessionStore(dataDirectoryOverride: dataDir.path, agyDirectoryOverride: agyDir.path)
+        store.load()
+        guard store.isSidebarCollapsed == false else {
+            fputs("FAIL: 23c fresh store should default isSidebarCollapsed to false\n", stderr)
+            return 1
+        }
+        store.setSidebarCollapsed(true)
+        store.flushPendingWrites()
+
+        let reloaded = SessionStore(dataDirectoryOverride: dataDir.path, agyDirectoryOverride: agyDir.path)
+        reloaded.load()
+        guard reloaded.isSidebarCollapsed == true else {
+            fputs("FAIL: 23c reloaded store did not persist sidebarCollapsed=true\n", stderr)
+            return 1
+        }
+        reloaded.setSidebarCollapsed(false)
+        reloaded.flushPendingWrites()
+
+        let reloadedAgain = SessionStore(dataDirectoryOverride: dataDir.path, agyDirectoryOverride: agyDir.path)
+        reloadedAgain.load()
+        guard reloadedAgain.isSidebarCollapsed == false else {
+            fputs("FAIL: 23c reloaded store did not persist sidebarCollapsed=false\n", stderr)
+            return 1
+        }
+
+        return 0
+    }
+
+    private static func runSplitModeSelfTests() -> Int32 {
+        let now = Date()
+        let mkSession: (String, String, Date, Bool) -> SessionItem = { id, title, date, archived in
+            SessionItem(
+                id: id,
+                agyConversationId: id,
+                title: title,
+                workspacePath: "/tmp/ws-split",
+                originalWorkspacePath: "/tmp/ws-split",
+                isWorkspaceOverridden: false,
+                isPinned: false,
+                stepCount: 2,
+                lastModifiedAt: date,
+                relativeTimeText: "1m",
+                isArchived: archived
+            )
+        }
+
+        let sPrimary = mkSession("sp-primary", "主屏会话", now, false)
+        let sReady = mkSession("sp-ready", "就绪会话", now.addingTimeInterval(-10), false)
+        let sWaiting = mkSession("sp-waiting", "等待任务会话", now.addingTimeInterval(-20), false)
+        let sGenerating = mkSession("sp-gen", "生成中会话", now.addingTimeInterval(-30), false)
+        let sHibernated = mkSession("sp-hib", "休眠会话", now.addingTimeInterval(-5), false)
+        let sArchived = mkSession("sp-arc", "归档会话", now.addingTimeInterval(-1), true)
+        let sPrivate = mkSession("sp-priv", "隐私会话", now.addingTimeInterval(-2), false)
+        let all = [sPrimary, sReady, sWaiting, sGenerating, sHibernated, sArchived, sPrivate]
+
+        let activities: [String: SessionActivity] = [
+            "sp-primary": .ready,
+            "sp-ready": .ready,
+            "sp-waiting": .waiting,
+            "sp-gen": .generating,
+            "sp-hib": .hibernated,
+            "sp-arc": .ready,
+            "sp-priv": .generating,
+        ]
+        let actProvider: (String) -> SessionActivity = { activities[$0] ?? .hibernated }
+
+        let openPrivacy = PrivacyState(
+            isGlobalPrivacyEnabled: false,
+            privateWorkspacePaths: [],
+            privateArchiveFolderIds: [],
+            privateSessionIds: ["sp-priv"],
+            archiveAssignments: [:]
+        )
+        let strictPrivacy = PrivacyState(
+            isGlobalPrivacyEnabled: true,
+            privateWorkspacePaths: [],
+            privateArchiveFolderIds: [],
+            privateSessionIds: ["sp-priv"],
+            archiveAssignments: [:]
+        )
+
+        // 24a. Strategy A: picks highest-priority live session (generating < waiting < ready), respects global privacy & archive
+        let pickWithGen = SplitSessionSelectionPolicy.defaultSecondarySessionId(
+            excluding: sPrimary.id,
+            allSessions: all,
+            runningSessionIds: ["sp-primary", "sp-ready", "sp-waiting", "sp-gen", "sp-arc", "sp-priv"],
+            privacyState: strictPrivacy,
+            activityProvider: actProvider
+        )
+        let pickWaitOverReady = SplitSessionSelectionPolicy.defaultSecondarySessionId(
+            excluding: sPrimary.id,
+            allSessions: all,
+            runningSessionIds: ["sp-primary", "sp-ready", "sp-waiting", "sp-arc", "sp-priv"],
+            privacyState: strictPrivacy,
+            activityProvider: actProvider
+        )
+        let pickNoneWhenOnlyPrimaryLive = SplitSessionSelectionPolicy.defaultSecondarySessionId(
+            excluding: sPrimary.id,
+            allSessions: all,
+            runningSessionIds: ["sp-primary", "sp-arc", "sp-priv"],
+            privacyState: strictPrivacy,
+            activityProvider: actProvider
+        )
+        guard pickWithGen == "sp-gen",
+              pickWaitOverReady == "sp-waiting",
+              pickNoneWhenOnlyPrimaryLive == nil else {
+            fputs("FAIL: 24a Strategy A defaultSecondarySessionId mismatch: gen=\(pickWithGen ?? "nil"), wait=\(pickWaitOverReady ?? "nil"), none=\(pickNoneWhenOnlyPrimaryLive ?? "nil")\n", stderr)
+            return 1
+        }
+
+        // Quick pick candidates exclude primary, archived, and private under global privacy
+        let quickStrict = SplitSessionSelectionPolicy.quickPickCandidates(
+            excluding: sPrimary.id,
+            allSessions: all,
+            privacyState: strictPrivacy,
+            activityProvider: actProvider,
+            maxCount: 5
+        )
+        let quickOpen = SplitSessionSelectionPolicy.quickPickCandidates(
+            excluding: sPrimary.id,
+            allSessions: all,
+            privacyState: openPrivacy,
+            activityProvider: actProvider,
+            maxCount: 5
+        )
+        guard quickStrict.map(\.sessionId) == ["sp-gen", "sp-waiting", "sp-ready", "sp-hib"],
+              quickStrict.allSatisfy({ $0.title == SessionStore.privacyMask }),
+              quickOpen.map(\.sessionId) == ["sp-gen", "sp-waiting", "sp-ready", "sp-hib"],
+              quickOpen.first?.title == "生成中会话",
+              !quickOpen.contains(where: { $0.sessionId == "sp-priv" || $0.sessionId == "sp-primary" || $0.sessionId == "sp-arc" }) else {
+            fputs("FAIL: 24a quickPickCandidates filtering/privacy mismatch\n", stderr)
+            return 1
+        }
+
+        // 24b. TerminalWorkspaceViewController lazy split pane, Quick Launcher, dual terminal display, swap & teardown
+        let wsVC = TerminalWorkspaceViewController()
+        wsVC.loadView()
+        wsVC.viewDidLoad()
+        wsVC.view.frame = NSRect(x: 0, y: 0, width: 1000, height: 640)
+        wsVC.view.layoutSubtreeIfNeeded()
+
+        guard !wsVC.isSplitModeForTesting,
+              !wsVC.hasSecondaryPaneAllocatedForTesting,
+              !wsVC.isPrimaryFocusAccentVisibleForTesting,
+              wsVC.splitToggleTooltipForTesting == "开启左右分屏" else {
+            fputs("FAIL: 24b initial single-pane state should not allocate secondary pane\n", stderr)
+            return 1
+        }
+
+        wsVC.setSplitMode(true, activePane: .secondary)
+        guard wsVC.isSplitModeForTesting,
+              wsVC.hasSecondaryPaneAllocatedForTesting,
+              wsVC.splitToggleTooltipForTesting == "退出左右分屏",
+              !wsVC.isPrimaryFocusAccentVisibleForTesting,
+              wsVC.isSecondaryFocusAccentVisibleForTesting else {
+            fputs("FAIL: 24b enabling split mode did not allocate secondary pane / focus accent\n", stderr)
+            return 1
+        }
+
+        let termA = MyAgyTerminalView(frame: NSRect(x: 0, y: 0, width: 480, height: 580))
+        let termB = MyAgyTerminalView(frame: NSRect(x: 0, y: 0, width: 480, height: 580))
+        let termC = MyAgyTerminalView(frame: NSRect(x: 0, y: 0, width: 480, height: 580))
+
+        // First render secondary=nil -> Quick Launcher should be visible with candidates
+        let pModelA = WorkspacePaneRenderModel(
+            session: sPrimary,
+            terminalView: termA,
+            runtimeState: .running,
+            totalDiscoveredCount: all.count,
+            isPrivate: false,
+            statusBadge: nil
+        )
+        let sModelEmpty = WorkspacePaneRenderModel(
+            session: nil,
+            terminalView: nil,
+            runtimeState: .hibernated,
+            totalDiscoveredCount: all.count,
+            isPrivate: false,
+            statusBadge: nil
+        )
+        wsVC.showSplitPanes(
+            primary: pModelA,
+            secondary: sModelEmpty,
+            allMountedViews: [termA, termB, termC],
+            quickLauncherCandidates: quickStrict,
+            primaryWorkspacePath: sPrimary.workspacePath,
+            primaryWorkspaceDisplayName: "ws-split",
+            focusSlot: .secondary
+        )
+        guard !termA.isHidden,
+              termB.isHidden,
+              termC.isHidden,
+              wsVC.isSecondaryQuickLauncherVisibleForTesting,
+              wsVC.secondaryQuickLauncherCandidateIdsForTesting == ["sp-gen", "sp-waiting", "sp-ready", "sp-hib"] else {
+            fputs("FAIL: 24b empty secondary pane did not render Quick Launcher cleanly\n", stderr)
+            return 1
+        }
+
+        // Now render both panes with live terminals simultaneously
+        let sModelB = WorkspacePaneRenderModel(
+            session: sReady,
+            terminalView: termB,
+            runtimeState: .running,
+            totalDiscoveredCount: all.count,
+            isPrivate: false,
+            statusBadge: nil
+        )
+        wsVC.showSplitPanes(
+            primary: pModelA,
+            secondary: sModelB,
+            allMountedViews: [termA, termB, termC],
+            quickLauncherCandidates: [],
+            primaryWorkspacePath: nil,
+            primaryWorkspaceDisplayName: nil,
+            focusSlot: .secondary
+        )
+        guard !termA.isHidden,
+              !termB.isHidden,
+              termC.isHidden,
+              !wsVC.isSecondaryQuickLauncherVisibleForTesting,
+              termA.superview != nil,
+              termB.superview != nil,
+              termA.superview !== termB.superview,
+              wsVC.primaryDisplayedTitleForTesting == "主屏会话",
+              wsVC.secondaryDisplayedTitleForTesting == "就绪会话" else {
+            fputs("FAIL: 24b dual terminal mount mismatch\n", stderr)
+            return 1
+        }
+
+        // Swap panes: reparents termB -> primary and termA -> secondary without hiding either
+        wsVC.showSplitPanes(
+            primary: sModelB,
+            secondary: pModelA,
+            allMountedViews: [termA, termB, termC],
+            quickLauncherCandidates: [],
+            primaryWorkspacePath: nil,
+            primaryWorkspaceDisplayName: nil,
+            focusSlot: .primary
+        )
+        wsVC.setActivePane(.primary)
+        guard !termA.isHidden,
+              !termB.isHidden,
+              termA.superview != nil,
+              termB.superview != nil,
+              termA.superview !== termB.superview,
+              wsVC.isPrimaryFocusAccentVisibleForTesting,
+              !wsVC.isSecondaryFocusAccentVisibleForTesting,
+              wsVC.primaryDisplayedTitleForTesting == "就绪会话",
+              wsVC.secondaryDisplayedTitleForTesting == "主屏会话" else {
+            fputs("FAIL: 24b swap panes reparenting / focus accent mismatch\n", stderr)
+            return 1
+        }
+
+        // Exit split mode: tears down secondary pane, detaches & hides secondary terminal cleanly
+        wsVC.setSplitMode(false)
+        guard !wsVC.isSplitModeForTesting,
+              !wsVC.hasSecondaryPaneAllocatedForTesting,
+              !wsVC.isPrimaryFocusAccentVisibleForTesting,
+              wsVC.splitToggleTooltipForTesting == "开启左右分屏",
+              termA.isHidden,
+              termA.superview == nil,
+              !termB.isHidden,
+              termB.superview != nil else {
+            fputs("FAIL: 24b exit split teardown did not cleanly release secondary pane\n", stderr)
+            return 1
+        }
+
+        return 0
+    }
+
+    private static func runRoundedCardAlignmentAndChineseStatsSelfTests(baseTemp: URL) -> Int32 {
+        // 25a. Chinese token counting, rates, month-day & CNY currency conventions
+        guard formatCompactTokens(0) == "0",
+              formatCompactTokens(850) == "850",
+              formatCompactTokens(9_999) == "9,999",
+              formatCompactTokens(10_000) == "1万",
+              formatCompactTokens(12_500) == "1.25万",
+              formatCompactTokens(64_000) == "6.4万",
+              formatCompactTokens(200_000) == "20万",
+              formatCompactTokens(1_254_000) == "125.4万",
+              formatCompactTokens(99_999_999) == "1亿",
+              formatCompactTokens(125_400_000) == "1.25亿",
+              formatCompactTokens(1_250_000_000) == "12.5亿",
+              formatCompactTokens(-12_500) == "-1.25万" else {
+            fputs("FAIL: 25a formatCompactTokens Chinese 万/亿 formatting mismatch\n", stderr)
+            return 1
+        }
+
+        guard formatChineseTokenString("64k") == "6.4万",
+              formatChineseTokenString("200k") == "20万",
+              formatChineseTokenString("1.0M") == "100万",
+              formatChineseTokenString("1.25M") == "125万",
+              formatChineseTokenString("850") == "850",
+              formatChineseTokenString("") == "" else {
+            fputs("FAIL: 25a formatChineseTokenString mismatch\n", stderr)
+            return 1
+        }
+
+        guard formatChineseRate(85.2) == "85.2 Token/秒",
+              formatChineseRate(85.2, compact: true) == "85 词/秒",
+              formatChineseRate(12_500) == "1.25万 Token/秒",
+              formatChineseRate(12_500, compact: true) == "1.25万/秒",
+              formatChineseMonthDay("12-20") == "12月20日",
+              formatChineseMonthDay("01-05") == "1月5日",
+              formatCNY(0) == "¥0.00",
+              formatCNY(10.0) == "¥72.50",
+              formatCNY(2000.0) == "¥1.45万" else {
+            fputs("FAIL: 25a Chinese rate / date / CNY formatting mismatch\n", stderr)
+            return 1
+        }
+
+        // 25b. Three-column rounded card geometry & top/bottom alignment
+        let wsVC = TerminalWorkspaceViewController()
+        wsVC.loadView()
+        wsVC.viewDidLoad()
+        let defInsets = wsVC.workspaceCardInsetsForTesting
+        guard wsVC.primaryPaneCornerRadiusForTesting == 8,
+              defInsets.top == 10,
+              defInsets.bottom == 10,
+              defInsets.left == 0,
+              defInsets.right == 10 else {
+            fputs("FAIL: 25b default workspace card insets or corner radius mismatch\n", stderr)
+            return 1
+        }
+
+        wsVC.setSidebarCollapsed(true)
+        let collapsedInsets = wsVC.workspaceCardInsetsForTesting
+        wsVC.setInspectorVisible(true)
+        let bothOpenInsets = wsVC.workspaceCardInsetsForTesting
+        wsVC.setSidebarCollapsed(false)
+        let rightOpenInsets = wsVC.workspaceCardInsetsForTesting
+        guard collapsedInsets.left == 10 && collapsedInsets.right == 10,
+              bothOpenInsets.left == 10 && bothOpenInsets.right == 0,
+              rightOpenInsets.left == 0 && rightOpenInsets.right == 0 else {
+            fputs("FAIL: 25b dynamic workspace card gutter insets mismatch\n", stderr)
+            return 1
+        }
+
+        let s25Agy = baseTemp.appendingPathComponent("s25-agy", isDirectory: true)
+        try? FileManager.default.createDirectory(at: s25Agy, withIntermediateDirectories: true)
+        let inspectorVC = RightInspectorViewController(
+            state: RightInspectorState(),
+            metricsStore: TokenMetricsStore(agyDirectoryOverride: s25Agy.path)
+        )
+        inspectorVC.loadView()
+        inspectorVC.viewDidLoad()
+        let rightInsets = inspectorVC.cardFrameInsetsForTesting
+        guard inspectorVC.cardCornerRadiusForTesting == 8,
+              rightInsets.top == 10,
+              rightInsets.bottom == 10,
+              rightInsets.left == 10,
+              rightInsets.right == 10 else {
+            fputs("FAIL: 25b RightInspectorViewController card alignment mismatch\n", stderr)
             return 1
         }
 

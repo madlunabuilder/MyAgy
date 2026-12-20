@@ -883,15 +883,15 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         accountNameLabel.font = AppFonts.ui(13, weight: .semibold)
         accountPrivacyButton.applyFont()
         workspacesHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
-        searchTextField.font = AppFonts.ui(11.5, weight: .regular)
-        filterStatusLabel.font = AppFonts.ui(11, weight: .medium)
-        outlineEmptyLabel.font = AppFonts.ui(11.5, weight: .regular)
+        searchTextField.font = AppFonts.ui(11, weight: .regular)
+        filterStatusLabel.font = AppFonts.ui(11, weight: .regular)
+        outlineEmptyLabel.font = AppFonts.ui(11, weight: .regular)
         defaultHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
-        defaultHintLabel.font = AppFonts.ui(10.5, weight: .regular)
-        defaultEmptyLabel.font = AppFonts.ui(11.5, weight: .regular)
+        defaultHintLabel.font = AppFonts.ui(11, weight: .regular)
+        defaultEmptyLabel.font = AppFonts.ui(11, weight: .regular)
         archiveHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
-        archiveCountLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
-        archiveEmptyLabel.font = AppFonts.ui(11.5, weight: .regular)
+        archiveCountLabel.font = AppFonts.uiMonoDigit(11, weight: .regular)
+        archiveEmptyLabel.font = AppFonts.ui(11, weight: .regular)
     }
 
     private func refreshAccountRow() {
@@ -1388,7 +1388,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         configureScrollView(outlineScrollView, documentView: outlineView)
 
         outlineEmptyLabel.translatesAutoresizingMaskIntoConstraints = false
-        outlineEmptyLabel.font = AppFonts.ui(11.5, weight: .regular)
+        outlineEmptyLabel.font = AppFonts.ui(11, weight: .regular)
         outlineEmptyLabel.alignment = .center
         outlineEmptyLabel.lineBreakMode = .byWordWrapping
         outlineEmptyLabel.maximumNumberOfLines = 2
@@ -1472,7 +1472,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         searchTextField.isBordered = false
         searchTextField.drawsBackground = false
         searchTextField.focusRingType = .none
-        searchTextField.font = AppFonts.ui(11.5, weight: .regular)
+        searchTextField.font = AppFonts.ui(11, weight: .regular)
         searchTextField.placeholderString = "搜索会话（不含隐私）…"
         searchTextField.lineBreakMode = .byTruncatingTail
         searchTextField.usesSingleLineMode = true
@@ -1517,7 +1517,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         filterStatusBar.isHidden = true
 
         filterStatusLabel.translatesAutoresizingMaskIntoConstraints = false
-        filterStatusLabel.font = AppFonts.ui(11, weight: .medium)
+        filterStatusLabel.font = AppFonts.ui(11, weight: .regular)
         filterStatusLabel.lineBreakMode = .byTruncatingTail
         filterStatusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
@@ -1551,7 +1551,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         searchTextField.placeholderAttributedString = NSAttributedString(
             string: "搜索会话（不含隐私）…",
             attributes: [
-                .font: AppFonts.ui(11.5, weight: .regular),
+                .font: AppFonts.ui(11, weight: .regular),
                 .foregroundColor: theme.secondaryText.withAlphaComponent(0.70),
             ]
         )
@@ -1617,7 +1617,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         defaultHeaderLabel.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(handleToggleDefaultCollapse)))
 
         defaultHintLabel.translatesAutoresizingMaskIntoConstraints = false
-        defaultHintLabel.font = AppFonts.ui(10.5, weight: .regular)
+        defaultHintLabel.font = AppFonts.ui(11, weight: .regular)
 
         configureHeaderIconButton(newDefaultSessionButton, symbol: "plus", tooltip: "在默认工作区新建会话", action: #selector(handleNewDefaultSession))
         configureHeaderIconButton(defaultCollapseButton, symbol: "chevron.down", tooltip: "收起默认工作区", action: #selector(handleToggleDefaultCollapse))
@@ -1646,7 +1646,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         configureScrollView(defaultScrollView, documentView: defaultTableView)
 
         defaultEmptyLabel.translatesAutoresizingMaskIntoConstraints = false
-        defaultEmptyLabel.font = AppFonts.ui(11.5, weight: .regular)
+        defaultEmptyLabel.font = AppFonts.ui(11, weight: .regular)
         defaultEmptyLabel.alignment = .center
 
         for sub in [defaultHeaderLabel, defaultHintLabel, newDefaultSessionButton, defaultCollapseButton,
@@ -1687,7 +1687,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         archiveHeaderLabel.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(handleToggleArchiveCollapse)))
 
         archiveCountLabel.translatesAutoresizingMaskIntoConstraints = false
-        archiveCountLabel.font = AppFonts.uiMonoDigit(10.5, weight: .regular)
+        archiveCountLabel.font = AppFonts.uiMonoDigit(11, weight: .regular)
 
         configureHeaderIconButton(newArchiveFolderButton, symbol: "folder.badge.plus", tooltip: "新建归档文件夹", action: #selector(handleNewArchiveFolder))
         configureHeaderIconButton(archiveCollapseButton, symbol: "chevron.right", tooltip: "展开归档区域", action: #selector(handleToggleArchiveCollapse))
@@ -1719,7 +1719,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         configureScrollView(archiveScrollView, documentView: archiveOutlineView)
 
         archiveEmptyLabel.translatesAutoresizingMaskIntoConstraints = false
-        archiveEmptyLabel.font = AppFonts.ui(11.5, weight: .regular)
+        archiveEmptyLabel.font = AppFonts.ui(11, weight: .regular)
         archiveEmptyLabel.alignment = .center
         archiveEmptyLabel.lineBreakMode = .byWordWrapping
         archiveEmptyLabel.maximumNumberOfLines = 2

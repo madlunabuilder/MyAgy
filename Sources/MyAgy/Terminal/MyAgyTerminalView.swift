@@ -13,25 +13,73 @@ final class MyAgyTerminalView: LocalProcessTerminalView {
     private static let syncStartSequence: [UInt8] = [0x1B, 0x5B, 0x3F, 0x32, 0x30, 0x32, 0x36, 0x68] // ESC [ ? 2026 h
     private static let syncEndSequence: [UInt8] = [0x1B, 0x5B, 0x3F, 0x32, 0x30, 0x32, 0x36, 0x6C]   // ESC [ ? 2026 l
 
-    private static let defaultCoalesceDelay: TimeInterval = 0.004     // 4ms: coalesces split TUI writes imperceptibly
-    private static let syncPendingCoalesceDelay: TimeInterval = 0.016 // 16ms max wait while ESC[?2026h is unclosed
+    private static let defaultCoalesceDelay: TimeInterval = 0.004       // 4ms: snappy interactive typing echo
+    private static let streamingCoalesceDelay: TimeInterval = 0.020     // 20ms (~50 FPS): merges heavy TUI streaming/spinners
+    private static let backgroundCoalesceDelay: TimeInterval = 0.150    // 150ms: near-zero CPU when hidden/detached/occluded
+    private static let interactiveWindowSeconds: TimeInterval = 0.20    // keep 4ms coalesce for 200ms after keystrokes
+    private static let syncPendingCoalesceDelay: TimeInterval = 0.016   // 16ms max wait while ESC[?2026h is unclosed
     private static let immediateFlushThreshold = 64 * 1024
 
     private var pendingBytes: [UInt8] = []
     private var flushWorkItem: DispatchWorkItem?
     private var waitingForSyncEnd = false
     private var syncWaitStartedUptime: TimeInterval? = nil
+    private var lastKeystrokeUptime: TimeInterval = 0
     private var isTerminated = false
     private var lastSyncedSize: (cols: Int, rows: Int) = (0, 0)
 
+    /// Invoked whenever the user clicks or focuses this terminal view so split-pane hosts
+    /// can track which pane is active without interfering with terminal input.
+    var onTerminalFocused: (() -> Void)?
+
     var pendingByteCountForTesting: Int {
         pendingBytes.count
+    }
+
+    var hasVisibleBuiltInScrollerForTesting: Bool {
+        subviews.contains { view in
+            guard let scroller = view as? NSScroller else { return false }
+            return !scroller.isHidden || scroller.alphaValue > 0.001
+        }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        hideBuiltInScrollers(recalculateLayout: true)
+    }
+
+    override init(frame: CGRect, font: NSFont? = nil, options: TerminalOptions) {
+        super.init(frame: frame, font: font, options: options)
+        hideBuiltInScrollers(recalculateLayout: true)
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        hideBuiltInScrollers(recalculateLayout: true)
     }
 
     deinit {
         flushWorkItem?.cancel()
         flushWorkItem = nil
         pendingBytes.removeAll(keepingCapacity: false)
+    }
+
+    /// Hides SwiftTerm's standalone vertical NSScroller so no white scrollbar track appears
+    /// along the right edge; SwiftTerm's `reservedScrollerWidth` automatically drops to 0pt
+    /// when `scroller.isHidden == true`, while trackpad/mouse wheel scrolling keeps working.
+    func hideBuiltInScrollers(recalculateLayout: Bool = false) {
+        var didHideAny = false
+        for subview in subviews {
+            guard let scroller = subview as? NSScroller else { continue }
+            if !scroller.isHidden || scroller.alphaValue > 0 {
+                scroller.isHidden = true
+                scroller.alphaValue = 0
+                didHideAny = true
+            }
+        }
+        if recalculateLayout && didHideAny && frame.width > 0 && frame.height > 0 {
+            setFrameSize(frame.size)
+        }
     }
 
     override func dataReceived(slice: ArraySlice<UInt8>) {
@@ -53,10 +101,34 @@ final class MyAgyTerminalView: LocalProcessTerminalView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        hideBuiltInScrollers(recalculateLayout: false)
         if window != nil {
             registerForDraggedTypes([.fileURL])
             syncWindowSizeToProcess(force: false)
+            if !isHidden && !pendingBytes.isEmpty {
+                flushPendingDataNow()
+            }
         }
+    }
+
+    override func send(source: TerminalView, data: ArraySlice<UInt8>) {
+        lastKeystrokeUptime = ProcessInfo.processInfo.systemUptime
+        super.send(source: source, data: data)
+    }
+
+    override func insertText(_ string: Any, replacementRange: NSRange) {
+        lastKeystrokeUptime = ProcessInfo.processInfo.systemUptime
+        super.insertText(string, replacementRange: replacementRange)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onTerminalFocused?()
+        super.mouseDown(with: event)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        onTerminalFocused?()
+        super.rightMouseDown(with: event)
     }
 
     // MARK: - Context Menu, Enhanced Paste & File Drag-and-Drop
@@ -165,7 +237,7 @@ final class MyAgyTerminalView: LocalProcessTerminalView {
         }
         let batch = pendingBytes
         pendingBytes.removeAll(keepingCapacity: true)
-        if pendingBytes.capacity > 256 * 1024 {
+        if pendingBytes.capacity > 16 * 1024 {
             pendingBytes.removeAll(keepingCapacity: false)
         }
         super.dataReceived(slice: batch[...])
@@ -237,10 +309,24 @@ final class MyAgyTerminalView: LocalProcessTerminalView {
             return
         }
 
+        let isBackgroundOrOccluded: Bool = {
+            if isHidden { return true }
+            if let win = window, !win.occlusionState.contains(.visible) { return true }
+            return false
+        }()
+
+        if isBackgroundOrOccluded {
+            // Detached / hidden / occluded terminal: accumulate gently to save main-thread CPU
+            if flushWorkItem == nil {
+                scheduleFlush(after: Self.backgroundCoalesceDelay)
+            }
+            return
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
         let unclosedSync = Self.hasUnclosedSynchronizedUpdate(pendingBytes)
         if unclosedSync {
             waitingForSyncEnd = true
-            let now = ProcessInfo.processInfo.systemUptime
             if let started = syncWaitStartedUptime {
                 let elapsed = now - started
                 if elapsed >= Self.syncPendingCoalesceDelay {
@@ -261,7 +347,9 @@ final class MyAgyTerminalView: LocalProcessTerminalView {
             syncWaitStartedUptime = nil
             scheduleFlush(after: 0)
         } else if flushWorkItem == nil {
-            scheduleFlush(after: Self.defaultCoalesceDelay)
+            let isInteractive = (now - lastKeystrokeUptime) <= Self.interactiveWindowSeconds
+            let delay = isInteractive ? Self.defaultCoalesceDelay : Self.streamingCoalesceDelay
+            scheduleFlush(after: delay)
         }
     }
 

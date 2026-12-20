@@ -1,5 +1,6 @@
 import AppKit
 import CoreText
+import Darwin
 import SwiftTerm
 
 enum TerminalLayoutCalculator {
@@ -285,54 +286,44 @@ enum WorkspaceSessionStatusFormatter {
 }
 
 protocol TerminalWorkspaceViewControllerDelegate: AnyObject {
-    func workspaceDidRequestToggleHibernateCurrentSession()
-    func workspaceDidRequestNewSession()
+    func workspaceDidRequestToggleSidebar()
+    func workspaceDidRequestToggleSplitMode()
+    func workspaceDidRequestCloseSecondaryPane()
+    func workspaceDidRequestSwapSplitPanes()
+    func workspaceDidFocusPane(_ slot: WorkspacePaneSlot)
+    func workspaceDidRequestToggleHibernateSession(in slot: WorkspacePaneSlot)
+    func workspaceDidRequestNewSession(in slot: WorkspacePaneSlot, workspacePath: String?)
+    func workspaceDidSelectSessionFromSplitLauncher(_ sessionId: String)
     func workspaceDidToggleFloatingTodoCollapsed()
     func workspaceDidCompleteFloatingTodo(id: String)
     func workspaceDidRequestOpenTodoPanel()
 }
 
-final class TerminalWorkspaceViewController: NSViewController {
+/// Host controller managing single-pane (`primaryPane`) or side-by-side split-pane
+/// (`primaryPane` + lazily instantiated `secondaryPane` in a `WorkspaceSplitView`),
+/// plus the workspace-level floating Todo card.
+final class TerminalWorkspaceViewController: NSViewController, NSSplitViewDelegate {
     weak var delegate: TerminalWorkspaceViewControllerDelegate?
 
-    private let headerView = NSView()
-    private let titleLabel = NSTextField(labelWithString: "")
-    private let sessionStatusBadge = WorkspaceSessionStatusBadgeView()
-    private let todoCapsuleButton = WorkspaceTodoCapsuleButton()
-    private let headerBottomLine = NSView()
-
-    private var badgeTrailingToTodoConstraint: NSLayoutConstraint!
-    private var badgeTrailingToHeaderConstraint: NSLayoutConstraint!
-    private var titleTrailingToTodoConstraint: NSLayoutConstraint!
-    private var titleTrailingToHeaderConstraint: NSLayoutConstraint!
-
-    private let terminalContainer = NSView()
+    private let primaryPane = TerminalPaneViewController(slot: .primary)
+    private var secondaryPane: TerminalPaneViewController?
+    private var splitContainerView: WorkspaceSplitView?
+    private var singlePaneConstraints: [NSLayoutConstraint] = []
+    private var splitContainerConstraints: [NSLayoutConstraint] = []
+    private var activeContentLeadingConstraint: NSLayoutConstraint?
+    private var activeContentTrailingConstraint: NSLayoutConstraint?
+    private var todoFloatingCardTrailingConstraint: NSLayoutConstraint?
     private let todoFloatingCard = WorkspaceTodoFloatingCardView()
-    private let placeholderView = NSView()
-    private let welcomeBadgeView = WelcomeSparkleBadgeView()
-    private let placeholderTitle = NSTextField(labelWithString: "")
-    private let placeholderSubtitle = NSTextField(labelWithString: "")
-    private let placeholderActionButton = NSButton(title: "打开会话", target: nil, action: nil)
-    private let welcomeNewSessionButton = WelcomeActionPillButton(title: "新建会话")
-    private let placeholderHint = NSTextField(labelWithString: "")
-
-    private struct TerminalLayoutConstraints {
-        let top: NSLayoutConstraint
-        let leading: NSLayoutConstraint
-        let trailing: NSLayoutConstraint
-    }
 
     private var currentTheme: AppTheme = ThemeID.claudeCode.theme
-    private var currentSession: SessionItem?
-    private var currentStatusBadge: WorkspaceSessionStatusBadgeModel?
-    private var lastRenderedStatusSignature: String = ""
-    private var totalDiscoveredCount: Int = 0
-    private var greetingAccountName: String?
-    private var isGreetingAccountPrivate: Bool = false
-    private var isShowingWelcomeMode: Bool = false
     private var maxTerminalContentWidth: CGFloat? = nil
-    private var lastReportedContainerWidth: CGFloat = 0
-    private var terminalConstraints: [ObjectIdentifier: TerminalLayoutConstraints] = [:]
+    private var isSidebarCollapsed: Bool = false
+    private var isInspectorVisible: Bool = false
+    private(set) var isSplitMode: Bool = false
+    private(set) var activePane: WorkspacePaneSlot = .primary
+    private var splitRatio: CGFloat = 0.5
+    private var isApplyingSplitLayout: Bool = false
+
     private var floatingTodoItems: [TodoItem] = []
     private var floatingTodoHasWorkspace: Bool = false
     private var isFloatingTodoCollapsed: Bool = false
@@ -340,8 +331,87 @@ final class TerminalWorkspaceViewController: NSViewController {
     var onTerminalContainerWidthChanged: ((CGFloat) -> Void)?
 
     var currentTerminalContainerWidth: CGFloat {
-        terminalContainer.bounds.width
+        if isSplitMode {
+            return view.bounds.width
+        }
+        return primaryPane.currentTerminalContainerWidth
     }
+
+    // MARK: - Testing Inspection Accessors
+
+    var isSidebarCollapsedForTesting: Bool {
+        primaryPane.isSidebarCollapsedForTesting
+    }
+
+    var sidebarToggleTooltipForTesting: String? {
+        primaryPane.sidebarToggleTooltipForTesting
+    }
+
+    var isHeaderLeadingDividerHiddenForTesting: Bool {
+        primaryPane.isHeaderLeadingDividerHiddenForTesting
+    }
+
+    var isSplitModeForTesting: Bool {
+        isSplitMode && secondaryPane != nil && splitContainerView != nil
+    }
+
+    var hasSecondaryPaneAllocatedForTesting: Bool {
+        secondaryPane != nil
+    }
+
+    var splitToggleTooltipForTesting: String? {
+        primaryPane.splitToggleTooltipForTesting
+    }
+
+    var isPrimaryFocusAccentVisibleForTesting: Bool {
+        primaryPane.isFocusAccentLineVisibleForTesting
+    }
+
+    var isSecondaryFocusAccentVisibleForTesting: Bool {
+        secondaryPane?.isFocusAccentLineVisibleForTesting ?? false
+    }
+
+    var isSecondaryQuickLauncherVisibleForTesting: Bool {
+        secondaryPane?.isQuickLauncherVisibleForTesting ?? false
+    }
+
+    var secondaryQuickLauncherCandidateIdsForTesting: [String] {
+        secondaryPane?.quickLauncherCandidateIdsForTesting ?? []
+    }
+
+    var primaryDisplayedTitleForTesting: String {
+        primaryPane.displayedTitleForTesting
+    }
+
+    var secondaryDisplayedTitleForTesting: String? {
+        secondaryPane?.displayedTitleForTesting
+    }
+
+    var workspaceCardInsetsForTesting: NSEdgeInsets {
+        NSEdgeInsets(
+            top: Self.cardVerticalInset,
+            left: currentLeadingInset,
+            bottom: Self.cardVerticalInset,
+            right: currentTrailingInset
+        )
+    }
+
+    var primaryPaneCornerRadiusForTesting: CGFloat {
+        primaryPane.view.layer?.cornerRadius ?? 0
+    }
+
+    private static let cardVerticalInset: CGFloat = 10
+    private static let cardOuterHorizontalInset: CGFloat = 10
+
+    private var currentLeadingInset: CGFloat {
+        isSidebarCollapsed ? Self.cardOuterHorizontalInset : 0
+    }
+
+    private var currentTrailingInset: CGFloat {
+        isInspectorVisible ? 0 : Self.cardOuterHorizontalInset
+    }
+
+    // MARK: - Lifecycle
 
     override func loadView() {
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 820, height: 600))
@@ -351,154 +421,107 @@ final class TerminalWorkspaceViewController: NSViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        setupHeader()
-        setupTerminalContainer()
-        setupPlaceholder()
         setupTodoFloatingCard()
+        addChild(primaryPane)
+        wirePaneCallbacks(primaryPane)
+        mountSinglePanePrimary()
+        primaryPane.setSplitAppearance(isSplit: false, isFocused: true)
         applyTheme(currentTheme)
     }
 
-    override func viewDidAppear() {
-        super.viewDidAppear()
-        for subview in terminalContainer.subviews {
-            if let term = subview as? LocalProcessTerminalView, !term.isHidden {
-                enableMetalIfNeeded(on: term)
-                updateTerminalAlignment(for: term)
-            }
-        }
-        reportContainerWidthIfChanged()
+    // MARK: - Sidebar & Split Mode Controls
+
+    func setSidebarCollapsed(_ collapsed: Bool) {
+        isSidebarCollapsed = collapsed
+        primaryPane.setSidebarCollapsed(collapsed)
+        updateOuterCardHorizontalInsets()
     }
 
-    override func viewDidLayout() {
-        super.viewDidLayout()
-        pruneStaleTerminalConstraints()
-        for subview in terminalContainer.subviews {
-            if let term = subview as? LocalProcessTerminalView {
-                updateTerminalAlignment(for: term)
+    func setInspectorVisible(_ visible: Bool) {
+        guard isInspectorVisible != visible else { return }
+        isInspectorVisible = visible
+        updateOuterCardHorizontalInsets()
+    }
+
+    private func updateOuterCardHorizontalInsets() {
+        let leading = currentLeadingInset
+        let trailing = currentTrailingInset
+        if let leadingC = activeContentLeadingConstraint, abs(leadingC.constant - leading) > 0.25 {
+            leadingC.constant = leading
+        }
+        if let trailingC = activeContentTrailingConstraint, abs(trailingC.constant - (-trailing)) > 0.25 {
+            trailingC.constant = -trailing
+        }
+        if let todoTrailing = todoFloatingCardTrailingConstraint {
+            let targetTodoTrailing = -(trailing + 12)
+            if abs(todoTrailing.constant - targetTodoTrailing) > 0.25 {
+                todoTrailing.constant = targetTodoTrailing
             }
         }
-        reportContainerWidthIfChanged()
+    }
+
+    func setSplitMode(_ enabled: Bool, activePane targetActive: WorkspacePaneSlot = .primary) {
+        guard isSplitMode != enabled else {
+            setActivePane(targetActive)
+            return
+        }
+        isSplitMode = enabled
+        activePane = enabled ? targetActive : .primary
+
+        if enabled {
+            mountSplitPanes()
+        } else {
+            teardownSplitPanesToSingle()
+        }
+
+        primaryPane.setSplitAppearance(isSplit: isSplitMode, isFocused: activePane == .primary)
+        secondaryPane?.setSplitAppearance(isSplit: true, isFocused: activePane == .secondary)
+        syncTodoCapsuleAcrossPanes()
+        refreshActiveTerminalLayout()
+    }
+
+    func setActivePane(_ slot: WorkspacePaneSlot) {
+        let resolved: WorkspacePaneSlot = isSplitMode ? slot : .primary
+        activePane = resolved
+        primaryPane.setSplitAppearance(isSplit: isSplitMode, isFocused: resolved == .primary)
+        secondaryPane?.setSplitAppearance(isSplit: true, isFocused: resolved == .secondary)
     }
 
     func setMaxTerminalContentWidth(_ maxWidth: CGFloat?) {
         guard maxTerminalContentWidth != maxWidth else { return }
         maxTerminalContentWidth = maxWidth
-        for subview in terminalContainer.subviews {
-            if let term = subview as? LocalProcessTerminalView {
-                updateTerminalAlignment(for: term)
-            }
-        }
-        terminalContainer.layoutSubtreeIfNeeded()
-        refreshActiveTerminalLayout()
+        primaryPane.setMaxTerminalContentWidth(maxWidth)
+        secondaryPane?.setMaxTerminalContentWidth(maxWidth)
     }
 
     func expectedTerminalFrame(for font: NSFont) -> NSRect {
-        let scale = view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        return TerminalLayoutCalculator.expectedTerminalFrame(
-            containerBounds: terminalContainer.bounds,
-            font: font,
-            backingScale: scale,
-            maxContentWidth: maxTerminalContentWidth
-        )
+        expectedTerminalFrame(for: font, in: .primary)
+    }
+
+    func expectedTerminalFrame(for font: NSFont, in slot: WorkspacePaneSlot) -> NSRect {
+        let fallbackHalf: CGFloat? = isSplitMode ? max(240, floor((view.bounds.width - 1) * 0.5)) : nil
+        switch slot {
+        case .primary:
+            return primaryPane.expectedTerminalFrame(for: font, fallbackContainerWidth: fallbackHalf)
+        case .secondary:
+            if let secondary = secondaryPane {
+                return secondary.expectedTerminalFrame(for: font, fallbackContainerWidth: fallbackHalf)
+            }
+            return primaryPane.expectedTerminalFrame(for: font, fallbackContainerWidth: fallbackHalf)
+        }
     }
 
     func refreshActiveTerminalLayout() {
-        for subview in terminalContainer.subviews {
-            if let term = subview as? LocalProcessTerminalView, !term.isHidden {
-                updateTerminalAlignment(for: term)
-                if let myAgyTerm = term as? MyAgyTerminalView {
-                    DispatchQueue.main.async { [weak myAgyTerm] in
-                        guard let myAgyTerm, !myAgyTerm.isHidden else { return }
-                        myAgyTerm.syncWindowSizeToProcess(force: false)
-                    }
-                }
-            }
-        }
-    }
-
-    private func reportContainerWidthIfChanged() {
-        let w = terminalContainer.bounds.width
-        guard w >= 160, abs(w - lastReportedContainerWidth) >= 1.0 else { return }
-        lastReportedContainerWidth = w
-        onTerminalContainerWidthChanged?(w)
-    }
-
-    private func enableMetalIfNeeded(on terminalView: LocalProcessTerminalView) {
-        #if canImport(MetalKit)
-        // SwiftTerm 1.21.0's experimental Metal renderer causes typing flicker on Intel GPUs
-        // (single-frame semaphore drops + full-screen invalidation on synchronized output end).
-        // Default to CoreGraphics with partial-dirty-rect redraws; keep Metal opt-in for testing.
-        guard ProcessInfo.processInfo.environment["MYAGY_ENABLE_METAL"] == "1" else { return }
-        guard terminalView.window != nil, !terminalView.isUsingMetalRenderer else { return }
-        terminalView.metalBufferingMode = .perRowPersistent
-        try? terminalView.setUseMetal(true)
-        #endif
-    }
-
-    private func updateTerminalAlignment(for terminalView: LocalProcessTerminalView) {
-        guard let constraints = terminalConstraints[ObjectIdentifier(terminalView)] else { return }
-        let containerBounds = terminalContainer.bounds
-
-        if containerBounds.width > 0 {
-            let horiz = TerminalLayoutCalculator.computeHorizontalLayout(
-                containerWidth: containerBounds.width,
-                maxContentWidth: maxTerminalContentWidth
-            )
-            if abs(constraints.leading.constant - horiz.inset) > 0.25 {
-                constraints.leading.constant = horiz.inset
-            }
-            if abs(constraints.trailing.constant - (-horiz.inset)) > 0.25 {
-                constraints.trailing.constant = -horiz.inset
-            }
-        }
-
-        let containerHeight = containerBounds.height
-        guard containerHeight > 0 else { return }
-
-        let scale = view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        let rows = max(1, terminalView.terminal.rows)
-        let optimalHeight = terminalView.getOptimalFrameSize().height
-        let measuredCellHeight = optimalHeight / CGFloat(rows)
-        let cellHeight = (measuredCellHeight.isFinite && measuredCellHeight >= 6)
-            ? measuredCellHeight
-            : TerminalLayoutCalculator.cellHeight(for: terminalView.font, backingScale: scale)
-
-        let desiredTop = TerminalLayoutCalculator.computeTopPadding(
-            containerHeight: containerHeight,
-            cellHeight: cellHeight,
-            backingScale: scale
-        )
-        if abs(constraints.top.constant - desiredTop) > 0.25 {
-            constraints.top.constant = desiredTop
-        }
-    }
-
-    private func pruneStaleTerminalConstraints() {
-        guard !terminalConstraints.isEmpty else { return }
-        let liveIds = Set(terminalContainer.subviews.map { ObjectIdentifier($0) })
-        terminalConstraints = terminalConstraints.filter { liveIds.contains($0.key) }
+        primaryPane.refreshActiveTerminalLayout()
+        secondaryPane?.refreshActiveTerminalLayout()
     }
 
     func applyTheme(_ theme: AppTheme) {
         currentTheme = theme
-        view.layer?.backgroundColor = theme.terminalBackground.cgColor
-        headerView.layer?.backgroundColor = theme.headerBackground.cgColor
-        headerBottomLine.layer?.backgroundColor = theme.borderColor.cgColor
-        terminalContainer.layer?.backgroundColor = theme.terminalBackground.cgColor
-        placeholderView.layer?.backgroundColor = theme.terminalBackground.cgColor
-
-        titleLabel.font = AppFonts.ui(13.5, weight: .semibold)
-        titleLabel.textColor = theme.primaryText
-        renderSessionStatusBadge(force: true)
-        welcomeBadgeView.applyTheme(theme)
-        welcomeNewSessionButton.applyTheme(theme)
-        applyPlaceholderTypography(for: theme)
-
-        todoCapsuleButton.update(
-            count: floatingTodoItems.count,
-            isExpanded: !isFloatingTodoCollapsed,
-            theme: theme
-        )
+        view.layer?.backgroundColor = theme.sidebarBackground.cgColor
+        splitContainerView?.applyTheme(theme)
+        primaryPane.applyTheme(theme)
+        secondaryPane?.applyTheme(theme)
         if !todoFloatingCard.isHidden {
             todoFloatingCard.applyTheme(theme, items: floatingTodoItems)
         }
@@ -513,15 +536,7 @@ final class TerminalWorkspaceViewController: NSViewController {
         floatingTodoHasWorkspace = hasWorkspace
         isFloatingTodoCollapsed = isCollapsed
 
-        todoCapsuleButton.isHidden = !hasWorkspace
-        updateHeaderTrailingConstraints()
-        if hasWorkspace {
-            todoCapsuleButton.update(
-                count: items.count,
-                isExpanded: !isCollapsed,
-                theme: currentTheme
-            )
-        }
+        syncTodoCapsuleAcrossPanes()
 
         let shouldShowCard = hasWorkspace && !items.isEmpty && !isCollapsed
         todoFloatingCard.isHidden = !shouldShowCard
@@ -531,95 +546,27 @@ final class TerminalWorkspaceViewController: NSViewController {
     }
 
     func updateGreetingContext(accountName: String?, isAccountPrivate: Bool) {
-        let changed = (greetingAccountName != accountName) || (isGreetingAccountPrivate != isAccountPrivate)
-        greetingAccountName = accountName
-        isGreetingAccountPrivate = isAccountPrivate
-        if changed && currentSession == nil && !placeholderView.isHidden {
-            renderWelcomeGreeting()
-        }
+        primaryPane.updateGreetingContext(accountName: accountName, isAccountPrivate: isAccountPrivate)
     }
 
     func refreshGreetingIfVisible() {
-        if currentSession == nil && !placeholderView.isHidden {
-            renderWelcomeGreeting()
-        }
-    }
-
-    private func applyPlaceholderTypography(for theme: AppTheme) {
-        if isShowingWelcomeMode {
-            placeholderTitle.font = AppFonts.ui(24, weight: .semibold)
-            placeholderTitle.textColor = theme.primaryText
-            placeholderSubtitle.font = AppFonts.ui(14, weight: .regular)
-            placeholderSubtitle.textColor = theme.secondaryText
-        } else {
-            placeholderTitle.font = AppFonts.ui(15.5, weight: .semibold)
-            placeholderTitle.textColor = theme.primaryText
-            placeholderSubtitle.font = AppFonts.ui(12.5, weight: .regular)
-            placeholderSubtitle.textColor = theme.secondaryText
-        }
-        placeholderActionButton.font = AppFonts.ui(12.5, weight: .medium)
-        placeholderHint.font = AppFonts.ui(11.5, weight: .regular)
-        placeholderHint.textColor = theme.secondaryText.withAlphaComponent(0.75)
-    }
-
-    private func renderWelcomeGreeting() {
-        isShowingWelcomeMode = true
-        applyPlaceholderTypography(for: currentTheme)
-
-        welcomeBadgeView.isHidden = false
-        placeholderTitle.stringValue = WelcomeGreetingFormatter.headline(
-            accountName: greetingAccountName,
-            isPrivate: isGreetingAccountPrivate
-        )
-        placeholderSubtitle.stringValue = WelcomeGreetingFormatter.promptSubtitle()
-        placeholderActionButton.isHidden = true
-        welcomeNewSessionButton.isHidden = false
-        if totalDiscoveredCount > 0 {
-            placeholderHint.stringValue = "已发现 \(totalDiscoveredCount) 个历史会话 · 从左侧选择继续，或按 ⌘N 新建"
-        } else {
-            placeholderHint.stringValue = "点击上方按钮或按 ⌘N 开始你的第一个对话"
-        }
-        placeholderHint.isHidden = false
+        primaryPane.refreshGreetingIfVisible()
     }
 
     func updateSessionStatus(_ status: WorkspaceSessionStatusBadgeModel?) {
-        currentStatusBadge = status
-        renderSessionStatusBadge(force: false)
+        updateSessionStatus(status, for: .primary)
     }
 
-    private func renderSessionStatusBadge(force: Bool) {
-        let stateKey: String
-        if let status = currentStatusBadge {
-            stateKey = "\(status.kind)|\(status.displayText)|\(status.tooltip)"
-        } else {
-            stateKey = "hidden"
+    func updateSessionStatus(_ status: WorkspaceSessionStatusBadgeModel?, for slot: WorkspacePaneSlot) {
+        switch slot {
+        case .primary:
+            primaryPane.updateSessionStatus(status)
+        case .secondary:
+            secondaryPane?.updateSessionStatus(status)
         }
-        let sig = "\(stateKey)|\(currentTheme.id.rawValue)|\(AppFonts.uiFamily)|\(AppFonts.uiSize)"
-        if !force && sig == lastRenderedStatusSignature {
-            return
-        }
-        lastRenderedStatusSignature = sig
-
-        if let status = currentStatusBadge {
-            sessionStatusBadge.isHidden = false
-            sessionStatusBadge.render(model: status, theme: currentTheme)
-        } else {
-            sessionStatusBadge.isHidden = true
-        }
-        updateHeaderTrailingConstraints()
     }
 
-    private func updateHeaderTrailingConstraints() {
-        guard badgeTrailingToTodoConstraint != nil else { return }
-        let showBadge = !sessionStatusBadge.isHidden
-        let showTodo = !todoCapsuleButton.isHidden
-
-        badgeTrailingToTodoConstraint.isActive = showBadge && showTodo
-        badgeTrailingToHeaderConstraint.isActive = showBadge && !showTodo
-        titleTrailingToTodoConstraint.isActive = !showBadge && showTodo
-        titleTrailingToHeaderConstraint.isActive = !showBadge && !showTodo
-    }
-
+    /// Single-pane rendering convenience method (preserves existing call sites and self-tests).
     func showSession(
         _ session: SessionItem?,
         terminalView: LocalProcessTerminalView?,
@@ -629,259 +576,154 @@ final class TerminalWorkspaceViewController: NSViewController {
         isPrivate: Bool = false,
         statusBadge: WorkspaceSessionStatusBadgeModel? = nil
     ) {
-        self.currentSession = session
-        self.totalDiscoveredCount = totalDiscoveredCount
-        _ = runtimeState
-
+        var detachedAny = false
         for mounted in allMountedViews where mounted !== terminalView {
             mounted.isHidden = true
-        }
-
-        guard let session else {
-            titleLabel.stringValue = ""
-            titleLabel.toolTip = nil
-            updateSessionStatus(nil)
-
-            renderWelcomeGreeting()
-            placeholderView.isHidden = false
-            return
-        }
-
-        titleLabel.stringValue = isPrivate ? SessionStore.privacyMask : session.title
-        titleLabel.toolTip = isPrivate ? SessionStore.privacyMask : session.effectiveWorkingDirectory
-        updateSessionStatus(statusBadge)
-
-        if let terminalView {
-            if terminalView.superview !== terminalContainer {
-                terminalContainer.addSubview(terminalView)
-                let scale = view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-                let initialTop = TerminalLayoutCalculator.computeTopPadding(
-                    containerHeight: terminalContainer.bounds.height,
-                    cellHeight: TerminalLayoutCalculator.cellHeight(for: terminalView.font, backingScale: scale),
-                    backingScale: scale
-                )
-                let initialHoriz = TerminalLayoutCalculator.computeHorizontalLayout(
-                    containerWidth: terminalContainer.bounds.width,
-                    maxContentWidth: maxTerminalContentWidth
-                )
-                let topConstraint = terminalView.topAnchor.constraint(
-                    equalTo: terminalContainer.topAnchor,
-                    constant: initialTop
-                )
-                let leadingConstraint = terminalView.leadingAnchor.constraint(
-                    equalTo: terminalContainer.leadingAnchor,
-                    constant: initialHoriz.inset
-                )
-                let trailingConstraint = terminalView.trailingAnchor.constraint(
-                    equalTo: terminalContainer.trailingAnchor,
-                    constant: -initialHoriz.inset
-                )
-                terminalConstraints[ObjectIdentifier(terminalView)] = TerminalLayoutConstraints(
-                    top: topConstraint,
-                    leading: leadingConstraint,
-                    trailing: trailingConstraint
-                )
-                NSLayoutConstraint.activate([
-                    topConstraint,
-                    terminalView.bottomAnchor.constraint(
-                        equalTo: terminalContainer.bottomAnchor,
-                        constant: -TerminalLayoutCalculator.bottomPadding
-                    ),
-                    leadingConstraint,
-                    trailingConstraint,
-                ])
+            if mounted.superview != nil {
+                mounted.removeFromSuperview()
+                detachedAny = true
             }
-            terminalView.isHidden = false
-            placeholderView.isHidden = true
-            enableMetalIfNeeded(on: terminalView)
-            updateTerminalAlignment(for: terminalView)
-            view.window?.makeFirstResponder(terminalView)
-            if let myAgyTerm = terminalView as? MyAgyTerminalView {
-                DispatchQueue.main.async { [weak self, weak myAgyTerm] in
-                    guard let self, let myAgyTerm, !myAgyTerm.isHidden else { return }
-                    self.updateTerminalAlignment(for: myAgyTerm)
-                    myAgyTerm.syncWindowSizeToProcess(force: false)
-                }
-            }
-        } else {
-            isShowingWelcomeMode = false
-            applyPlaceholderTypography(for: currentTheme)
-            welcomeBadgeView.isHidden = true
-            welcomeNewSessionButton.isHidden = true
-            placeholderHint.isHidden = true
-            placeholderTitle.stringValue = "当前会话已休眠，后台内存已释放"
-            placeholderSubtitle.stringValue = isPrivate ? SessionStore.privacyMask : session.displayPath
-            placeholderActionButton.title = "恢复此会话"
-            placeholderActionButton.isHidden = false
-            placeholderView.isHidden = false
         }
+        if detachedAny {
+            DispatchQueue.global(qos: .utility).async {
+                malloc_zone_pressure_relief(nil, 0)
+            }
+        }
+        let model = WorkspacePaneRenderModel(
+            session: session,
+            terminalView: terminalView,
+            runtimeState: runtimeState,
+            totalDiscoveredCount: totalDiscoveredCount,
+            isPrivate: isPrivate,
+            statusBadge: statusBadge
+        )
+        primaryPane.render(model: model, shouldFocusTerminal: true)
+    }
+
+    /// Split-pane rendering method: keeps both panes' terminal views visible while hiding
+    /// all other background terminal views cleanly, and updates the secondary Quick Split Launcher.
+    func showSplitPanes(
+        primary: WorkspacePaneRenderModel,
+        secondary: WorkspacePaneRenderModel,
+        allMountedViews: [LocalProcessTerminalView],
+        quickLauncherCandidates: [SplitQuickPickCandidate],
+        primaryWorkspacePath: String?,
+        primaryWorkspaceDisplayName: String?,
+        focusSlot: WorkspacePaneSlot?
+    ) {
+        var visibleIds: Set<ObjectIdentifier> = []
+        if let v1 = primary.terminalView { visibleIds.insert(ObjectIdentifier(v1)) }
+        if let v2 = secondary.terminalView { visibleIds.insert(ObjectIdentifier(v2)) }
+
+        var detachedAny = false
+        for mounted in allMountedViews where !visibleIds.contains(ObjectIdentifier(mounted)) {
+            mounted.isHidden = true
+            if mounted.superview != nil {
+                mounted.removeFromSuperview()
+                detachedAny = true
+            }
+        }
+        if detachedAny {
+            DispatchQueue.global(qos: .utility).async {
+                malloc_zone_pressure_relief(nil, 0)
+            }
+        }
+
+        secondaryPane?.updateQuickLauncherContext(
+            candidates: quickLauncherCandidates,
+            primaryWorkspacePath: primaryWorkspacePath,
+            primaryWorkspaceDisplayName: primaryWorkspaceDisplayName
+        )
+
+        primaryPane.render(model: primary, shouldFocusTerminal: focusSlot == .primary)
+        secondaryPane?.render(model: secondary, shouldFocusTerminal: focusSlot == .secondary)
     }
 
     func focusActiveTerminal(from views: [LocalProcessTerminalView]) {
+        if isSplitMode {
+            if focusTerminal(for: activePane) {
+                return
+            }
+            let other: WorkspacePaneSlot = (activePane == .primary) ? .secondary : .primary
+            if focusTerminal(for: other) {
+                return
+            }
+        }
+        if primaryPane.focusVisibleTerminal() {
+            return
+        }
         if let active = views.first(where: { !$0.isHidden }) {
             view.window?.makeFirstResponder(active)
         }
     }
 
-    // MARK: - Setup
+    @discardableResult
+    func focusTerminal(for slot: WorkspacePaneSlot) -> Bool {
+        switch slot {
+        case .primary:
+            return primaryPane.focusVisibleTerminal()
+        case .secondary:
+            return secondaryPane?.focusVisibleTerminal() ?? false
+        }
+    }
 
-    private func setupHeader() {
-        headerView.translatesAutoresizingMaskIntoConstraints = false
-        headerView.wantsLayer = true
+    // MARK: - NSSplitViewDelegate
 
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.font = AppFonts.ui(13.5, weight: .semibold)
-        titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
+        let minPane: CGFloat = min(320, max(160, floor(splitView.bounds.width * 0.32)))
+        return max(proposedMinimumPosition, minPane)
+    }
 
-        sessionStatusBadge.translatesAutoresizingMaskIntoConstraints = false
-        sessionStatusBadge.isHidden = true
-        sessionStatusBadge.setContentHuggingPriority(.required, for: .horizontal)
-        sessionStatusBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
+    func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
+        let minPane: CGFloat = min(320, max(160, floor(splitView.bounds.width * 0.32)))
+        return min(proposedMaximumPosition, max(minPane, splitView.bounds.width - minPane))
+    }
 
-        todoCapsuleButton.translatesAutoresizingMaskIntoConstraints = false
-        todoCapsuleButton.isHidden = true
-        todoCapsuleButton.setContentHuggingPriority(.required, for: .horizontal)
-        todoCapsuleButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-        todoCapsuleButton.onTap = { [weak self] in
-            guard let self else { return }
-            if self.floatingTodoItems.isEmpty {
-                self.delegate?.workspaceDidRequestOpenTodoPanel()
-            } else {
-                self.delegate?.workspaceDidToggleFloatingTodoCollapsed()
+    func splitView(_ splitView: NSSplitView, resizeSubviewsWithOldSize oldSize: NSSize) {
+        guard splitView.subviews.count == 2 else {
+            splitView.adjustSubviews()
+            return
+        }
+        let divider = splitView.dividerThickness
+        let newWidth = splitView.bounds.width
+        let newHeight = splitView.bounds.height
+        let available = max(0, newWidth - divider)
+        guard available > 0 else {
+            splitView.adjustSubviews()
+            return
+        }
+
+        let minPane: CGFloat = min(320, max(160, floor(newWidth * 0.32)))
+        let rawLeft = floor(available * splitRatio)
+        let clampedLeft = max(minPane, min(available - minPane, rawLeft))
+        let rightWidth = max(0, available - clampedLeft)
+
+        isApplyingSplitLayout = true
+        splitView.subviews[0].frame = NSRect(x: 0, y: 0, width: clampedLeft, height: newHeight)
+        splitView.subviews[1].frame = NSRect(x: clampedLeft + divider, y: 0, width: rightWidth, height: newHeight)
+        isApplyingSplitLayout = false
+    }
+
+    func splitViewDidResizeSubviews(_ notification: Notification) {
+        guard !isApplyingSplitLayout,
+              let splitView = splitContainerView,
+              splitView.subviews.count == 2 else {
+            return
+        }
+        let available = splitView.bounds.width - splitView.dividerThickness
+        if available > 100 {
+            let ratio = splitView.subviews[0].frame.width / available
+            if ratio.isFinite, ratio > 0.15, ratio < 0.85 {
+                splitRatio = ratio
             }
         }
-
-        headerBottomLine.translatesAutoresizingMaskIntoConstraints = false
-        headerBottomLine.wantsLayer = true
-
-        headerView.addSubview(titleLabel)
-        headerView.addSubview(sessionStatusBadge)
-        headerView.addSubview(todoCapsuleButton)
-        headerView.addSubview(headerBottomLine)
-
-        view.addSubview(headerView)
-
-        badgeTrailingToTodoConstraint = sessionStatusBadge.trailingAnchor.constraint(
-            lessThanOrEqualTo: todoCapsuleButton.leadingAnchor,
-            constant: -10
-        )
-        badgeTrailingToHeaderConstraint = sessionStatusBadge.trailingAnchor.constraint(
-            lessThanOrEqualTo: headerView.trailingAnchor,
-            constant: -12
-        )
-        titleTrailingToTodoConstraint = titleLabel.trailingAnchor.constraint(
-            lessThanOrEqualTo: todoCapsuleButton.leadingAnchor,
-            constant: -10
-        )
-        titleTrailingToHeaderConstraint = titleLabel.trailingAnchor.constraint(
-            lessThanOrEqualTo: headerView.trailingAnchor,
-            constant: -12
-        )
-
-        NSLayoutConstraint.activate([
-            headerView.topAnchor.constraint(equalTo: view.topAnchor),
-            headerView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            headerView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            headerView.heightAnchor.constraint(equalToConstant: 38),
-
-            titleLabel.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 14),
-            titleLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
-
-            sessionStatusBadge.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 8),
-            sessionStatusBadge.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
-
-            todoCapsuleButton.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -12),
-            todoCapsuleButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
-
-            headerBottomLine.leadingAnchor.constraint(equalTo: headerView.leadingAnchor),
-            headerBottomLine.trailingAnchor.constraint(equalTo: headerView.trailingAnchor),
-            headerBottomLine.bottomAnchor.constraint(equalTo: headerView.bottomAnchor),
-            headerBottomLine.heightAnchor.constraint(equalToConstant: 1),
-        ])
-        updateHeaderTrailingConstraints()
-    }
-
-    private func setupTerminalContainer() {
-        terminalContainer.translatesAutoresizingMaskIntoConstraints = false
-        terminalContainer.wantsLayer = true
-        view.addSubview(terminalContainer)
-
-        NSLayoutConstraint.activate([
-            terminalContainer.topAnchor.constraint(equalTo: headerView.bottomAnchor),
-            terminalContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            terminalContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            terminalContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-        ])
-    }
-
-    private func setupPlaceholder() {
-        placeholderView.translatesAutoresizingMaskIntoConstraints = false
-        placeholderView.wantsLayer = true
-        placeholderView.isHidden = true
-
-        welcomeBadgeView.translatesAutoresizingMaskIntoConstraints = false
-
-        placeholderTitle.translatesAutoresizingMaskIntoConstraints = false
-        placeholderTitle.font = AppFonts.ui(24, weight: .semibold)
-        placeholderTitle.alignment = .center
-
-        placeholderSubtitle.translatesAutoresizingMaskIntoConstraints = false
-        placeholderSubtitle.font = AppFonts.ui(14, weight: .regular)
-        placeholderSubtitle.alignment = .center
-
-        placeholderActionButton.translatesAutoresizingMaskIntoConstraints = false
-        placeholderActionButton.bezelStyle = .rounded
-        placeholderActionButton.controlSize = .large
-        placeholderActionButton.font = AppFonts.ui(12.5, weight: .medium)
-        placeholderActionButton.target = self
-        placeholderActionButton.action = #selector(handlePlaceholderAction)
-
-        welcomeNewSessionButton.translatesAutoresizingMaskIntoConstraints = false
-        welcomeNewSessionButton.onTap = { [weak self] in
-            self?.delegate?.workspaceDidRequestNewSession()
+        refreshActiveTerminalLayout()
+        if view.bounds.width >= 160 {
+            onTerminalContainerWidthChanged?(view.bounds.width)
         }
-
-        placeholderHint.translatesAutoresizingMaskIntoConstraints = false
-        placeholderHint.font = AppFonts.ui(11.5, weight: .regular)
-        placeholderHint.alignment = .center
-
-        let stack = NSStackView(views: [
-            welcomeBadgeView,
-            placeholderTitle,
-            placeholderSubtitle,
-            placeholderActionButton,
-            welcomeNewSessionButton,
-            placeholderHint,
-        ])
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.orientation = .vertical
-        stack.alignment = .centerX
-        stack.spacing = 10
-        stack.setCustomSpacing(16, after: welcomeBadgeView)
-        stack.setCustomSpacing(8, after: placeholderTitle)
-        stack.setCustomSpacing(20, after: placeholderSubtitle)
-        stack.setCustomSpacing(14, after: welcomeNewSessionButton)
-
-        placeholderView.addSubview(stack)
-        terminalContainer.addSubview(placeholderView)
-
-        NSLayoutConstraint.activate([
-            placeholderView.topAnchor.constraint(equalTo: terminalContainer.topAnchor),
-            placeholderView.bottomAnchor.constraint(equalTo: terminalContainer.bottomAnchor),
-            placeholderView.leadingAnchor.constraint(equalTo: terminalContainer.leadingAnchor),
-            placeholderView.trailingAnchor.constraint(equalTo: terminalContainer.trailingAnchor),
-
-            welcomeBadgeView.widthAnchor.constraint(equalToConstant: 44),
-            welcomeBadgeView.heightAnchor.constraint(equalToConstant: 44),
-
-            stack.centerXAnchor.constraint(equalTo: placeholderView.centerXAnchor),
-            stack.centerYAnchor.constraint(equalTo: placeholderView.centerYAnchor, constant: -14),
-            stack.leadingAnchor.constraint(greaterThanOrEqualTo: placeholderView.leadingAnchor, constant: 24),
-            stack.trailingAnchor.constraint(lessThanOrEqualTo: placeholderView.trailingAnchor, constant: -24),
-        ])
     }
+
+    // MARK: - Private Layout & Wiring
 
     private func setupTodoFloatingCard() {
         todoFloatingCard.translatesAutoresizingMaskIntoConstraints = false
@@ -896,24 +738,433 @@ final class TerminalWorkspaceViewController: NSViewController {
             self?.delegate?.workspaceDidToggleFloatingTodoCollapsed()
         }
 
-        // Mounted as a sibling above terminalContainer so new terminalViews never cover it
-        // and terminalContainer.subviews stays exclusively terminal views + placeholder.
+        // Always stays topmost above primaryPane / splitContainerView so terminal views never cover it.
         view.addSubview(todoFloatingCard)
 
+        let trailingC = todoFloatingCard.trailingAnchor.constraint(
+            equalTo: view.trailingAnchor,
+            constant: -(currentTrailingInset + 12)
+        )
+        todoFloatingCardTrailingConstraint = trailingC
+
         NSLayoutConstraint.activate([
-            todoFloatingCard.topAnchor.constraint(equalTo: headerView.bottomAnchor, constant: 8),
-            todoFloatingCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            todoFloatingCard.topAnchor.constraint(
+                equalTo: view.topAnchor,
+                constant: Self.cardVerticalInset + 38 + 8
+            ),
+            trailingC,
         ])
     }
 
-    // MARK: - Actions
+    private func wirePaneCallbacks(_ pane: TerminalPaneViewController) {
+        pane.onRequestToggleSidebar = { [weak self] in
+            self?.delegate?.workspaceDidRequestToggleSidebar()
+        }
+        pane.onRequestToggleSplit = { [weak self] in
+            self?.delegate?.workspaceDidRequestToggleSplitMode()
+        }
+        pane.onRequestSwapPanes = { [weak self] in
+            self?.delegate?.workspaceDidRequestSwapSplitPanes()
+        }
+        pane.onRequestCloseSplit = { [weak self] in
+            self?.delegate?.workspaceDidRequestCloseSecondaryPane()
+        }
+        pane.onRequestFocusPane = { [weak self] slot in
+            self?.delegate?.workspaceDidFocusPane(slot)
+        }
+        pane.onRequestToggleHibernate = { [weak self] slot in
+            self?.delegate?.workspaceDidRequestToggleHibernateSession(in: slot)
+        }
+        pane.onRequestNewSession = { [weak self] slot, wsPath in
+            self?.delegate?.workspaceDidRequestNewSession(in: slot, workspacePath: wsPath)
+        }
+        pane.onSelectQuickLauncherSession = { [weak self] sessionId in
+            self?.delegate?.workspaceDidSelectSessionFromSplitLauncher(sessionId)
+        }
+        pane.onRequestTodoCapsuleTap = { [weak self] in
+            guard let self else { return }
+            if self.floatingTodoItems.isEmpty {
+                self.delegate?.workspaceDidRequestOpenTodoPanel()
+            } else {
+                self.delegate?.workspaceDidToggleFloatingTodoCollapsed()
+            }
+        }
+        if pane.slot == .primary {
+            pane.onContainerWidthChanged = { [weak self] width in
+                guard let self else { return }
+                let reported = self.isSplitMode ? self.view.bounds.width : width
+                if reported >= 160 {
+                    self.onTerminalContainerWidthChanged?(reported)
+                }
+            }
+        }
+    }
 
-    @objc private func handlePlaceholderAction() {
-        delegate?.workspaceDidRequestToggleHibernateCurrentSession()
+    private func mountSinglePanePrimary() {
+        let pView = primaryPane.view
+        if pView.superview != nil {
+            pView.removeFromSuperview()
+        }
+        pView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(pView, positioned: .below, relativeTo: todoFloatingCard)
+
+        let leadingC = pView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: currentLeadingInset)
+        let trailingC = pView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -currentTrailingInset)
+        activeContentLeadingConstraint = leadingC
+        activeContentTrailingConstraint = trailingC
+
+        singlePaneConstraints = [
+            pView.topAnchor.constraint(equalTo: view.topAnchor, constant: Self.cardVerticalInset),
+            leadingC,
+            trailingC,
+            pView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -Self.cardVerticalInset),
+        ]
+        NSLayoutConstraint.activate(singlePaneConstraints)
+    }
+
+    private func mountSplitPanes() {
+        NSLayoutConstraint.deactivate(singlePaneConstraints)
+        singlePaneConstraints.removeAll()
+        activeContentLeadingConstraint = nil
+        activeContentTrailingConstraint = nil
+        primaryPane.view.removeFromSuperview()
+
+        let secondary = TerminalPaneViewController(slot: .secondary)
+        addChild(secondary)
+        wirePaneCallbacks(secondary)
+        secondary.setMaxTerminalContentWidth(maxTerminalContentWidth)
+        secondary.applyTheme(currentTheme)
+        secondaryPane = secondary
+
+        let split = WorkspaceSplitView()
+        split.isVertical = true
+        split.dividerStyle = .thin
+        split.translatesAutoresizingMaskIntoConstraints = false
+        split.delegate = self
+        split.applyTheme(currentTheme)
+        split.onDividerDoubleClicked = { [weak self] in
+            self?.equalizeSplitDivider()
+        }
+        splitContainerView = split
+
+        let bounds = view.bounds
+        let width = max(400, bounds.width - currentLeadingInset - currentTrailingInset)
+        let height = max(200, bounds.height - Self.cardVerticalInset * 2)
+        splitRatio = 0.5
+        let halfW = floor((width - split.dividerThickness) * 0.5)
+
+        let pView = primaryPane.view
+        pView.translatesAutoresizingMaskIntoConstraints = true
+        pView.autoresizingMask = [.width, .height]
+        pView.frame = NSRect(x: 0, y: 0, width: halfW, height: height)
+
+        let sView = secondary.view
+        sView.translatesAutoresizingMaskIntoConstraints = true
+        sView.autoresizingMask = [.width, .height]
+        sView.frame = NSRect(x: halfW + split.dividerThickness, y: 0, width: max(160, width - halfW - split.dividerThickness), height: height)
+
+        isApplyingSplitLayout = true
+        split.addSubview(pView)
+        split.addSubview(sView)
+
+        view.addSubview(split, positioned: .below, relativeTo: todoFloatingCard)
+        let leadingC = split.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: currentLeadingInset)
+        let trailingC = split.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -currentTrailingInset)
+        activeContentLeadingConstraint = leadingC
+        activeContentTrailingConstraint = trailingC
+
+        splitContainerConstraints = [
+            split.topAnchor.constraint(equalTo: view.topAnchor, constant: Self.cardVerticalInset),
+            leadingC,
+            trailingC,
+            split.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -Self.cardVerticalInset),
+        ]
+        NSLayoutConstraint.activate(splitContainerConstraints)
+        view.layoutSubtreeIfNeeded()
+        let finalWidth = max(400, split.bounds.width)
+        let finalHalf = floor((finalWidth - split.dividerThickness) * 0.5)
+        split.setPosition(finalHalf, ofDividerAt: 0)
+        isApplyingSplitLayout = false
+    }
+
+    private func teardownSplitPanesToSingle() {
+        secondaryPane?.detachAllTerminalViews()
+
+        NSLayoutConstraint.deactivate(splitContainerConstraints)
+        splitContainerConstraints.removeAll()
+        activeContentLeadingConstraint = nil
+        activeContentTrailingConstraint = nil
+
+        primaryPane.view.removeFromSuperview()
+        secondaryPane?.view.removeFromSuperview()
+        secondaryPane?.removeFromParent()
+        secondaryPane = nil
+
+        splitContainerView?.delegate = nil
+        splitContainerView?.removeFromSuperview()
+        splitContainerView = nil
+
+        mountSinglePanePrimary()
+        view.layoutSubtreeIfNeeded()
+        DispatchQueue.global(qos: .utility).async {
+            malloc_zone_pressure_relief(nil, 0)
+        }
+    }
+
+    private func equalizeSplitDivider() {
+        guard let split = splitContainerView, split.subviews.count == 2 else { return }
+        splitRatio = 0.5
+        let half = floor((split.bounds.width - split.dividerThickness) * 0.5)
+        split.setPosition(half, ofDividerAt: 0)
+        refreshActiveTerminalLayout()
+    }
+
+    private func syncTodoCapsuleAcrossPanes() {
+        primaryPane.updateFloatingTodoCapsule(
+            count: floatingTodoItems.count,
+            hasWorkspace: floatingTodoHasWorkspace,
+            isCollapsed: isFloatingTodoCollapsed
+        )
+        secondaryPane?.updateFloatingTodoCapsule(
+            count: floatingTodoItems.count,
+            hasWorkspace: floatingTodoHasWorkspace,
+            isCollapsed: isFloatingTodoCollapsed
+        )
     }
 }
 
-private final class WorkspaceSessionStatusBadgeView: NSView {
+/// Pure AppKit macOS-crafted sidebar toggle control mounted at the leading edge of the workspace header.
+/// Draws a crisp vector macOS sidebar glyph with state-aware visual affordances:
+/// - Expanded: quiet ghost chrome with softly filled mini left-pane & list lines; nudges left on hover.
+/// - Collapsed: subtle matte pill with hollow pane, accent left rail & micro expand chevron; nudges right on hover.
+final class WorkspaceSidebarToggleButton: HoverClickableView {
+    private(set) var isSidebarCollapsed: Bool = false
+    private var currentTheme: AppTheme = ThemeID.claudeCode.theme
+    private var isPressed: Bool = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 6.5
+        layer?.borderWidth = 0.8
+        showsPointingHandCursor = true
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        updateAccessibilityAndTooltip()
+        updateSurface(animated: false)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func update(isCollapsed: Bool, theme: AppTheme) {
+        let changed = (isSidebarCollapsed != isCollapsed) || (currentTheme.id != theme.id)
+        isSidebarCollapsed = isCollapsed
+        currentTheme = theme
+        updateAccessibilityAndTooltip()
+        updateSurface(animated: changed)
+        needsDisplay = true
+    }
+
+    override func hoverStateDidChange() {
+        if !isHovered && isPressed {
+            isPressed = false
+        }
+        updateSurface(animated: true)
+        needsDisplay = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isClickEnabled else { return }
+        isPressed = true
+        updateSurface(animated: false)
+        needsDisplay = true
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isClickEnabled else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        let inside = bounds.contains(pt)
+        if isPressed != inside {
+            isPressed = inside
+            updateSurface(animated: false)
+            needsDisplay = true
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if isPressed {
+            isPressed = false
+            updateSurface(animated: true)
+            needsDisplay = true
+        }
+        super.mouseUp(with: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isPressed = false
+        super.mouseExited(with: event)
+    }
+
+    private func updateAccessibilityAndTooltip() {
+        let text = isSidebarCollapsed ? "显示侧边栏 (⌘B)" : "隐藏侧边栏 (⌘B)"
+        toolTip = text
+        setAccessibilityLabel(text)
+    }
+
+    private func updateSurface(animated: Bool) {
+        let isDark = currentTheme.isDark
+        let bgColor: CGColor
+        let borderColor: CGColor
+
+        if isSidebarCollapsed {
+            if isPressed {
+                bgColor = currentTheme.accentColor.withAlphaComponent(isDark ? 0.24 : 0.18).cgColor
+                borderColor = currentTheme.accentColor.withAlphaComponent(0.58).cgColor
+            } else if isHovered {
+                bgColor = currentTheme.accentColor.withAlphaComponent(isDark ? 0.16 : 0.12).cgColor
+                borderColor = currentTheme.accentColor.withAlphaComponent(0.45).cgColor
+            } else {
+                bgColor = currentTheme.cardBackground.withAlphaComponent(isDark ? 0.90 : 0.96).cgColor
+                borderColor = currentTheme.borderColor.cgColor
+            }
+        } else {
+            if isPressed {
+                bgColor = currentTheme.accentColor.withAlphaComponent(isDark ? 0.16 : 0.12).cgColor
+                borderColor = currentTheme.accentColor.withAlphaComponent(0.42).cgColor
+            } else if isHovered {
+                bgColor = currentTheme.cardBackground.cgColor
+                borderColor = currentTheme.borderColor.cgColor
+            } else {
+                bgColor = NSColor.clear.cgColor
+                borderColor = NSColor.clear.cgColor
+            }
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(!animated)
+        if animated {
+            CATransaction.setAnimationDuration(0.14)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+        }
+        layer?.backgroundColor = bgColor
+        layer?.borderColor = borderColor
+        CATransaction.commit()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+
+        let iconW: CGFloat = 15.0
+        let iconH: CGFloat = 11.0
+        let originX: CGFloat = floor((bounds.width - iconW) * 0.5) + 0.5
+        let originY: CGFloat = floor((bounds.height - iconH) * 0.5) + 0.5
+        let frameRect = NSRect(x: originX, y: originY, width: iconW, height: iconH)
+        let cornerRadius: CGFloat = 2.5
+
+        let isDark = currentTheme.isDark
+        let accent = currentTheme.accentColor
+        let strokeColor: NSColor
+        if isSidebarCollapsed {
+            strokeColor = (isHovered || isPressed)
+                ? accent
+                : currentTheme.primaryText.withAlphaComponent(isDark ? 0.84 : 0.78)
+        } else {
+            if isPressed {
+                strokeColor = accent
+            } else if isHovered {
+                strokeColor = currentTheme.primaryText
+            } else {
+                strokeColor = currentTheme.secondaryText.withAlphaComponent(isDark ? 0.92 : 0.88)
+            }
+        }
+
+        let outerPath = NSBezierPath(roundedRect: frameRect, xRadius: cornerRadius, yRadius: cornerRadius)
+
+        if !isSidebarCollapsed {
+            // Expanded: softly tinted left pane with two crisp mini session lines.
+            let hoverNudge: CGFloat = isHovered ? -0.45 : 0.0
+            let splitX: CGFloat = frameRect.minX + 5.2 + hoverNudge
+
+            NSGraphicsContext.saveGraphicsState()
+            outerPath.addClip()
+
+            let paneRect = NSRect(
+                x: frameRect.minX,
+                y: frameRect.minY,
+                width: splitX - frameRect.minX,
+                height: frameRect.height
+            )
+            let paneFill = (isHovered || isPressed)
+                ? accent.withAlphaComponent(isDark ? 0.24 : 0.18)
+                : strokeColor.withAlphaComponent(isDark ? 0.16 : 0.13)
+            paneFill.setFill()
+            paneRect.fill()
+
+            // Two razor-sharp horizontal bars inside the left pane
+            let barStartX: CGFloat = frameRect.minX + 1.65
+            let barEndX: CGFloat = max(barStartX + 1.2, splitX - 1.55)
+            let barColor = (isHovered || isPressed)
+                ? strokeColor.withAlphaComponent(0.90)
+                : strokeColor.withAlphaComponent(0.68)
+            barColor.setStroke()
+            for yOffset in [CGFloat(1.75), CGFloat(-1.75)] {
+                let line = NSBezierPath()
+                line.lineWidth = 1.0
+                line.lineCapStyle = .round
+                line.move(to: NSPoint(x: barStartX, y: frameRect.midY + yOffset))
+                line.line(to: NSPoint(x: barEndX, y: frameRect.midY + yOffset))
+                line.stroke()
+            }
+
+            // Inner vertical split divider
+            let divider = NSBezierPath()
+            divider.lineWidth = 1.1
+            divider.move(to: NSPoint(x: splitX, y: frameRect.minY + 0.4))
+            divider.line(to: NSPoint(x: splitX, y: frameRect.maxY - 0.4))
+            strokeColor.withAlphaComponent(0.88).setStroke()
+            divider.stroke()
+
+            NSGraphicsContext.restoreGraphicsState()
+        } else {
+            // Collapsed: hollow pane + warm accent left rail + subtle expand chevron ›
+            let hoverNudge: CGFloat = isHovered ? 0.45 : 0.0
+            let railX: CGFloat = frameRect.minX + 2.45 + hoverNudge
+            let rail = NSBezierPath()
+            rail.lineWidth = 1.65
+            rail.lineCapStyle = .round
+            rail.move(to: NSPoint(x: railX, y: frameRect.minY + 2.55))
+            rail.line(to: NSPoint(x: railX, y: frameRect.maxY - 2.55))
+            accent.withAlphaComponent((isHovered || isPressed) ? 1.0 : 0.90).setStroke()
+            rail.stroke()
+
+            let chevMidX: CGFloat = frameRect.minX + 9.4 + hoverNudge
+            let chevMidY: CGFloat = frameRect.midY
+            let chevSize: CGFloat = 2.05
+            let chevron = NSBezierPath()
+            chevron.lineWidth = 1.15
+            chevron.lineCapStyle = .round
+            chevron.lineJoinStyle = .round
+            chevron.move(to: NSPoint(x: chevMidX - chevSize * 0.55, y: chevMidY + chevSize))
+            chevron.line(to: NSPoint(x: chevMidX + chevSize * 0.55, y: chevMidY))
+            chevron.line(to: NSPoint(x: chevMidX - chevSize * 0.55, y: chevMidY - chevSize))
+            let chevColor = (isHovered || isPressed)
+                ? accent
+                : strokeColor.withAlphaComponent(0.65)
+            chevColor.setStroke()
+            chevron.stroke()
+        }
+
+        // Crisp outer window border on top
+        outerPath.lineWidth = 1.2
+        strokeColor.setStroke()
+        outerPath.stroke()
+    }
+}
+
+final class WorkspaceSessionStatusBadgeView: NSView {
     private let label = NSTextField(labelWithString: "")
 
     override init(frame frameRect: NSRect) {
@@ -943,7 +1194,7 @@ private final class WorkspaceSessionStatusBadgeView: NSView {
     }
 
     func render(model: WorkspaceSessionStatusBadgeModel, theme: AppTheme) {
-        label.font = AppFonts.uiMonoDigit(10, weight: .semibold)
+        label.font = AppFonts.uiMonoDigit(11, weight: .semibold)
         label.stringValue = model.displayText
         toolTip = model.tooltip
 
@@ -981,7 +1232,7 @@ private final class WorkspaceSessionStatusBadgeView: NSView {
     }
 }
 
-private final class WelcomeSparkleBadgeView: NSView {
+final class WelcomeSparkleBadgeView: NSView {
     private var currentTheme: AppTheme = ThemeID.claudeCode.theme
 
     override init(frame frameRect: NSRect) {
@@ -1055,7 +1306,7 @@ private final class WelcomeSparkleBadgeView: NSView {
     }
 }
 
-private final class WelcomeActionPillButton: HoverClickableView {
+final class WelcomeActionPillButton: HoverClickableView {
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
     private var currentTheme: AppTheme = ThemeID.claudeCode.theme

@@ -128,7 +128,7 @@ final class WorkspaceTodoFloatingCardView: NSView {
         headerDivider.layer?.backgroundColor = theme.borderColor.cgColor
 
         headerTitleLabel.stringValue = "工作区待办 · \(items.count)"
-        headerTitleLabel.font = AppFonts.uiMonoDigit(10.5, weight: .semibold)
+        headerTitleLabel.font = AppFonts.uiMonoDigit(11, weight: .semibold)
         headerTitleLabel.textColor = theme.secondaryText
 
         openPanelButton.contentTintColor = theme.secondaryText
@@ -273,7 +273,7 @@ private final class FloatingTodoRowView: HoverClickableView {
 
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.stringValue = item.title
-        titleLabel.font = AppFonts.ui(11.5, weight: item.isPinned ? .medium : .regular)
+        titleLabel.font = item.isPinned ? AppFonts.ui(12, weight: .semibold) : AppFonts.ui(11, weight: .regular)
         titleLabel.textColor = theme.primaryText
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -331,7 +331,7 @@ private final class FloatingTodoMoreButton: HoverClickableView {
 
         label.translatesAutoresizingMaskIntoConstraints = false
         label.stringValue = "+\(overflowCount) 更多…"
-        label.font = AppFonts.ui(10.5, weight: .medium)
+        label.font = AppFonts.ui(11, weight: .regular)
         label.textColor = theme.accentColor
         addSubview(label)
 

@@ -116,7 +116,13 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
             effectiveFrame = NSRect(x: 0, y: 0, width: 800, height: 600)
         }
 
-        let terminalView = MyAgyTerminalView(frame: effectiveFrame)
+        let resolvedFont = AppTheme.terminalFont(size: currentFontSize, family: currentFontFamily)
+        let options = TerminalOptions(
+            scrollback: 300,
+            enableSixelReported: false,
+            maximumOscBytes: 2 * 1024 * 1024
+        )
+        let terminalView = MyAgyTerminalView(frame: effectiveFrame, font: resolvedFont, options: options)
         terminalView.translatesAutoresizingMaskIntoConstraints = false
         terminalView.disableFullRedrawOnAnyChanges = true
         #if canImport(MetalKit)
@@ -124,11 +130,10 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
         #endif
         terminalView.processDelegate = self
 
-        let resolvedFont = AppTheme.terminalFont(size: currentFontSize, family: currentFontFamily)
         applyAppearance(
             theme: currentTheme,
             font: resolvedFont,
-            applyFont: true,
+            applyFont: false,
             applyThemeColors: true,
             to: terminalView
         )
@@ -361,6 +366,7 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
             reapQueue.async { [weak self] in
                 self?.reapProcessGroupsParallel(pids: targets, gracefulBudgetMs: 150, killBudgetMs: 50, alreadySignaled: true)
                 try? FileManager.default.removeItem(atPath: pidFile)
+                malloc_zone_pressure_relief(nil, 0)
                 guard let self else { return }
                 self.inFlightReapLock.lock()
                 self.inFlightReapPids.subtract(targets)
