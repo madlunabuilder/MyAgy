@@ -134,6 +134,7 @@ struct WorkspaceGroup: Identifiable, Equatable {
     var name: String
     var displayPath: String
     var sessions: [SessionItem]
+    var isPinned: Bool = false
 
     var id: String { path }
 }

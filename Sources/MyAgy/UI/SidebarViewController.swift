@@ -11,6 +11,7 @@ protocol SidebarViewControllerDelegate: AnyObject {
     func sidebarDidRequestOpenWorkspaceInFinder(_ path: String)
     func sidebarDidRequestRenameSession(_ id: String)
     func sidebarDidRequestTogglePin(_ id: String)
+    func sidebarDidRequestToggleWorkspacePin(_ path: String)
     func sidebarDidRequestHibernateSession(_ id: String)
     func sidebarDidRequestRestartSession(_ id: String)
     func sidebarDidRequestDeleteSession(_ id: String)
@@ -22,12 +23,15 @@ protocol SidebarViewControllerDelegate: AnyObject {
     func sidebarDidRequestDeleteArchiveFolder(_ folderId: String)
     func sidebarDidChangeCollapsedWorkspaces(_ paths: Set<String>)
     func sidebarDidChangeCollapsedArchiveFolders(_ folderIds: Set<String>)
+    func sidebarDidChangePinnedCardCollapsed(_ collapsed: Bool)
     func sidebarDidChangeDefaultCardCollapsed(_ collapsed: Bool)
     func sidebarDidChangeArchiveCardCollapsed(_ collapsed: Bool)
     func sidebarDidRequestToggleInspector(_ tab: RightInspectorTab)
     func sidebarDidRequestOpenSettings()
     func sidebarDidRequestRefreshSessions()
     func sidebarDidToggleGlobalPrivacy()
+    func sidebarDidCommitCustomDisplayName(_ rawName: String)
+    func sidebarDidCancelEditingDisplayName()
     func sidebarDidToggleWorkspacePrivacy(_ path: String)
     func sidebarDidToggleArchiveFolderPrivacy(_ folderId: String)
     func sidebarDidToggleSessionPrivacy(_ id: String)
@@ -40,16 +44,34 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     private static let headerIconConfig = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
     private static let searchDebounceDelay: TimeInterval = 0.06
 
-    // Four framed sections
+    // Five framed sections
     private let actionsCard = FramedCardView()
+    private let pinnedCard = FramedCardView()
     private let workspacesCard = FramedCardView()
     private let defaultWorkspaceCard = FramedCardView()
     private let archiveCard = FramedCardView()
+
+    // Section 1.5: Pinned (Pinned Sessions + Pinned Workspaces)
+    private let pinnedHeaderLabel = NSTextField(labelWithString: "置顶")
+    private let pinnedCountLabel = NSTextField(labelWithString: "")
+    private let pinnedEmptyHintLabel = NSTextField(labelWithString: "右键置顶")
+    private let pinnedCollapseButton = SidebarHeaderIconButton(frame: .zero)
+    private let pinnedDivider = NSView()
+    private let pinnedScrollView = NSScrollView()
+    private let pinnedOutlineView = NSOutlineView()
+    private let pinnedContextMenu = NSMenu()
+    private var pinnedCardHeightConstraint: NSLayoutConstraint?
+    private var pinnedScrollBottomConstraint: NSLayoutConstraint?
+    private var isPinnedCardCollapsed: Bool = false
 
     // Section 1: Account + Inspector nav buttons
     private let accountRowView = NSView()
     private let accountAvatarView = AccountAvatarView()
     private let accountNameLabel = NSTextField(labelWithString: "未检测到账户")
+    private let accountNameEditBox = NSView()
+    private let accountNameEditField = NSTextField()
+    private let accountNameConfirmButton = SidebarHeaderIconButton(frame: .zero)
+    private let accountNameCancelButton = SidebarHeaderIconButton(frame: .zero)
     private let accountPrivacyButton = AccountPrivacyToggleButton()
     private let accountDivider = NSView()
     private let tokenNavButton = SidebarNavButtonView(
@@ -113,6 +135,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     private let archiveContextMenu = NSMenu()
 
     // Dedicated adapters & collapsible card controllers
+    private let pinnedAdapter = PinnedOutlineAdapter()
     private let workspaceAdapter = WorkspaceOutlineAdapter()
     private let archiveAdapter = ArchiveOutlineAdapter()
     private let defaultAdapter = DefaultSessionsTableAdapter()
@@ -130,6 +153,8 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     private var selectedSessionId: String?
     private var privacyState: PrivacyState = PrivacyState()
     private var rawAccountName: String = ""
+    private var customAccountName: String? = nil
+    private var isEditingAccountName: Bool = false
     private var activityProvider: (String) -> SessionActivity = { _ in .hibernated }
     private var animationsSuspended: Bool = false
 
@@ -141,6 +166,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     private var searchQuery: String = ""
     private var searchDebounceWorkItem: DispatchWorkItem?
 
+    private var lastPinnedStructureKey: [String] = []
     private var lastWorkspaceStructureKey: [String] = []
     private var lastDefaultStructureKey: [String] = []
     private var lastArchiveStructureKey: [String] = []
@@ -160,10 +186,33 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         "\(activeFilter.rawValue)|\(trimmedSearchQuery)"
     }
 
+    /// True while the user is actively editing an inline text input in the sidebar
+    /// (account display name or workspace search), so background terminal refreshes do not steal focus.
+    var isTextInputFocused: Bool {
+        if isEditingAccountName { return true }
+        guard let responder = view.window?.firstResponder as? NSView else { return false }
+        return responder.isDescendant(of: view) && (responder is NSTextView || responder is NSTextField)
+    }
+
     // Internal testing hooks
     var selectedSessionIdForTesting: String? { selectedSessionId }
     var collapsedWorkspacePathsForTesting: Set<String> { collapsedWorkspacePaths }
     var collapsedArchiveFolderIdsForTesting: Set<String> { collapsedArchiveFolderIds }
+    var pinnedOutlineViewForTesting: NSOutlineView { pinnedOutlineView }
+    var pinnedCardHeightForTesting: CGFloat { pinnedCardHeightConstraint?.constant ?? 0 }
+    var isPinnedCardCollapsedForTesting: Bool { isPinnedCardCollapsed }
+    var isEditingAccountNameForTesting: Bool { isEditingAccountName }
+    var displayedAccountNameForTesting: String { accountNameLabel.stringValue }
+    var accountAvatarTooltipForTesting: String? { accountAvatarView.toolTip }
+    var accountAvatarHasZeroSubviewsForTesting: Bool { accountAvatarView.subviews.isEmpty }
+    var accountNameConfirmButtonVisibleForTesting: Bool { !accountNameConfirmButton.isHidden }
+    var accountNameCancelButtonVisibleForTesting: Bool { !accountNameCancelButton.isHidden }
+    var accountPrivacyButtonVisibleForTesting: Bool { !accountPrivacyButton.isHidden }
+    var isAccountNameEditFieldFocusedForTesting: Bool { isAccountNameEditFieldFocused }
+    var accountAvatarHitTestReturnsSelfForTesting: Bool {
+        let centerInSuperview = NSPoint(x: accountAvatarView.frame.midX, y: accountAvatarView.frame.midY)
+        return accountAvatarView.hitTest(centerInSuperview) === accountAvatarView
+    }
     var workspaceOutlineViewForTesting: NSOutlineView { outlineView }
     var defaultTableViewForTesting: NSTableView { defaultTableView }
     var archiveOutlineViewForTesting: NSOutlineView { archiveOutlineView }
@@ -185,12 +234,18 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         applyTheme(currentTheme)
     }
 
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        updatePinnedCardHeight()
+    }
+
     // MARK: - Public Updates
 
     func setWindowVisible(_ visible: Bool) {
         let suspended = !visible
         guard animationsSuspended != suspended else { return }
         animationsSuspended = suspended
+        pinnedAdapter.animationsSuspended = suspended
         workspaceAdapter.animationsSuspended = suspended
         archiveAdapter.animationsSuspended = suspended
         defaultAdapter.animationsSuspended = suspended
@@ -200,6 +255,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
                 (rowView.view(atColumn: 0) as? SessionItemCellView)?.setAnimationsSuspended(suspended)
             }
         }
+        if !isPinnedCardCollapsed && !pinnedAdapter.isEmpty { applyToTable(pinnedOutlineView) }
         applyToTable(outlineView)
         if !defaultCardController.isCollapsed { applyToTable(defaultTableView) }
         if !archiveCardController.isCollapsed { applyToTable(archiveOutlineView) }
@@ -207,6 +263,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
 
     func applyTheme(_ theme: AppTheme) {
         currentTheme = theme
+        pinnedAdapter.currentTheme = theme
         workspaceAdapter.currentTheme = theme
         archiveAdapter.currentTheme = theme
         defaultAdapter.currentTheme = theme
@@ -215,18 +272,31 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         applyFonts()
 
         actionsCard.applyTheme(theme)
+        pinnedCard.applyTheme(theme)
         workspacesCard.applyTheme(theme)
         defaultWorkspaceCard.applyTheme(theme)
         archiveCard.applyTheme(theme)
 
         accountAvatarView.applyTheme(theme)
         accountNameLabel.textColor = theme.primaryText
+        accountNameEditBox.layer?.backgroundColor = theme.sidebarBackground.cgColor
+        accountNameEditBox.layer?.borderColor = theme.accentColor.withAlphaComponent(0.65).cgColor
+        accountNameEditField.textColor = theme.primaryText
+        accountNameConfirmButton.isHighlightedAccent = true
+        accountNameConfirmButton.applyTheme(theme)
+        accountNameCancelButton.applyTheme(theme)
         accountPrivacyButton.configure(isPrivacyMode: privacyState.isAccountPrivate(), theme: theme)
         accountDivider.layer?.backgroundColor = theme.borderColor.cgColor
 
         actionsDivider.layer?.backgroundColor = theme.borderColor.cgColor
         tokenNavButton.applyTheme(theme, isActive: activeInspectorTab == .tokens)
         settingsNavButton.applyTheme(theme, isActive: isSettingsWindowOpen)
+
+        pinnedHeaderLabel.textColor = theme.primaryText
+        pinnedCountLabel.textColor = theme.secondaryText
+        pinnedEmptyHintLabel.textColor = theme.secondaryText.withAlphaComponent(0.70)
+        pinnedCollapseButton.applyTheme(theme)
+        pinnedDivider.layer?.backgroundColor = theme.borderColor.cgColor
 
         workspacesHeaderLabel.textColor = theme.primaryText
         searchWorkspacesButton.applyTheme(theme)
@@ -253,6 +323,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         archiveEmptyLabel.textColor = theme.secondaryText
 
         defaultTableView.rowHeight = (30.0 * AppFonts.scale).rounded()
+        reloadPinnedOutlinePreservingExpansion()
         reloadOutlinePreservingExpansion()
 
         if archiveCardController.isCollapsed {
@@ -271,6 +342,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
             defaultCardController.needsReloadOnExpand = false
         }
 
+        updateRowViewsTheme(pinnedOutlineView, theme: theme)
         updateRowViewsTheme(outlineView, theme: theme)
         updateRowViewsTheme(archiveOutlineView, theme: theme)
         updateRowViewsTheme(defaultTableView, theme: theme)
@@ -278,12 +350,15 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         syncSelection(scrollToVisible: false)
     }
 
-    func updateAccount(name: String?) {
+    func updateAccount(name: String?, customName: String? = nil) {
         let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedCustom = customName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedCustom = (trimmedCustom?.isEmpty == false) ? trimmedCustom : nil
         let isPrivate = privacyState.isAccountPrivate()
-        let sig = "\(trimmed)|\(isPrivate)"
+        let sig = "\(trimmed)|\(normalizedCustom ?? "")|\(isPrivate)"
         guard sig != lastAccountSignature else { return }
         rawAccountName = trimmed
+        customAccountName = normalizedCustom
         refreshAccountRow()
     }
 
@@ -337,6 +412,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         let nextDefaultKey = defaultSessions.map(\.id)
         let nextArchiveKey = archiveStructureKey(archiveFolders, unfiled: unfiledArchivedSessions)
 
+        applyPinnedListUpdate()
         applyWorkspaceListUpdate(preserveSelection: false)
 
         // Default Workspace Card (never mutates displayedSessions while collapsed)
@@ -388,6 +464,9 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
 
     func refreshVisibleSessionCells() {
         let now = Date()
+        if !isPinnedCardCollapsed && !pinnedAdapter.isEmpty {
+            pinnedAdapter.refreshVisibleCells(in: pinnedOutlineView, now: now)
+        }
         if activeFilter == .generating || activeFilter == .active {
             applyWorkspaceListUpdate(preserveSelection: true)
         } else {
@@ -405,21 +484,38 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         collapsedWorkspaces: Set<String>,
         collapsedArchiveFolders: Set<String>,
         defaultCardCollapsed: Bool,
-        archiveCardCollapsed: Bool
+        archiveCardCollapsed: Bool,
+        pinnedCardCollapsed: Bool = false
     ) {
         self.collapsedWorkspacePaths = collapsedWorkspaces
         self.collapsedArchiveFolderIds = collapsedArchiveFolders
+        setPinnedCollapsed(pinnedCardCollapsed, notify: false)
         setDefaultCollapsed(defaultCardCollapsed, notify: false)
         setArchiveCollapsed(archiveCardCollapsed, notify: false)
     }
 
     func revealWorkspace(_ path: String) {
-        if collapsedWorkspacePaths.remove(path) != nil {
+        var didChange = false
+        if let pinnedNode = pinnedAdapter.nodeForWorkspace(path: path) {
+            if isPinnedCardCollapsed {
+                setPinnedCollapsed(false, notify: true)
+            }
+            if collapsedWorkspacePaths.remove(path) != nil {
+                didChange = true
+            }
+            pinnedAdapter.isRestoringExpansion = true
+            pinnedOutlineView.expandItem(pinnedNode)
+            pinnedAdapter.isRestoringExpansion = false
+            updatePinnedCardHeight()
+        } else if collapsedWorkspacePaths.remove(path) != nil {
+            didChange = true
             if let node = workspaceAdapter.nodeForWorkspace(path: path) {
                 workspaceAdapter.isRestoringExpansion = true
                 outlineView.expandItem(node)
                 workspaceAdapter.isRestoringExpansion = false
             }
+        }
+        if didChange {
             updateWorkspacesCollapseButton()
             delegate?.sidebarDidChangeCollapsedWorkspaces(collapsedWorkspacePaths)
             syncSelection(scrollToVisible: false)
@@ -484,6 +580,51 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         return false
     }
 
+    func setPinnedCollapsedForTesting(_ collapsed: Bool) {
+        setPinnedCollapsed(collapsed, notify: false)
+    }
+
+    func beginEditingAccountNameForTesting() {
+        beginEditingAccountName()
+    }
+
+    func clickAccountAvatarForTesting() {
+        accountAvatarView.performClick(nil)
+    }
+
+    func clickAccountNameConfirmForTesting() {
+        accountNameConfirmButton.performClick(nil)
+    }
+
+    func clickAccountNameCancelForTesting() {
+        accountNameCancelButton.performClick(nil)
+    }
+
+    func setAccountNameEditTextForTesting(_ text: String) {
+        if let editor = accountNameEditField.currentEditor() as? NSTextView {
+            editor.string = text
+        } else {
+            accountNameEditField.stringValue = text
+        }
+    }
+
+    @discardableResult
+    func sendReturnKeyToAccountNameEditForTesting() -> Bool {
+        guard let editor = accountNameEditField.currentEditor() as? NSTextView else { return false }
+        return control(accountNameEditField, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:)))
+    }
+
+    @discardableResult
+    func sendEscapeKeyToAccountNameEditForTesting() -> Bool {
+        guard let editor = accountNameEditField.currentEditor() as? NSTextView else { return false }
+        return control(accountNameEditField, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:)))
+    }
+
+    func commitEditingAccountNameForTesting(_ text: String) {
+        setAccountNameEditTextForTesting(text)
+        commitAccountNameEdit()
+    }
+
     func setDefaultCollapsedForTesting(_ collapsed: Bool) {
         setDefaultCollapsed(collapsed, notify: false)
     }
@@ -495,6 +636,35 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     // MARK: - Adapter Wiring & Selection Single Source of Truth
 
     private func wireAdapters() {
+        pinnedAdapter.onAddSessionInWorkspace = { [weak self] path in
+            self?.delegate?.sidebarDidRequestNewSession(workspacePath: path)
+        }
+        pinnedAdapter.onUserSelectSession = { [weak self] id in
+            self?.commitUserSessionSelection(id)
+        }
+        pinnedAdapter.onRowClickedSession = { [weak self] id in
+            self?.handleSessionRowClick(id)
+        }
+        pinnedAdapter.onRowDoubleClickedSession = { [weak self] id in
+            self?.handleSessionRowDoubleClick(id)
+        }
+        pinnedAdapter.onToggleWorkspaceHeader = { [weak self] groupNode in
+            self?.togglePinnedWorkspaceGroupExpansion(groupNode)
+        }
+        pinnedAdapter.onWorkspaceExpansionChanged = { [weak self] path, expanded in
+            guard let self else { return }
+            let changed = expanded
+                ? (self.collapsedWorkspacePaths.remove(path) != nil)
+                : self.collapsedWorkspacePaths.insert(path).inserted
+            if changed {
+                self.delegate?.sidebarDidChangeCollapsedWorkspaces(self.collapsedWorkspacePaths)
+            }
+            self.updatePinnedCardHeight()
+            if expanded {
+                self.syncSelection(scrollToVisible: false)
+            }
+        }
+
         workspaceAdapter.onAddSessionInWorkspace = { [weak self] path in
             self?.delegate?.sidebarDidRequestNewSession(workspacePath: path)
         }
@@ -564,6 +734,11 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     }
 
     private func syncAdapterContext() {
+        pinnedAdapter.currentTheme = currentTheme
+        pinnedAdapter.privacyState = privacyState
+        pinnedAdapter.activityProvider = activityProvider
+        pinnedAdapter.animationsSuspended = animationsSuspended
+
         workspaceAdapter.currentTheme = currentTheme
         workspaceAdapter.privacyState = privacyState
         workspaceAdapter.activityProvider = activityProvider
@@ -600,6 +775,24 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     private func handleSessionRowDoubleClick(_ id: String) {
         if case .exited = activityProvider(id) {
             delegate?.sidebarDidRequestRestartSession(id)
+        }
+    }
+
+    private func togglePinnedWorkspaceGroupExpansion(_ groupNode: WorkspaceOutlineItem) {
+        let expanding = !pinnedOutlineView.isItemExpanded(groupNode)
+        pinnedAdapter.isRestoringExpansion = true
+        if expanding {
+            collapsedWorkspacePaths.remove(groupNode.group.path)
+            pinnedOutlineView.expandItem(groupNode)
+        } else {
+            collapsedWorkspacePaths.insert(groupNode.group.path)
+            pinnedOutlineView.collapseItem(groupNode)
+        }
+        pinnedAdapter.isRestoringExpansion = false
+        delegate?.sidebarDidChangeCollapsedWorkspaces(collapsedWorkspacePaths)
+        updatePinnedCardHeight()
+        if expanding {
+            syncSelection(scrollToVisible: false)
         }
     }
 
@@ -640,6 +833,68 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
 
     // MARK: - List Diffing & Selection Sync
 
+    private func buildPinnedSessionEntries() -> [PinnedSessionEntry] {
+        var entries: [PinnedSessionEntry] = []
+        for group in workspaceGroups {
+            let isWsPrivate = privacyState.isWorkspacePrivate(group.path)
+            for session in group.sessions where session.isPinned && !session.isArchived {
+                entries.append(
+                    PinnedSessionEntry(
+                        session: session,
+                        rawSourceLabel: group.name,
+                        isSourcePrivate: isWsPrivate
+                    )
+                )
+            }
+        }
+        for session in defaultSessions where session.isPinned && !session.isArchived {
+            entries.append(
+                PinnedSessionEntry(
+                    session: session,
+                    rawSourceLabel: "默认",
+                    isSourcePrivate: false
+                )
+            )
+        }
+        entries.sort { lhs, rhs in
+            if lhs.session.lastModifiedAt != rhs.session.lastModifiedAt {
+                return lhs.session.lastModifiedAt > rhs.session.lastModifiedAt
+            }
+            return lhs.session.id < rhs.session.id
+        }
+        return entries
+    }
+
+    private func pinnedStructureKey(sessions: [PinnedSessionEntry], workspaces: [WorkspaceGroup]) -> [String] {
+        var keys: [String] = []
+        keys.reserveCapacity(sessions.count + workspaces.count * 3)
+        for entry in sessions {
+            keys.append("PS:\(entry.session.id):\(entry.rawSourceLabel):\(entry.isSourcePrivate)")
+        }
+        for g in workspaces {
+            keys.append("PG:\(g.path):\(g.name)")
+            for s in g.sessions {
+                keys.append("PGS:\(s.id)")
+            }
+        }
+        return keys
+    }
+
+    private func applyPinnedListUpdate() {
+        let pinnedSessions = buildPinnedSessionEntries()
+        let pinnedWorkspaces = workspaceGroups.filter(\.isPinned)
+        let nextKey = pinnedStructureKey(sessions: pinnedSessions, workspaces: pinnedWorkspaces)
+
+        pinnedAdapter.rebuildNodes(sessions: pinnedSessions, workspaces: pinnedWorkspaces)
+        if nextKey != lastPinnedStructureKey {
+            lastPinnedStructureKey = nextKey
+            reloadPinnedOutlinePreservingExpansion()
+        } else if !isPinnedCardCollapsed && !pinnedAdapter.isEmpty {
+            pinnedAdapter.refreshVisibleCells(in: pinnedOutlineView, now: Date())
+        }
+        updatePinnedCardChromeAndHeight()
+    }
+
     private func applyWorkspaceListUpdate(preserveSelection: Bool) {
         let nextWorkspaceKey: [String]
         if isFlatMode {
@@ -656,8 +911,9 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
             workspaceAdapter.rebuildFlatNodes(from: entries)
             nextWorkspaceKey = flatStructureKey(entries)
         } else {
-            workspaceAdapter.rebuildGroupedNodes(from: workspaceGroups)
-            nextWorkspaceKey = workspaceStructureKey(workspaceGroups)
+            let unpinnedGroups = workspaceGroups.filter { !$0.isPinned }
+            workspaceAdapter.rebuildGroupedNodes(from: unpinnedGroups)
+            nextWorkspaceKey = workspaceStructureKey(unpinnedGroups)
         }
 
         if nextWorkspaceKey != lastWorkspaceStructureKey {
@@ -711,14 +967,34 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     }
 
     private func syncSelection(scrollToVisible: Bool = false) {
+        pinnedAdapter.isProgrammaticSelection = true
         workspaceAdapter.isProgrammaticSelection = true
         archiveAdapter.isProgrammaticSelection = true
         defaultAdapter.isProgrammaticSelection = true
         defer {
+            pinnedAdapter.isProgrammaticSelection = false
             workspaceAdapter.isProgrammaticSelection = false
             archiveAdapter.isProgrammaticSelection = false
             defaultAdapter.isProgrammaticSelection = false
         }
+
+        if !isPinnedCardCollapsed,
+           !pinnedAdapter.isEmpty,
+           let selectedSessionId,
+           let node = pinnedAdapter.nodeForSession(id: selectedSessionId) {
+            let row = pinnedOutlineView.row(forItem: node)
+            if row >= 0 {
+                if pinnedOutlineView.selectedRow != row {
+                    pinnedOutlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                }
+                if scrollToVisible { pinnedOutlineView.scrollRowToVisible(row) }
+                if outlineView.selectedRow >= 0 { outlineView.deselectAll(nil) }
+                if archiveOutlineView.selectedRow >= 0 { archiveOutlineView.deselectAll(nil) }
+                if defaultTableView.selectedRow >= 0 { defaultTableView.deselectAll(nil) }
+                return
+            }
+        }
+        if pinnedOutlineView.selectedRow >= 0 { pinnedOutlineView.deselectAll(nil) }
 
         if let selectedSessionId, let node = workspaceAdapter.nodeForSession(id: selectedSessionId) {
             let row = outlineView.row(forItem: node)
@@ -762,6 +1038,16 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         }
     }
 
+    private func reloadPinnedOutlinePreservingExpansion() {
+        pinnedAdapter.isRestoringExpansion = true
+        defer { pinnedAdapter.isRestoringExpansion = false }
+        pinnedOutlineView.reloadData()
+        for node in pinnedAdapter.workspaceNodes where !collapsedWorkspacePaths.contains(node.group.path) {
+            pinnedOutlineView.expandItem(node)
+        }
+        updatePinnedCardHeight()
+    }
+
     private func reloadOutlinePreservingExpansion() {
         workspaceAdapter.isRestoringExpansion = true
         defer { workspaceAdapter.isRestoringExpansion = false }
@@ -787,6 +1073,68 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     }
 
     // MARK: - Collapse Helpers
+
+    private func setPinnedCollapsed(_ collapsed: Bool, notify: Bool = true) {
+        isPinnedCardCollapsed = collapsed
+        if notify {
+            delegate?.sidebarDidChangePinnedCardCollapsed(collapsed)
+        }
+        updatePinnedCardChromeAndHeight()
+        if !collapsed && !pinnedAdapter.isEmpty {
+            pinnedAdapter.refreshVisibleCells(in: pinnedOutlineView, now: Date())
+            syncSelection(scrollToVisible: false)
+        }
+    }
+
+    private func updatePinnedCardChromeAndHeight() {
+        let hasItems = !pinnedAdapter.isEmpty
+        pinnedCountLabel.isHidden = !hasItems
+        if hasItems {
+            let text = "(\(pinnedAdapter.totalPinnedRootCount))"
+            if pinnedCountLabel.stringValue != text {
+                pinnedCountLabel.stringValue = text
+            }
+        }
+        pinnedEmptyHintLabel.isHidden = hasItems
+        pinnedCollapseButton.isHidden = !hasItems
+
+        let showContent = hasItems && !isPinnedCardCollapsed
+        pinnedDivider.isHidden = !showContent
+        pinnedScrollView.isHidden = !showContent
+        pinnedScrollBottomConstraint?.isActive = showContent
+
+        let symbolName = isPinnedCardCollapsed ? "chevron.right" : "chevron.down"
+        let tip = isPinnedCardCollapsed ? "展开置顶区域" : "收起置顶区域"
+        pinnedCollapseButton.image = makeHeaderSymbol(symbolName, accessibilityDescription: tip)
+        pinnedCollapseButton.toolTip = tip
+
+        updatePinnedCardHeight()
+    }
+
+    private func updatePinnedCardHeight() {
+        guard let heightConstraint = pinnedCardHeightConstraint else { return }
+        let hasItems = !pinnedAdapter.isEmpty
+        let showContent = hasItems && !isPinnedCardCollapsed
+        let targetHeight: CGFloat
+        if !showContent {
+            targetHeight = 31
+        } else {
+            let rowCount = pinnedOutlineView.numberOfRows
+            var rowsHeight: CGFloat = 0
+            for row in 0..<rowCount {
+                let item = pinnedOutlineView.item(atRow: row)
+                let baseH: CGFloat = (item is WorkspaceOutlineItem) ? 28.0 : 30.0
+                rowsHeight += (baseH * AppFonts.scale).rounded() + 2.0
+            }
+            let rawContent: CGFloat = 31.0 + 1.0 + 3.0 + rowsHeight + 4.0
+            let sidebarH: CGFloat = view.bounds.height > 200 ? view.bounds.height : 700
+            let maxExpanded: CGFloat = min(230.0, max(112.0, floor(sidebarH * 0.30)))
+            targetHeight = max(64.0, min(maxExpanded, ceil(rawContent)))
+        }
+        if abs(heightConstraint.constant - targetHeight) > 0.5 {
+            heightConstraint.constant = targetHeight
+        }
+    }
 
     private func setDefaultCollapsed(_ collapsed: Bool, notify: Bool = true) {
         defaultCardController.setCollapsed(
@@ -881,7 +1229,11 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
 
     private func applyFonts() {
         accountNameLabel.font = AppFonts.ui(13, weight: .semibold)
+        accountNameEditField.font = AppFonts.ui(12.5, weight: .medium)
         accountPrivacyButton.applyFont()
+        pinnedHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
+        pinnedCountLabel.font = AppFonts.uiMonoDigit(11, weight: .regular)
+        pinnedEmptyHintLabel.font = AppFonts.ui(10.5, weight: .regular)
         workspacesHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
         searchTextField.font = AppFonts.ui(11, weight: .regular)
         filterStatusLabel.font = AppFonts.ui(11, weight: .regular)
@@ -896,7 +1248,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
 
     private func refreshAccountRow() {
         let isPrivate = privacyState.isAccountPrivate()
-        lastAccountSignature = "\(rawAccountName)|\(isPrivate)"
+        lastAccountSignature = "\(rawAccountName)|\(customAccountName ?? "")|\(isPrivate)"
 
         let initial = rawAccountName.first.map { String($0).uppercased() } ?? "?"
         accountAvatarView.configure(initialLetter: initial, isPrivacyMode: isPrivate, theme: currentTheme)
@@ -911,8 +1263,96 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
             display = rawAccountName
         }
         accountNameLabel.stringValue = display
-        accountNameLabel.toolTip = display
-        accountRowView.toolTip = display
+        accountNameLabel.toolTip = isPrivate ? SessionStore.privacyMask : "\(display)（点击左侧头像编辑名称）"
+        accountRowView.toolTip = accountNameLabel.toolTip
+    }
+
+    private var isAccountNameEditFieldFocused: Bool {
+        guard let window = view.window else { return false }
+        if window.firstResponder === accountNameEditField { return true }
+        if let editor = accountNameEditField.currentEditor(), window.firstResponder === editor {
+            return true
+        }
+        return false
+    }
+
+    private func focusAccountNameEditField(selectAll: Bool) {
+        guard let window = view.window else { return }
+        window.makeFirstResponder(accountNameEditField)
+        if selectAll {
+            accountNameEditField.currentEditor()?.selectAll(nil)
+        }
+    }
+
+    private func endAccountNameFieldEditing() {
+        guard let window = view.window else { return }
+        let editor = accountNameEditField.currentEditor()
+        if window.firstResponder === accountNameEditField
+            || (editor != nil && window.firstResponder === editor) {
+            window.makeFirstResponder(nil)
+        }
+    }
+
+    private func setAccountNameEditingUI(_ editing: Bool) {
+        accountNameLabel.isHidden = editing
+        accountPrivacyButton.isHidden = editing
+        accountNameEditBox.isHidden = !editing
+        accountNameConfirmButton.isHidden = !editing
+        accountNameCancelButton.isHidden = !editing
+    }
+
+    @objc private func handleAvatarTap() {
+        beginEditingAccountName()
+    }
+
+    @objc private func handleConfirmAccountNameEdit() {
+        commitAccountNameEdit()
+    }
+
+    @objc private func handleCancelAccountNameEdit() {
+        cancelAccountNameEdit()
+    }
+
+    private func beginEditingAccountName() {
+        if isEditingAccountName {
+            focusAccountNameEditField(selectAll: false)
+            return
+        }
+        isEditingAccountName = true
+        accountNameEditField.stringValue = customAccountName ?? rawAccountName
+        setAccountNameEditingUI(true)
+        accountRowView.layoutSubtreeIfNeeded()
+        focusAccountNameEditField(selectAll: true)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isEditingAccountName else { return }
+            if !self.isAccountNameEditFieldFocused {
+                self.focusAccountNameEditField(selectAll: true)
+            }
+        }
+    }
+
+    private func commitAccountNameEdit(explicitText: String? = nil) {
+        guard isEditingAccountName else { return }
+        let entered = explicitText
+            ?? (accountNameEditField.currentEditor() as? NSTextView)?.string
+            ?? accountNameEditField.stringValue
+        accountNameEditField.stringValue = entered
+        isEditingAccountName = false
+        endAccountNameFieldEditing()
+        setAccountNameEditingUI(false)
+        delegate?.sidebarDidCommitCustomDisplayName(entered)
+    }
+
+    private func cancelAccountNameEdit() {
+        guard isEditingAccountName else { return }
+        isEditingAccountName = false
+        endAccountNameFieldEditing()
+        setAccountNameEditingUI(false)
+        delegate?.sidebarDidCancelEditingDisplayName()
+    }
+
+    @objc private func handleAccountNameFieldSubmit() {
+        commitAccountNameEdit()
     }
 
     // MARK: - NSMenuDelegate & Unified Action Dispatch
@@ -921,7 +1361,25 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         menu.removeAllItems()
         let actionSel = #selector(handleContextMenuAction(_:))
 
-        if menu === outlineContextMenu {
+        if menu === pinnedContextMenu {
+            let row = pinnedOutlineView.clickedRow
+            guard row >= 0, let item = pinnedOutlineView.item(atRow: row) else { return }
+            if let groupNode = item as? WorkspaceOutlineItem {
+                SidebarContextMenuBuilder.buildWorkspaceMenu(
+                    menu, group: groupNode.group, privacyState: privacyState, target: self, selector: actionSel
+                )
+            } else if let sessionNode = item as? SessionOutlineItem {
+                SidebarContextMenuBuilder.buildSessionMenu(
+                    menu,
+                    session: sessionNode.session,
+                    activity: activityProvider(sessionNode.session.id),
+                    archiveFolderGroups: archiveFolderGroups,
+                    privacyState: privacyState,
+                    target: self,
+                    selector: actionSel
+                )
+            }
+        } else if menu === outlineContextMenu {
             let row = outlineView.clickedRow
             guard row >= 0, let item = outlineView.item(atRow: row) else { return }
             if let groupNode = item as? WorkspaceOutlineItem {
@@ -984,6 +1442,8 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
             delegate?.sidebarDidRequestNewSession(workspacePath: path)
         case .openWorkspaceInFinder(let path):
             delegate?.sidebarDidRequestOpenWorkspaceInFinder(path)
+        case .toggleWorkspacePin(let path):
+            delegate?.sidebarDidRequestToggleWorkspacePin(path)
         case .toggleWorkspacePrivacy(let path):
             delegate?.sidebarDidToggleWorkspacePrivacy(path)
         case .renameWorkspace(let path):
@@ -1124,6 +1584,23 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if control === accountNameEditField {
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                cancelAccountNameEdit()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.insertNewline(_:))
+                || commandSelector == #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:))
+                || commandSelector == #selector(NSResponder.insertLineBreak(_:)) {
+                // Respect active CJK IME composition before committing.
+                if textView.hasMarkedText() {
+                    return false
+                }
+                commitAccountNameEdit(explicitText: textView.string)
+                return true
+            }
+            return false
+        }
         guard control === searchTextField else { return false }
         if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
             collapseAndClearSearch(restoreFocus: true)
@@ -1144,6 +1621,10 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     @objc private func handleRefreshSessions() { delegate?.sidebarDidRequestRefreshSessions() }
     @objc private func handleAddWorkspace() { delegate?.sidebarDidRequestAddWorkspace() }
     @objc private func handleNewDefaultSession() { delegate?.sidebarDidRequestNewSession(workspacePath: nil) }
+    @objc private func handleTogglePinnedCollapse() {
+        guard !pinnedAdapter.isEmpty else { return }
+        setPinnedCollapsed(!isPinnedCardCollapsed)
+    }
     @objc private func handleToggleDefaultCollapse() { setDefaultCollapsed(!defaultCardController.isCollapsed) }
     @objc private func handleToggleArchiveCollapse() { setArchiveCollapsed(!archiveCardController.isCollapsed) }
     @objc private func handleNewArchiveFolder() { delegate?.sidebarDidRequestCreateArchiveFolder(assigningSessionId: nil) }
@@ -1208,14 +1689,20 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
 
     private func setupLayout() {
         setupActionsCard()
+        setupPinnedCard()
         setupWorkspacesCard()
         setupDefaultWorkspaceCard()
         setupArchiveCard()
 
         view.addSubview(actionsCard)
+        view.addSubview(pinnedCard)
         view.addSubview(workspacesCard)
         view.addSubview(defaultWorkspaceCard)
         view.addSubview(archiveCard)
+
+        let pinnedHeightC = pinnedCard.heightAnchor.constraint(equalToConstant: 31)
+        pinnedHeightC.priority = NSLayoutConstraint.Priority(999)
+        pinnedCardHeightConstraint = pinnedHeightC
 
         let defaultCollapsedC = defaultWorkspaceCard.heightAnchor.constraint(equalToConstant: 31)
         let defaultMinH = defaultWorkspaceCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 80)
@@ -1256,7 +1743,12 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
             actionsCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
             actionsCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
 
-            workspacesCard.topAnchor.constraint(equalTo: actionsCard.bottomAnchor, constant: 10),
+            pinnedCard.topAnchor.constraint(equalTo: actionsCard.bottomAnchor, constant: 10),
+            pinnedCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
+            pinnedCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
+            pinnedHeightC,
+
+            workspacesCard.topAnchor.constraint(equalTo: pinnedCard.bottomAnchor, constant: 10),
             workspacesCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
             workspacesCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
             workspacesCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 110),
@@ -1273,23 +1765,149 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
 
         setDefaultCollapsed(defaultCardController.isCollapsed, notify: false)
         setArchiveCollapsed(archiveCardController.isCollapsed, notify: false)
+        updatePinnedCardChromeAndHeight()
+    }
+
+    private func setupPinnedCard() {
+        pinnedHeaderLabel.translatesAutoresizingMaskIntoConstraints = false
+        pinnedHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
+        pinnedHeaderLabel.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(handleTogglePinnedCollapse)))
+
+        pinnedCountLabel.translatesAutoresizingMaskIntoConstraints = false
+        pinnedCountLabel.font = AppFonts.uiMonoDigit(11, weight: .regular)
+        pinnedCountLabel.isHidden = true
+
+        pinnedEmptyHintLabel.translatesAutoresizingMaskIntoConstraints = false
+        pinnedEmptyHintLabel.font = AppFonts.ui(10.5, weight: .regular)
+        pinnedEmptyHintLabel.alignment = .right
+
+        configureHeaderIconButton(pinnedCollapseButton, symbol: "chevron.down", tooltip: "收起置顶区域", action: #selector(handleTogglePinnedCollapse))
+        pinnedCollapseButton.isHidden = true
+
+        pinnedDivider.translatesAutoresizingMaskIntoConstraints = false
+        pinnedDivider.wantsLayer = true
+        pinnedDivider.isHidden = true
+
+        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("PinnedOutlineCol"))
+        col.resizingMask = .autoresizingMask
+        pinnedOutlineView.addTableColumn(col)
+        pinnedOutlineView.outlineTableColumn = col
+        pinnedOutlineView.headerView = nil
+        pinnedOutlineView.style = .plain
+        pinnedOutlineView.backgroundColor = .clear
+        pinnedOutlineView.indentationPerLevel = 10
+        pinnedOutlineView.intercellSpacing = NSSize(width: 0, height: 2)
+        pinnedOutlineView.selectionHighlightStyle = .none
+        pinnedOutlineView.dataSource = pinnedAdapter
+        pinnedOutlineView.delegate = pinnedAdapter
+        pinnedOutlineView.target = pinnedAdapter
+        pinnedOutlineView.action = #selector(PinnedOutlineAdapter.handleRowClick(_:))
+        pinnedOutlineView.doubleAction = #selector(PinnedOutlineAdapter.handleRowDoubleClick(_:))
+
+        pinnedContextMenu.delegate = self
+        pinnedOutlineView.menu = pinnedContextMenu
+
+        configureScrollView(pinnedScrollView, documentView: pinnedOutlineView)
+        pinnedScrollView.isHidden = true
+
+        for sub in [pinnedHeaderLabel, pinnedCountLabel, pinnedEmptyHintLabel,
+                    pinnedCollapseButton, pinnedDivider, pinnedScrollView] {
+            pinnedCard.addSubview(sub)
+        }
+
+        let scrollBottomC = pinnedScrollView.bottomAnchor.constraint(equalTo: pinnedCard.bottomAnchor, constant: -4)
+        scrollBottomC.priority = NSLayoutConstraint.Priority(998)
+        pinnedScrollBottomConstraint = scrollBottomC
+
+        NSLayoutConstraint.activate([
+            pinnedHeaderLabel.topAnchor.constraint(equalTo: pinnedCard.topAnchor, constant: 7),
+            pinnedHeaderLabel.leadingAnchor.constraint(equalTo: pinnedCard.leadingAnchor, constant: 11),
+
+            pinnedCountLabel.leadingAnchor.constraint(equalTo: pinnedHeaderLabel.trailingAnchor, constant: 4),
+            pinnedCountLabel.centerYAnchor.constraint(equalTo: pinnedHeaderLabel.centerYAnchor),
+
+            pinnedEmptyHintLabel.trailingAnchor.constraint(equalTo: pinnedCard.trailingAnchor, constant: -10),
+            pinnedEmptyHintLabel.centerYAnchor.constraint(equalTo: pinnedHeaderLabel.centerYAnchor),
+
+            pinnedCollapseButton.trailingAnchor.constraint(equalTo: pinnedCard.trailingAnchor, constant: -8),
+            pinnedCollapseButton.centerYAnchor.constraint(equalTo: pinnedHeaderLabel.centerYAnchor),
+
+            pinnedDivider.topAnchor.constraint(equalTo: pinnedHeaderLabel.bottomAnchor, constant: 7),
+            pinnedDivider.leadingAnchor.constraint(equalTo: pinnedCard.leadingAnchor),
+            pinnedDivider.trailingAnchor.constraint(equalTo: pinnedCard.trailingAnchor),
+            pinnedDivider.heightAnchor.constraint(equalToConstant: 1),
+
+            pinnedScrollView.topAnchor.constraint(equalTo: pinnedDivider.bottomAnchor, constant: 3),
+            pinnedScrollView.leadingAnchor.constraint(equalTo: pinnedCard.leadingAnchor, constant: 3),
+            pinnedScrollView.trailingAnchor.constraint(equalTo: pinnedCard.trailingAnchor, constant: -3),
+        ])
     }
 
     private func setupActionsCard() {
         accountRowView.translatesAutoresizingMaskIntoConstraints = false
         accountAvatarView.translatesAutoresizingMaskIntoConstraints = false
-        accountAvatarView.onTap = { [weak self] in self?.delegate?.sidebarDidToggleGlobalPrivacy() }
+        accountAvatarView.target = self
+        accountAvatarView.action = #selector(handleAvatarTap)
 
         accountNameLabel.translatesAutoresizingMaskIntoConstraints = false
         accountNameLabel.font = AppFonts.ui(13, weight: .semibold)
         accountNameLabel.lineBreakMode = .byTruncatingTail
         accountNameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+        accountNameEditBox.translatesAutoresizingMaskIntoConstraints = false
+        accountNameEditBox.wantsLayer = true
+        accountNameEditBox.layer?.cornerRadius = 5
+        accountNameEditBox.layer?.cornerCurve = .continuous
+        accountNameEditBox.layer?.borderWidth = 1
+        accountNameEditBox.isHidden = true
+
+        accountNameEditField.translatesAutoresizingMaskIntoConstraints = false
+        accountNameEditField.isEditable = true
+        accountNameEditField.isSelectable = true
+        accountNameEditField.isEnabled = true
+        accountNameEditField.isBordered = false
+        accountNameEditField.drawsBackground = false
+        accountNameEditField.focusRingType = .none
+        accountNameEditField.font = AppFonts.ui(12.5, weight: .medium)
+        accountNameEditField.placeholderString = "输入名称（留空还原）"
+        accountNameEditField.lineBreakMode = .byTruncatingTail
+        accountNameEditField.usesSingleLineMode = true
+        accountNameEditField.cell?.isScrollable = true
+        (accountNameEditField.cell as? NSTextFieldCell)?.sendsActionOnEndEditing = false
+        accountNameEditField.target = self
+        accountNameEditField.action = #selector(handleAccountNameFieldSubmit)
+        accountNameEditField.delegate = self
+        accountNameEditBox.addSubview(accountNameEditField)
+
+        let confirmCfg = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+        accountNameConfirmButton.translatesAutoresizingMaskIntoConstraints = false
+        accountNameConfirmButton.layer?.cornerRadius = 5
+        accountNameConfirmButton.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "确认保存")?
+            .withSymbolConfiguration(confirmCfg)
+        accountNameConfirmButton.isHighlightedAccent = true
+        accountNameConfirmButton.toolTip = "确认保存 (回车)"
+        accountNameConfirmButton.target = self
+        accountNameConfirmButton.action = #selector(handleConfirmAccountNameEdit)
+        accountNameConfirmButton.isHidden = true
+
+        let cancelCfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+        accountNameCancelButton.translatesAutoresizingMaskIntoConstraints = false
+        accountNameCancelButton.layer?.cornerRadius = 5
+        accountNameCancelButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "取消编辑")?
+            .withSymbolConfiguration(cancelCfg)
+        accountNameCancelButton.toolTip = "取消编辑 (Esc)"
+        accountNameCancelButton.target = self
+        accountNameCancelButton.action = #selector(handleCancelAccountNameEdit)
+        accountNameCancelButton.isHidden = true
+
         accountPrivacyButton.translatesAutoresizingMaskIntoConstraints = false
         accountPrivacyButton.onTap = { [weak self] in self?.delegate?.sidebarDidToggleGlobalPrivacy() }
 
         accountRowView.addSubview(accountAvatarView)
         accountRowView.addSubview(accountNameLabel)
+        accountRowView.addSubview(accountNameEditBox)
+        accountRowView.addSubview(accountNameConfirmButton)
+        accountRowView.addSubview(accountNameCancelButton)
         accountRowView.addSubview(accountPrivacyButton)
 
         for div in [accountDivider, actionsDivider] {
@@ -1324,6 +1942,25 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
             accountNameLabel.leadingAnchor.constraint(equalTo: accountAvatarView.trailingAnchor, constant: 9),
             accountNameLabel.trailingAnchor.constraint(lessThanOrEqualTo: accountPrivacyButton.leadingAnchor, constant: -8),
             accountNameLabel.centerYAnchor.constraint(equalTo: accountRowView.centerYAnchor),
+
+            accountNameEditBox.leadingAnchor.constraint(equalTo: accountAvatarView.trailingAnchor, constant: 7),
+            accountNameEditBox.trailingAnchor.constraint(equalTo: accountNameConfirmButton.leadingAnchor, constant: -4),
+            accountNameEditBox.centerYAnchor.constraint(equalTo: accountRowView.centerYAnchor),
+            accountNameEditBox.heightAnchor.constraint(equalToConstant: 24),
+
+            accountNameEditField.leadingAnchor.constraint(equalTo: accountNameEditBox.leadingAnchor, constant: 6),
+            accountNameEditField.trailingAnchor.constraint(equalTo: accountNameEditBox.trailingAnchor, constant: -6),
+            accountNameEditField.centerYAnchor.constraint(equalTo: accountNameEditBox.centerYAnchor),
+
+            accountNameConfirmButton.trailingAnchor.constraint(equalTo: accountNameCancelButton.leadingAnchor, constant: -2),
+            accountNameConfirmButton.centerYAnchor.constraint(equalTo: accountRowView.centerYAnchor),
+            accountNameConfirmButton.widthAnchor.constraint(equalToConstant: 22),
+            accountNameConfirmButton.heightAnchor.constraint(equalToConstant: 22),
+
+            accountNameCancelButton.trailingAnchor.constraint(equalTo: accountRowView.trailingAnchor, constant: -8),
+            accountNameCancelButton.centerYAnchor.constraint(equalTo: accountRowView.centerYAnchor),
+            accountNameCancelButton.widthAnchor.constraint(equalToConstant: 22),
+            accountNameCancelButton.heightAnchor.constraint(equalToConstant: 22),
 
             accountPrivacyButton.trailingAnchor.constraint(equalTo: accountRowView.trailingAnchor, constant: -10),
             accountPrivacyButton.centerYAnchor.constraint(equalTo: accountRowView.centerYAnchor),
@@ -1607,7 +2244,9 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
             case .all: outlineEmptyLabel.stringValue = "暂无工作区，点击右上角文件夹图标添加"
             }
         } else {
-            outlineEmptyLabel.stringValue = "暂无工作区，点击右上角文件夹图标添加"
+            outlineEmptyLabel.stringValue = workspaceGroups.isEmpty
+                ? "暂无工作区，点击右上角文件夹图标添加"
+                : "所有工作区均已置顶"
         }
     }
 

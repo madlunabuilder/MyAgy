@@ -119,13 +119,41 @@ final class SessionStore {
         )
     }
     var isSidebarCollapsed: Bool { preferences.sidebarCollapsed }
+    var isPinnedCardCollapsed: Bool { preferences.pinnedCardCollapsed }
     var isTodoFloatingCardCollapsed: Bool { preferences.todoFloatingCardCollapsed }
+    var pinnedWorkspacePaths: Set<String> { preferences.pinnedWorkspacePaths }
     var isGlobalPrivacyEnabled: Bool { preferences.isGlobalPrivacyEnabled }
     var privateWorkspacePaths: Set<String> { preferences.privateWorkspacePaths }
     var privateArchiveFolderIds: Set<String> { preferences.privateArchiveFolderIds }
     var privateSessionIds: Set<String> { preferences.privateSessionIds }
     var pendingSessionIds: [String] { pendingSessions.map(\.id) }
     var mainWindowFrame: SavedWindowFrame? { preferences.mainWindowFrame }
+    var customDisplayName: String? {
+        guard let trimmed = preferences.customDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    func effectiveDisplayName(fallbackAccountName: String?) -> String? {
+        if let custom = customDisplayName {
+            return custom
+        }
+        guard let trimmed = fallbackAccountName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    func setCustomDisplayName(_ rawName: String?) {
+        let trimmed = rawName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let normalized: String? = trimmed.isEmpty ? nil : trimmed
+        guard preferences.customDisplayName != normalized else { return }
+        preferences.customDisplayName = normalized
+        repository.savePreferences(preferences)
+    }
 
     var isDefaultCardCollapsed: Bool {
         if let value = preferences.defaultCardCollapsed { return value }
@@ -519,6 +547,21 @@ final class SessionStore {
         commitPreferences(rebuild: true)
     }
 
+    func isWorkspacePinned(_ path: String) -> Bool {
+        guard let norm = AgyDataService.normalizeWorkspacePath(path) else { return false }
+        return preferences.pinnedWorkspacePaths.contains(norm)
+    }
+
+    func toggleWorkspacePin(path: String) {
+        guard let norm = AgyDataService.normalizeWorkspacePath(path) else { return }
+        if preferences.pinnedWorkspacePaths.contains(norm) {
+            preferences.pinnedWorkspacePaths.remove(norm)
+        } else {
+            preferences.pinnedWorkspacePaths.insert(norm)
+        }
+        commitPreferences(rebuild: true)
+    }
+
     func togglePin(id: String) {
         if preferences.pinnedIds.contains(id) {
             preferences.pinnedIds.remove(id)
@@ -664,6 +707,7 @@ final class SessionStore {
         preferences.hiddenWorkspaces.insert(normalized)
         preferences.customWorkspaces.removeAll(where: { $0 == normalized })
         preferences.collapsedWorkspacePaths.remove(normalized)
+        preferences.pinnedWorkspacePaths.remove(normalized)
 
         if preferences.privateWorkspacePaths.remove(normalized) != nil {
             preferences.privateArchiveFolderIds.insert(folder.id)
@@ -814,6 +858,7 @@ final class SessionStore {
         preferences.customWorkspaces.removeAll(where: { $0 == normalized })
         preferences.collapsedWorkspacePaths.remove(normalized)
         preferences.privateWorkspacePaths.remove(normalized)
+        preferences.pinnedWorkspacePaths.remove(normalized)
         preferences.hiddenWorkspaces.insert(normalized)
         commitPreferences(rebuild: true)
     }
@@ -860,6 +905,9 @@ final class SessionStore {
         }
         if preferences.privateWorkspacePaths.remove(oldNorm) != nil {
             preferences.privateWorkspacePaths.insert(newNorm)
+        }
+        if preferences.pinnedWorkspacePaths.remove(oldNorm) != nil {
+            preferences.pinnedWorkspacePaths.insert(newNorm)
         }
 
         for idx in preferences.archiveFolders.indices {
@@ -932,6 +980,7 @@ final class SessionStore {
 
         preferences.customWorkspaces.removeAll(where: { $0 == normalized })
         preferences.collapsedWorkspacePaths.remove(normalized)
+        preferences.pinnedWorkspacePaths.remove(normalized)
         preferences.hiddenWorkspaces.insert(normalized)
 
         commitPreferences(rebuild: true)
@@ -1023,6 +1072,12 @@ final class SessionStore {
     func setCollapsedArchiveFolderIds(_ ids: Set<String>) {
         guard preferences.collapsedArchiveFolderIds != ids else { return }
         preferences.collapsedArchiveFolderIds = ids
+        repository.savePreferences(preferences)
+    }
+
+    func setPinnedCardCollapsed(_ collapsed: Bool) {
+        guard preferences.pinnedCardCollapsed != collapsed else { return }
+        preferences.pinnedCardCollapsed = collapsed
         repository.savePreferences(preferences)
     }
 
@@ -1254,7 +1309,8 @@ final class SessionStore {
                 path: path,
                 name: folderName.isEmpty ? path : folderName,
                 displayPath: SessionItem.abbreviatePath(path),
-                sessions: groupSessions
+                sessions: groupSessions,
+                isPinned: preferences.pinnedWorkspacePaths.contains(path)
             )
             return (group, latestAt)
         }

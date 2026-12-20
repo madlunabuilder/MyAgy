@@ -120,6 +120,8 @@ final class SidebarHeaderIconButton: NSButton {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window == nil && isHovered {
@@ -177,31 +179,27 @@ final class SidebarHeaderIconButton: NSButton {
 
 // MARK: - Account & Navigation Views
 
-final class AccountAvatarView: HoverClickableView {
-    private let initialLabel = NSTextField(labelWithString: "?")
+final class AccountAvatarView: NSButton {
+    private var initialLetter: String = "?"
     private var theme: AppTheme = ThemeID.claudeCode.theme
     private var isPrivacyMode: Bool = false
 
     override var isFlipped: Bool { true }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        showsPointingHandCursor = true
         wantsLayer = true
         layer?.cornerRadius = 13
         layer?.masksToBounds = true
-
-        initialLabel.translatesAutoresizingMaskIntoConstraints = false
-        initialLabel.font = AppFonts.ui(12, weight: .semibold)
-        initialLabel.alignment = .center
-        initialLabel.textColor = .white
-        addSubview(initialLabel)
-
-        NSLayoutConstraint.activate([
-            initialLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
-            initialLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
-        toolTip = "点击开启隐私模式"
+        isBordered = false
+        title = ""
+        imagePosition = .noImage
+        focusRingType = .none
+        (cell as? NSButtonCell)?.highlightsBy = []
+        (cell as? NSButtonCell)?.showsStateBy = []
+        toolTip = "点击编辑显示名称"
     }
 
     @available(*, unavailable)
@@ -209,23 +207,20 @@ final class AccountAvatarView: HoverClickableView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override func hoverStateDidChange() {
-        needsDisplay = true
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .pointingHand)
     }
 
     func applyTheme(_ theme: AppTheme) {
         self.theme = theme
-        initialLabel.font = AppFonts.ui(12, weight: .semibold)
-        initialLabel.textColor = .white
         needsDisplay = true
     }
 
     func configure(initialLetter: String, isPrivacyMode: Bool, theme: AppTheme) {
         self.theme = theme
         self.isPrivacyMode = isPrivacyMode
-        initialLabel.stringValue = initialLetter
-        initialLabel.isHidden = isPrivacyMode
-        toolTip = isPrivacyMode ? "隐私模式已开启，点击关闭" : "点击开启隐私模式"
+        self.initialLetter = initialLetter
+        toolTip = "点击编辑显示名称"
         needsDisplay = true
     }
 
@@ -243,8 +238,8 @@ final class AccountAvatarView: HoverClickableView {
 
             let borderRect = rect.insetBy(dx: 0.6, dy: 0.6)
             let borderPath = NSBezierPath(ovalIn: borderRect)
-            borderPath.lineWidth = isHovered ? 1.3 : 1.0
-            let borderAlpha: CGFloat = isHovered ? 0.55 : (theme.isDark ? 0.30 : 0.20)
+            borderPath.lineWidth = 1.0
+            let borderAlpha: CGFloat = theme.isDark ? 0.30 : 0.20
             NSColor.white.withAlphaComponent(borderAlpha).setStroke()
             borderPath.stroke()
 
@@ -259,11 +254,23 @@ final class AccountAvatarView: HoverClickableView {
             NSColor.white.withAlphaComponent(theme.isDark ? 0.16 : 0.26).setStroke()
             ringPath.stroke()
 
-            if isHovered {
-                NSColor.white.withAlphaComponent(0.16).setFill()
-                circlePath.fill()
-            }
+            drawInitialLetter(in: rect)
         }
+    }
+
+    private func drawInitialLetter(in rect: NSRect) {
+        let font = AppFonts.ui(12, weight: .semibold)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.white,
+        ]
+        let attributed = NSAttributedString(string: initialLetter, attributes: attrs)
+        let textSize = attributed.size()
+        let drawPoint = NSPoint(
+            x: rect.minX + (rect.width - textSize.width) / 2.0,
+            y: rect.minY + (rect.height - textSize.height) / 2.0
+        )
+        attributed.draw(at: drawPoint)
     }
 
     private func drawIncognitoSilhouette(in rect: NSRect) {

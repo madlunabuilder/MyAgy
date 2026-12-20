@@ -574,7 +574,8 @@ final class TerminalWorkspaceViewController: NSViewController, NSSplitViewDelega
         allMountedViews: [LocalProcessTerminalView],
         totalDiscoveredCount: Int,
         isPrivate: Bool = false,
-        statusBadge: WorkspaceSessionStatusBadgeModel? = nil
+        statusBadge: WorkspaceSessionStatusBadgeModel? = nil,
+        shouldFocusTerminal: Bool = true
     ) {
         var detachedAny = false
         for mounted in allMountedViews where mounted !== terminalView {
@@ -597,7 +598,7 @@ final class TerminalWorkspaceViewController: NSViewController, NSSplitViewDelega
             isPrivate: isPrivate,
             statusBadge: statusBadge
         )
-        primaryPane.render(model: model, shouldFocusTerminal: true)
+        primaryPane.render(model: model, shouldFocusTerminal: shouldFocusTerminal)
     }
 
     /// Split-pane rendering method: keeps both panes' terminal views visible while hiding

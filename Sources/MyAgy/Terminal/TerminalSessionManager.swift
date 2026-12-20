@@ -31,6 +31,8 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
 
     var onStateChange: ((String, SessionRuntimeState) -> Void)?
     var onSessionExitedCleanly: ((String) -> Void)?
+    var onOpenLocalFile: ((TerminalFileLinkTarget) -> Void)?
+    var onRevealFileInFinder: ((TerminalFileLinkTarget) -> Void)?
     var modelProvider: ((SessionItem) -> String?)?
     var preferencesPath: String?
 
@@ -160,6 +162,14 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
         let env = buildEnvironment(for: session, pidFilePath: pidFile, launchModel: launchModel)
         let launchScript = buildLaunchScript()
         let workingDir = resolveWorkingDirectory(session.effectiveWorkingDirectory)
+
+        terminalView.sessionWorkingDirectory = workingDir
+        terminalView.onOpenLocalFile = { [weak self] target in
+            self?.onOpenLocalFile?(target)
+        }
+        terminalView.onRevealFileInFinder = { [weak self] target in
+            self?.onRevealFileInFinder?(target)
+        }
 
         if needsFallbackConversationImport(cid: session.agyConversationId) {
             let cid = session.agyConversationId

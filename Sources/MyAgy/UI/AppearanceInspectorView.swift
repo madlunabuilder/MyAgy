@@ -391,6 +391,57 @@ private struct ThemePaletteSpec {
                 ],
                 footerNote: "新开 agy 会话自动绑定 colorScheme: light 适配亮色暖纸终端"
             )
+        case .celadonLight:
+            return ThemePaletteSpec(
+                title: "中国传统色 · 天青",
+                badge: "青瓷柔光 · light",
+                exportHeader: "# 中国传统色 · 天青 #2A7B6F · 柔光青瓷亮色 (CLI: light)",
+                exportLines: [
+                    "Anchor:         #2A7B6F  (翠微 · 碧青)",
+                    "Background:     #DFECE6  (天青 · 素地)",
+                    "Foreground:     #132925  (松烟深墨)",
+                    "Card:           #EBF4EF  (月白青)",
+                    "Cursor:         #1F6359  (深碧青)",
+                    "Selection:      #8DC4B7  (青碧浅晕)",
+                ],
+                coreTitle: "核心界面色",
+                coreTokens: [
+                    PaletteTokenItem(label: "画布 · 天青素地", hex: "#DFECE6", rgbHex: 0xDFECE6),
+                    PaletteTokenItem(label: "主文 · 松烟深墨", hex: "#132925", rgbHex: 0x132925),
+                    PaletteTokenItem(label: "锚色 · 翠微碧青", hex: "#2A7B6F", rgbHex: 0x2A7B6F),
+                    PaletteTokenItem(label: "光标 · 深碧青", hex: "#1F6359", rgbHex: 0x1F6359),
+                    PaletteTokenItem(label: "选区 · 青碧浅晕", hex: "#8DC4B7", rgbHex: 0x8DC4B7),
+                    PaletteTokenItem(label: "卡片 · 月白青", hex: "#EBF4EF", rgbHex: 0xEBF4EF),
+                ],
+                semanticTitle: "传统色 ANSI 语义",
+                semanticTokens: [
+                    PaletteTokenItem(label: "竹青 · 绿", hex: "#2B7A4B", rgbHex: 0x2B7A4B),
+                    PaletteTokenItem(label: "秋香 · 黄", hex: "#8A6116", rgbHex: 0x8A6116),
+                    PaletteTokenItem(label: "靛蓝 · 蓝", hex: "#23559C", rgbHex: 0x23559C),
+                    PaletteTokenItem(label: "紫檀 · 紫", hex: "#7C3F7E", rgbHex: 0x7C3F7E),
+                    PaletteTokenItem(label: "石绿 · 青", hex: "#197278", rgbHex: 0x197278),
+                    PaletteTokenItem(label: "绛红 · 红", hex: "#A8383B", rgbHex: 0xA8383B),
+                ],
+                ansiEntries: [
+                    AnsiPaletteEntry(index: 0, hex: "#132925", rgbHex: 0x132925, note: "松烟深墨"),
+                    AnsiPaletteEntry(index: 1, hex: "#A8383B", rgbHex: 0xA8383B, note: "绛红"),
+                    AnsiPaletteEntry(index: 2, hex: "#2B7A4B", rgbHex: 0x2B7A4B, note: "竹青"),
+                    AnsiPaletteEntry(index: 3, hex: "#8A6116", rgbHex: 0x8A6116, note: "秋香"),
+                    AnsiPaletteEntry(index: 4, hex: "#23559C", rgbHex: 0x23559C, note: "靛蓝"),
+                    AnsiPaletteEntry(index: 5, hex: "#7C3F7E", rgbHex: 0x7C3F7E, note: "紫檀"),
+                    AnsiPaletteEntry(index: 6, hex: "#197278", rgbHex: 0x197278, note: "石绿"),
+                    AnsiPaletteEntry(index: 7, hex: "#4D6B64", rgbHex: 0x4D6B64, note: "远山灰 · 亮底深调"),
+                    AnsiPaletteEntry(index: 8, hex: "#5F7D76", rgbHex: 0x5F7D76, note: "青灰"),
+                    AnsiPaletteEntry(index: 9, hex: "#C04542", rgbHex: 0xC04542, note: "茜红"),
+                    AnsiPaletteEntry(index: 10, hex: "#256F44", rgbHex: 0x256F44, note: "翠竹"),
+                    AnsiPaletteEntry(index: 11, hex: "#9A6B19", rgbHex: 0x9A6B19, note: "藤黄深"),
+                    AnsiPaletteEntry(index: 12, hex: "#2B62B0", rgbHex: 0x2B62B0, note: "花青"),
+                    AnsiPaletteEntry(index: 13, hex: "#8C498E", rgbHex: 0x8C498E, note: "雪青深"),
+                    AnsiPaletteEntry(index: 14, hex: "#1D7D82", rgbHex: 0x1D7D82, note: "翠微"),
+                    AnsiPaletteEntry(index: 15, hex: "#132925", rgbHex: 0x132925, note: "松烟深墨 · 亮底适配"),
+                ],
+                footerNote: "新开 agy 会话自动绑定 colorScheme: light 适配柔光青瓷终端"
+            )
         }
     }
 }
@@ -1015,6 +1066,7 @@ struct AppearanceInspectorView: View {
     }
 
     private static let swatchCols = [
+        GridItem(.flexible(), spacing: 8),
         GridItem(.flexible(), spacing: 8),
         GridItem(.flexible(), spacing: 8)
     ]

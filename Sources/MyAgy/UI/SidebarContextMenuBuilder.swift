@@ -3,6 +3,7 @@ import AppKit
 enum SidebarMenuAction {
     case newSessionInWorkspace(String)
     case openWorkspaceInFinder(String)
+    case toggleWorkspacePin(String)
     case toggleWorkspacePrivacy(String)
     case renameWorkspace(String)
     case archiveWorkspace(String)
@@ -49,6 +50,7 @@ enum SidebarContextMenuBuilder {
         addItem(menu, title: "在访达中打开目录", action: .openWorkspaceInFinder(group.path), enabled: exists, target: target, selector: selector)
         menu.addItem(NSMenuItem.separator())
 
+        addItem(menu, title: group.isPinned ? "取消置顶" : "置顶", action: .toggleWorkspacePin(group.path), enabled: true, target: target, selector: selector)
         let isWorkspacePrivate = privacyState.isWorkspaceExplicitlyPrivate(group.path)
         addItem(menu, title: isWorkspacePrivate ? "取消隐私模式" : "隐私模式", action: .toggleWorkspacePrivacy(group.path), enabled: true, target: target, selector: selector)
         addItem(menu, title: "更改名称…", action: .renameWorkspace(group.path), enabled: exists && !isProtected, target: target, selector: selector)

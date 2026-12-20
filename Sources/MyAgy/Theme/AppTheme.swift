@@ -4,6 +4,7 @@ import SwiftTerm
 enum ThemeID: String, Codable, CaseIterable {
     case claudeCode = "Claude Code"
     case amberLight = "琥珀"
+    case celadonLight = "天青"
 
     init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
@@ -117,12 +118,42 @@ struct AppTheme: Equatable {
         )
     )
 
+    // 中国传统色 · 锚色「翠微 / 天青」#2A7B6F · 柔光青瓷亮色（与琥珀同明度）
+    private static let cachedCeladonLightTheme = AppTheme(
+        id: .celadonLight,
+        isDark: false,
+        sidebarBackground: hexNS(0xD3E2DB),
+        cardBackground: hexNS(0xEBF4EF),
+        borderColor: hexNS(0xB8CFC5),
+        headerBackground: hexNS(0xD9E7E0),
+        terminalBackground: hexNS(0xDFECE6),
+        terminalForeground: hexNS(0x132925),
+        primaryText: hexNS(0x132925),
+        secondaryText: hexNS(0x486660),
+        accentColor: hexNS(0x2A7B6F),
+        runningColor: hexNS(0x2B7A4B),
+        idleColor: hexNS(0x76918B),
+        exitedColor: hexNS(0xB36B2C),
+        caretColor: hexNS(0x1F6359),
+        selectionColor: hexNS(0x8DC4B7, alpha: 0.58),
+        sidebarSelectionBackground: hexNS(0x2A7B6F, alpha: 0.15),
+        sidebarSelectionBorder: hexNS(0x2A7B6F, alpha: 0.38),
+        ansiColors: makeAnsi(
+            0x132925, 0xA8383B, 0x2B7A4B, 0x8A6116,
+            0x23559C, 0x7C3F7E, 0x197278, 0x4D6B64,
+            0x5F7D76, 0xC04542, 0x256F44, 0x9A6B19,
+            0x2B62B0, 0x8C498E, 0x1D7D82, 0x132925
+        )
+    )
+
     static func theme(for id: ThemeID) -> AppTheme {
         switch id {
         case .claudeCode:
             return cachedClaudeCodeTheme
         case .amberLight:
             return cachedAmberLightTheme
+        case .celadonLight:
+            return cachedCeladonLightTheme
         }
     }
 

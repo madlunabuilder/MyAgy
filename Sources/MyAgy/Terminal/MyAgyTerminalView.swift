@@ -32,6 +32,15 @@ final class MyAgyTerminalView: LocalProcessTerminalView {
     /// can track which pane is active without interfering with terminal input.
     var onTerminalFocused: (() -> Void)?
 
+    /// Current session working directory used to resolve relative file links in terminal output.
+    var sessionWorkingDirectory: String?
+
+    /// Invoked on single left-click of a local file/directory link (OSC 8 or implicit path).
+    var onOpenLocalFile: ((TerminalFileLinkTarget) -> Void)?
+
+    /// Invoked on right-click of a local file/directory link to immediately reveal in Finder.
+    var onRevealFileInFinder: ((TerminalFileLinkTarget) -> Void)?
+
     var pendingByteCountForTesting: Int {
         pendingBytes.count
     }
@@ -45,17 +54,26 @@ final class MyAgyTerminalView: LocalProcessTerminalView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        configureLinkInteraction()
         hideBuiltInScrollers(recalculateLayout: true)
     }
 
     override init(frame: CGRect, font: NSFont? = nil, options: TerminalOptions) {
         super.init(frame: frame, font: font, options: options)
+        configureLinkInteraction()
         hideBuiltInScrollers(recalculateLayout: true)
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
+        configureLinkInteraction()
         hideBuiltInScrollers(recalculateLayout: true)
+    }
+
+    private func configureLinkInteraction() {
+        // Enable hover underline & single left-click link activation without requiring Command.
+        linkReporting = .implicit
+        linkHighlightMode = .hover
     }
 
     deinit {
@@ -128,7 +146,69 @@ final class MyAgyTerminalView: LocalProcessTerminalView {
 
     override func rightMouseDown(with event: NSEvent) {
         onTerminalFocused?()
+        if let target = localFileTarget(at: event) {
+            if let handler = onRevealFileInFinder {
+                handler(target)
+            } else {
+                TerminalFileLinkResolver.revealInFinder(target)
+            }
+            return
+        }
         super.rightMouseDown(with: event)
+    }
+
+    override func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
+        if let resolution = TerminalFileLinkResolver.resolve(
+            rawLink: link,
+            workingDirectory: sessionWorkingDirectory
+        ) {
+            switch resolution {
+            case .localFile(let target):
+                if let handler = onOpenLocalFile {
+                    handler(target)
+                } else if target.exists {
+                    NSWorkspace.shared.open(target.fileURL)
+                }
+                return
+            case .externalURL(let url):
+                NSWorkspace.shared.open(url)
+                return
+            }
+        }
+        super.requestOpenLink(source: source, link: link, params: params)
+    }
+
+    /// Resolves any explicit OSC 8 or implicit local file link located at the given mouse event.
+    func localFileTarget(at event: NSEvent) -> TerminalFileLinkTarget? {
+        let point = convert(event.locationInWindow, from: nil)
+        return localFileTarget(atPoint: point)
+    }
+
+    /// Resolves any explicit OSC 8 or implicit local file link located at a view-local point.
+    func localFileTarget(atPoint point: CGPoint) -> TerminalFileLinkTarget? {
+        guard bounds.contains(point) else { return nil }
+        let cols = max(1, terminal.cols)
+        let rows = max(1, terminal.rows)
+        let optimal = getOptimalFrameSize()
+        let cellW = optimal.width > 0 ? (optimal.width / CGFloat(cols)) : (bounds.width / CGFloat(cols))
+        let cellH = optimal.height > 0 ? (optimal.height / CGFloat(rows)) : (bounds.height / CGFloat(rows))
+        guard cellW.isFinite, cellH.isFinite, cellW > 0, cellH > 0 else { return nil }
+
+        let col = max(0, min(cols - 1, Int(floor(point.x / cellW))))
+        let row = max(0, min(rows - 1, Int(floor((frame.height - point.y) / cellH))))
+        guard let rawLink = terminal.link(
+            at: .screen(Position(col: col, row: row)),
+            mode: .explicitAndImplicit
+        ) else {
+            return nil
+        }
+        guard case .localFile(let target) = TerminalFileLinkResolver.resolve(
+            rawLink: rawLink,
+            workingDirectory: sessionWorkingDirectory
+        ) else {
+            return nil
+        }
+        return target
     }
 
     // MARK: - Context Menu, Enhanced Paste & File Drag-and-Drop

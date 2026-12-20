@@ -564,3 +564,239 @@ final class DefaultSessionsTableAdapter: NSObject, NSTableViewDataSource, NSTabl
         onUserSelectSession?(displayedSessions[row].id)
     }
 }
+
+// MARK: - Pinned Section Outline Adapter (Pinned Sessions + Expandable Pinned Workspaces)
+
+struct PinnedSessionEntry: Equatable {
+    let session: SessionItem
+    let rawSourceLabel: String
+    let isSourcePrivate: Bool
+}
+
+final class PinnedOutlineAdapter: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
+    private static let rowViewId = NSUserInterfaceItemIdentifier("ThemedSidebarRowView")
+    private static let groupCellId = NSUserInterfaceItemIdentifier("PinnedWorkspaceGroupCell")
+    private static let sessionCellId = NSUserInterfaceItemIdentifier("PinnedSessionCell")
+
+    private(set) var rootNodes: [NSObject] = []
+    private(set) var pinnedSessionNodes: [SessionOutlineItem] = []
+    private(set) var workspaceNodes: [WorkspaceOutlineItem] = []
+    // Separate caches guarantee NSOutlineView never sees duplicate NSObject pointers
+    // if a pinned session also belongs to a pinned workspace.
+    private var pinnedSessionNodeCache: [String: SessionOutlineItem] = [:]
+    private var workspaceNodeCache: [String: WorkspaceOutlineItem] = [:]
+    private var workspaceChildSessionNodeCache: [String: SessionOutlineItem] = [:]
+
+    var isProgrammaticSelection: Bool = false
+    var isRestoringExpansion: Bool = false
+    var currentTheme: AppTheme = ThemeID.claudeCode.theme
+    var privacyState: PrivacyState = PrivacyState()
+    var animationsSuspended: Bool = false
+    var activityProvider: (String) -> SessionActivity = { _ in .hibernated }
+
+    var onAddSessionInWorkspace: ((String) -> Void)?
+    var onUserSelectSession: ((String) -> Void)?
+    var onRowClickedSession: ((String) -> Void)?
+    var onRowDoubleClickedSession: ((String) -> Void)?
+    var onToggleWorkspaceHeader: ((WorkspaceOutlineItem) -> Void)?
+    var onWorkspaceExpansionChanged: ((String, Bool) -> Void)?
+
+    var totalPinnedRootCount: Int { rootNodes.count }
+    var isEmpty: Bool { rootNodes.isEmpty }
+
+    func nodeForWorkspace(path: String) -> WorkspaceOutlineItem? {
+        workspaceNodeCache[path]
+    }
+
+    func nodeForSession(id: String) -> SessionOutlineItem? {
+        pinnedSessionNodeCache[id] ?? workspaceChildSessionNodeCache[id]
+    }
+
+    func rebuildNodes(sessions: [PinnedSessionEntry], workspaces: [WorkspaceGroup]) {
+        var nextRoots: [NSObject] = []
+        var nextSessionNodes: [SessionOutlineItem] = []
+        var nextWorkspaceNodes: [WorkspaceOutlineItem] = []
+
+        var activePinnedSessionIds: Set<String> = []
+        var activeWorkspacePaths: Set<String> = []
+        var activeChildSessionIds: Set<String> = []
+
+        for entry in sessions {
+            activePinnedSessionIds.insert(entry.session.id)
+            let node = pinnedSessionNodeCache[entry.session.id] ?? SessionOutlineItem(session: entry.session)
+            node.session = entry.session
+            node.sourceTag = entry.rawSourceLabel
+            node.isSourcePrivate = entry.isSourcePrivate
+            pinnedSessionNodeCache[entry.session.id] = node
+            nextSessionNodes.append(node)
+            nextRoots.append(node)
+        }
+
+        for group in workspaces {
+            activeWorkspacePaths.insert(group.path)
+            let node = workspaceNodeCache[group.path] ?? WorkspaceOutlineItem(group: group)
+            node.group = group
+            node.childNodes = group.sessions.map { session in
+                activeChildSessionIds.insert(session.id)
+                let child = workspaceChildSessionNodeCache[session.id] ?? SessionOutlineItem(session: session)
+                child.session = session
+                child.sourceTag = nil
+                child.isSourcePrivate = false
+                workspaceChildSessionNodeCache[session.id] = child
+                return child
+            }
+            workspaceNodeCache[group.path] = node
+            nextWorkspaceNodes.append(node)
+            nextRoots.append(node)
+        }
+
+        for key in pinnedSessionNodeCache.keys where !activePinnedSessionIds.contains(key) {
+            pinnedSessionNodeCache.removeValue(forKey: key)
+        }
+        for key in workspaceNodeCache.keys where !activeWorkspacePaths.contains(key) {
+            workspaceNodeCache.removeValue(forKey: key)
+        }
+        for key in workspaceChildSessionNodeCache.keys where !activeChildSessionIds.contains(key) {
+            workspaceChildSessionNodeCache.removeValue(forKey: key)
+        }
+
+        pinnedSessionNodes = nextSessionNodes
+        workspaceNodes = nextWorkspaceNodes
+        rootNodes = nextRoots
+    }
+
+    func refreshVisibleCells(in outlineView: NSOutlineView, now: Date) {
+        outlineView.enumerateAvailableRowViews { [weak self] rowView, row in
+            guard let self, let item = outlineView.item(atRow: row),
+                  let cellView = rowView.view(atColumn: 0) else { return }
+            if let groupNode = item as? WorkspaceOutlineItem,
+               let groupCell = cellView as? WorkspaceGroupCellView {
+                let isPrivate = self.privacyState.isWorkspacePrivate(groupNode.group.path)
+                groupCell.configure(group: groupNode.group, theme: self.currentTheme, isPrivate: isPrivate) { [weak self] path in
+                    self?.onAddSessionInWorkspace?(path)
+                }
+            } else if let sessionNode = item as? SessionOutlineItem,
+                      let sessionCell = cellView as? SessionItemCellView {
+                self.configureSessionCell(sessionCell, node: sessionNode, now: now)
+            }
+        }
+    }
+
+    @objc func handleRowClick(_ sender: NSOutlineView) {
+        let row = sender.clickedRow
+        guard row >= 0, let item = sender.item(atRow: row) else { return }
+        if let event = NSApp.currentEvent {
+            let pt = sender.convert(event.locationInWindow, from: nil)
+            if sender.frameOfOutlineCell(atRow: row).contains(pt) {
+                return
+            }
+        }
+        if let groupNode = item as? WorkspaceOutlineItem {
+            onToggleWorkspaceHeader?(groupNode)
+        } else if let sessionNode = item as? SessionOutlineItem {
+            onRowClickedSession?(sessionNode.session.id)
+        }
+    }
+
+    @objc func handleRowDoubleClick(_ sender: NSOutlineView) {
+        let row = sender.clickedRow
+        guard row >= 0, let sessionNode = sender.item(atRow: row) as? SessionOutlineItem else { return }
+        if let event = NSApp.currentEvent {
+            let pt = sender.convert(event.locationInWindow, from: nil)
+            if sender.frameOfOutlineCell(atRow: row).contains(pt) {
+                return
+            }
+        }
+        onRowDoubleClickedSession?(sessionNode.session.id)
+    }
+
+    // MARK: - NSOutlineViewDataSource & Delegate
+
+    func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
+        if item == nil { return rootNodes.count }
+        if let groupNode = item as? WorkspaceOutlineItem { return groupNode.childNodes.count }
+        return 0
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
+        if item == nil { return rootNodes[index] }
+        if let groupNode = item as? WorkspaceOutlineItem { return groupNode.childNodes[index] }
+        fatalError("Unexpected pinned outline parent")
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
+        item is WorkspaceOutlineItem
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
+        let base: CGFloat = (item is WorkspaceOutlineItem) ? 28.0 : 30.0
+        return (base * AppFonts.scale).rounded()
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool {
+        item is SessionOutlineItem
+    }
+
+    func outlineViewItemDidExpand(_ notification: Notification) {
+        guard !isRestoringExpansion,
+              let groupNode = notification.userInfo?["NSObject"] as? WorkspaceOutlineItem else { return }
+        onWorkspaceExpansionChanged?(groupNode.group.path, true)
+    }
+
+    func outlineViewItemDidCollapse(_ notification: Notification) {
+        guard !isRestoringExpansion,
+              let groupNode = notification.userInfo?["NSObject"] as? WorkspaceOutlineItem else { return }
+        onWorkspaceExpansionChanged?(groupNode.group.path, false)
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {
+        let rowView = outlineView.dequeueOrCreateCell(identifier: Self.rowViewId) { ThemedSidebarRowView() }
+        rowView.applyTheme(currentTheme)
+        return rowView
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
+        if let groupNode = item as? WorkspaceOutlineItem {
+            let cell = outlineView.dequeueOrCreateCell(identifier: Self.groupCellId) { WorkspaceGroupCellView() }
+            let isPrivate = privacyState.isWorkspacePrivate(groupNode.group.path)
+            cell.configure(group: groupNode.group, theme: currentTheme, isPrivate: isPrivate) { [weak self] path in
+                self?.onAddSessionInWorkspace?(path)
+            }
+            return cell
+        }
+        if let sessionNode = item as? SessionOutlineItem {
+            let cell = outlineView.dequeueOrCreateCell(identifier: Self.sessionCellId) { SessionItemCellView() }
+            configureSessionCell(cell, node: sessionNode, now: Date())
+            return cell
+        }
+        return nil
+    }
+
+    func outlineViewSelectionDidChange(_ notification: Notification) {
+        guard !isProgrammaticSelection,
+              let outlineView = notification.object as? NSOutlineView else { return }
+        let row = outlineView.selectedRow
+        guard row >= 0, let sessionNode = outlineView.item(atRow: row) as? SessionOutlineItem else { return }
+        onUserSelectSession?(sessionNode.session.id)
+    }
+
+    private func configureSessionCell(_ cell: SessionItemCellView, node: SessionOutlineItem, now: Date) {
+        let activity = activityProvider(node.session.id)
+        let isPrivate = privacyState.isSessionPrivate(node.session)
+        let resolvedSource: String?
+        if let rawSource = node.sourceTag {
+            resolvedSource = (isPrivate || node.isSourcePrivate) ? SessionStore.privacyMask : rawSource
+        } else {
+            resolvedSource = nil
+        }
+        cell.configure(
+            session: node.session,
+            activity: activity,
+            theme: currentTheme,
+            isPrivate: isPrivate,
+            sourceTag: resolvedSource,
+            animationsSuspended: animationsSuspended,
+            now: now
+        )
+    }
+}

@@ -92,6 +92,7 @@ struct UserPreferences: Codable {
     var terminalCustomWidth: Int = TerminalWidthMode.defaultCustomWidth
     var customTitles: [String: String] = [:]
     var pinnedIds: Set<String> = []
+    var pinnedWorkspacePaths: Set<String> = []
     var deletedIds: Set<String> = []
     var archivedIds: Set<String> = []
     var archiveFolders: [ArchiveFolder] = []
@@ -102,6 +103,7 @@ struct UserPreferences: Codable {
     var workspacePathAliases: [String: String] = [:]
     var collapsedWorkspacePaths: Set<String> = []
     var collapsedArchiveFolderIds: Set<String> = []
+    var pinnedCardCollapsed: Bool = false
     var defaultCardCollapsed: Bool? = nil
     var archiveCardCollapsed: Bool? = nil
     var sidebarCollapsed: Bool = false
@@ -116,18 +118,19 @@ struct UserPreferences: Codable {
     var privateSessionIds: Set<String> = []
     var sessionModels: [String: String] = [:]
     var mainWindowFrame: SavedWindowFrame? = nil
+    var customDisplayName: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case theme, presetMode, terminalFontSize
         case uiFontFamily, uiFontSize, terminalFontFamily
         case terminalWidthMode, terminalCustomWidth
-        case customTitles, pinnedIds, deletedIds, archivedIds, archiveFolders, archiveAssignments
+        case customTitles, pinnedIds, pinnedWorkspacePaths, deletedIds, archivedIds, archiveFolders, archiveAssignments
         case customWorkspaces, workspaceOverrides, hiddenWorkspaces, workspacePathAliases
-        case collapsedWorkspacePaths, collapsedArchiveFolderIds, defaultCardCollapsed, archiveCardCollapsed
+        case collapsedWorkspacePaths, collapsedArchiveFolderIds, pinnedCardCollapsed, defaultCardCollapsed, archiveCardCollapsed
         case sidebarCollapsed, todoFloatingCardCollapsed
         case pomodoroFocusMinutes, pomodoroShortBreakMinutes, pomodoroLongBreakMinutes, pomodoroSoundEnabled
         case isGlobalPrivacyEnabled, privateWorkspacePaths, privateArchiveFolderIds, privateSessionIds
-        case sessionModels, mainWindowFrame
+        case sessionModels, mainWindowFrame, customDisplayName
     }
 
     init() {}
@@ -146,6 +149,8 @@ struct UserPreferences: Codable {
         )
         customTitles = c.decodeOrDefault(.customTitles, [:])
         pinnedIds = c.decodeOrDefault(.pinnedIds, [])
+        let rawPinnedWorkspaces: Set<String> = c.decodeOrDefault(.pinnedWorkspacePaths, [])
+        pinnedWorkspacePaths = Set(rawPinnedWorkspaces.compactMap { AgyDataService.normalizeWorkspacePath($0) })
         deletedIds = c.decodeOrDefault(.deletedIds, [])
         archivedIds = c.decodeOrDefault(.archivedIds, [])
         archiveFolders = c.decodeOrDefault(.archiveFolders, [])
@@ -156,6 +161,7 @@ struct UserPreferences: Codable {
         workspacePathAliases = c.decodeOrDefault(.workspacePathAliases, [:])
         collapsedWorkspacePaths = c.decodeOrDefault(.collapsedWorkspacePaths, [])
         collapsedArchiveFolderIds = c.decodeOrDefault(.collapsedArchiveFolderIds, [])
+        pinnedCardCollapsed = c.decodeOrDefault(.pinnedCardCollapsed, false)
         defaultCardCollapsed = try? c.decodeIfPresent(Bool.self, forKey: .defaultCardCollapsed)
         archiveCardCollapsed = try? c.decodeIfPresent(Bool.self, forKey: .archiveCardCollapsed)
         sidebarCollapsed = c.decodeOrDefault(.sidebarCollapsed, false)
@@ -174,6 +180,12 @@ struct UserPreferences: Codable {
             mainWindowFrame = f
         } else {
             mainWindowFrame = nil
+        }
+        if let rawName = try? c.decodeIfPresent(String.self, forKey: .customDisplayName) {
+            let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            customDisplayName = trimmed.isEmpty ? nil : trimmed
+        } else {
+            customDisplayName = nil
         }
     }
 }

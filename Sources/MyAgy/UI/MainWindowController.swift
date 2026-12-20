@@ -17,6 +17,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
     private let inspectorController: RightInspectorViewController
     private let settingsState = SettingsState()
     private let settingsController: SettingsWindowController
+    private var filePreviewController: FilePreviewWindowController?
 
     private var sidebarItem: NSSplitViewItem!
     private var inspectorItem: NSSplitViewItem!
@@ -123,7 +124,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
             collapsedWorkspaces: sessionStore.collapsedWorkspacePaths,
             collapsedArchiveFolders: sessionStore.collapsedArchiveFolderIds,
             defaultCardCollapsed: sessionStore.isDefaultCardCollapsed,
-            archiveCardCollapsed: sessionStore.isArchiveCardCollapsed
+            archiveCardCollapsed: sessionStore.isArchiveCardCollapsed,
+            pinnedCardCollapsed: sessionStore.isPinnedCardCollapsed
         )
 
         wireCallbacks()
@@ -133,6 +135,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         syncInspectorStateFromStore()
         applyCurrentAppearance()
         syncMetricsSessionTitle(applyImmediately: false)
+        syncAccountDisplayToUI()
         refreshAllUI(wakeSelectedIfNeeded: false)
         refreshTodayTokenBadge()
         refreshAccount()
@@ -166,6 +169,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         inspectorCollapseObserver = nil
         stopPollingTimer()
         settingsController.closeSettings()
+        filePreviewController?.closePreview()
         toolboxContainer.flushAndStopForTermination()
         containerController.bottomBar.stopTimers()
         window?.orderOut(nil)
@@ -267,6 +271,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         windowFrameSaveWorkItem = nil
         persistCurrentWindowFrameIfAppropriate(allowClosing: true)
         settingsController.closeSettings()
+        filePreviewController?.closePreview()
     }
 
     // MARK: - Menu & Global Actions
@@ -760,6 +765,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         sessionStore.togglePin(id: id)
     }
 
+    func sidebarDidRequestToggleWorkspacePin(_ path: String) {
+        sessionStore.toggleWorkspacePin(path: path)
+    }
+
     func sidebarDidRequestHibernateSession(_ id: String) {
         hibernateSession(id: id)
     }
@@ -934,6 +943,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         sessionStore.setCollapsedArchiveFolderIds(folderIds)
     }
 
+    func sidebarDidChangePinnedCardCollapsed(_ collapsed: Bool) {
+        sessionStore.setPinnedCardCollapsed(collapsed)
+    }
+
     func sidebarDidChangeDefaultCardCollapsed(_ collapsed: Bool) {
         sessionStore.setDefaultCardCollapsed(collapsed)
     }
@@ -957,6 +970,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         handlePrivacyStateChanged()
     }
 
+    func sidebarDidCommitCustomDisplayName(_ rawName: String) {
+        sessionStore.setCustomDisplayName(rawName)
+        syncAccountDisplayToUI()
+        workspaceController.focusActiveTerminal(from: terminalManager.allMountedTerminalViews())
+    }
+
+    func sidebarDidCancelEditingDisplayName() {
+        workspaceController.focusActiveTerminal(from: terminalManager.allMountedTerminalViews())
+    }
+
     func sidebarDidToggleWorkspacePrivacy(_ path: String) {
         sessionStore.toggleWorkspacePrivacy(path: path)
         handlePrivacyStateChanged()
@@ -977,10 +1000,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
     }
 
     private func handlePrivacyStateChanged() {
-        workspaceController.updateGreetingContext(
-            accountName: cachedAccountName,
-            isAccountPrivate: sessionStore.privacyState.isAccountPrivate()
-        )
+        syncAccountDisplayToUI()
         syncMetricsSessionTitle(applyImmediately: true)
         refreshWorkspace(wakeSelectedIfNeeded: false)
         workspaceController.focusActiveTerminal(from: terminalManager.allMountedTerminalViews())
@@ -1192,6 +1212,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         terminalManager.onSessionExitedCleanly = { [weak self] sessionId in
             guard let self, !self.isTerminating else { return }
             self.handleSessionExitedCleanly(id: sessionId)
+        }
+        terminalManager.onOpenLocalFile = { [weak self] target in
+            guard let self, !self.isTerminating else { return }
+            self.handleOpenTerminalLocalFile(target)
+        }
+        terminalManager.onRevealFileInFinder = { [weak self] target in
+            guard let self, !self.isTerminating else { return }
+            TerminalFileLinkResolver.revealInFinder(target)
         }
         terminalManager.onStateChange = { [weak self] sessionId, _ in
             guard let self, !self.isTerminating else { return }
@@ -1467,14 +1495,26 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         }
     }
 
-    private func applyResolvedAccount(name: String?, cliVersion: String?) {
-        cachedAccountName = name
-        sidebarController.updateAccount(name: name)
-        containerController.bottomBar.updateCLIVersion(cliVersion)
+    private var effectiveDisplayName: String? {
+        sessionStore.effectiveDisplayName(fallbackAccountName: cachedAccountName)
+    }
+
+    private func syncAccountDisplayToUI() {
+        let displayName = effectiveDisplayName
+        sidebarController.updateAccount(
+            name: displayName,
+            customName: sessionStore.customDisplayName
+        )
         workspaceController.updateGreetingContext(
-            accountName: name,
+            accountName: displayName,
             isAccountPrivate: sessionStore.privacyState.isAccountPrivate()
         )
+    }
+
+    private func applyResolvedAccount(name: String?, cliVersion: String?) {
+        cachedAccountName = name
+        containerController.bottomBar.updateCLIVersion(cliVersion)
+        syncAccountDisplayToUI()
     }
 
     private func displayedWorkspaceSignature() -> String {
@@ -1531,6 +1571,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         workspaceController.applyTheme(theme)
         inspectorController.applyTheme(theme)
         settingsController.applyTheme(theme)
+        filePreviewController?.applyTheme(
+            theme,
+            terminalFont: AppTheme.terminalFont(size: effectiveTerminalSize, family: effectiveTerminalFamily)
+        )
         containerController.bottomBar.applyTheme(theme)
         terminalManager.updateAppearance(
             theme: theme,
@@ -1788,6 +1832,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
 
     private func refreshWorkspace(wakeSelectedIfNeeded: Bool) {
         let totalCount = sessionStore.allSessions.count
+        let shouldAllowTerminalFocus = wakeSelectedIfNeeded || !sidebarController.isTextInputFocused
 
         if !isSplitModeEnabled {
             primarySessionId = sessionStore.selectedSessionId
@@ -1799,7 +1844,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
                     runtimeState: .hibernated,
                     allMountedViews: terminalManager.allMountedTerminalViews(),
                     totalDiscoveredCount: totalCount,
-                    isPrivate: false
+                    isPrivate: false,
+                    shouldFocusTerminal: shouldAllowTerminalFocus
                 )
                 syncMetricsSessionTitle(applyImmediately: true)
                 syncToolboxWorkspaceContext()
@@ -1824,7 +1870,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
                 allMountedViews: terminalManager.allMountedTerminalViews(),
                 totalDiscoveredCount: totalCount,
                 isPrivate: model.isPrivate,
-                statusBadge: model.statusBadge
+                statusBadge: model.statusBadge,
+                shouldFocusTerminal: shouldAllowTerminalFocus
             )
             syncMetricsSessionTitle(applyImmediately: true)
             syncToolboxWorkspaceContext()
@@ -1888,7 +1935,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         }
 
         syncSelectedSessionWithActivePane(notifySidebar: false)
-        let focusSlot: WorkspacePaneSlot? = (window?.isKeyWindow == true || wakeSelectedIfNeeded) ? activePane : nil
+        let focusSlot: WorkspacePaneSlot? = (shouldAllowTerminalFocus && (window?.isKeyWindow == true || wakeSelectedIfNeeded)) ? activePane : nil
         workspaceController.showSplitPanes(
             primary: primaryModel,
             secondary: secondaryModel,
@@ -1936,6 +1983,34 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
             totalDiscoveredCount: totalDiscoveredCount,
             isPrivate: sessionStore.isSessionPrivate(session),
             statusBadge: currentSessionStatusBadge(for: session)
+        )
+    }
+
+    private func handleOpenTerminalLocalFile(_ target: TerminalFileLinkTarget) {
+        if target.isDirectory && target.exists {
+            TerminalFileLinkResolver.revealInFinder(target)
+            return
+        }
+        let controller: FilePreviewWindowController
+        if let existing = filePreviewController {
+            controller = existing
+        } else {
+            let created = FilePreviewWindowController()
+            created.onWindowClosed = { [weak self] in
+                guard let self, !self.isTerminating else { return }
+                if let mainWindow = self.window, mainWindow.isVisible {
+                    mainWindow.makeKeyAndOrderFront(nil)
+                }
+                self.workspaceController.focusActiveTerminal(from: self.terminalManager.allMountedTerminalViews())
+            }
+            filePreviewController = created
+            controller = created
+        }
+        controller.open(
+            target: target,
+            theme: sessionStore.currentTheme,
+            terminalFont: terminalManager.currentResolvedTerminalFont,
+            relativeTo: window
         )
     }
 

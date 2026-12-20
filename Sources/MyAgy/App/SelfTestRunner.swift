@@ -1739,6 +1739,21 @@ enum SelfTestRunner {
             return 1
         }
 
+        // 26. Sidebar Pinned Section (Pinned Sessions + Pinned Workspaces + Adaptive Height) Suite
+        if runSidebarPinnedSectionSelfTests(baseTemp: baseTemp) != 0 {
+            return 1
+        }
+
+        // 27. Terminal File Links (Single-Click In-App Preview & Right-Click Reveal) Suite
+        if runTerminalFileLinkAndPreviewSelfTests(baseTemp: baseTemp) != 0 {
+            return 1
+        }
+
+        // 28. Custom Display Name (Avatar Inline Edit, Persistence & Welcome Greeting) Suite
+        if runCustomDisplayNameSelfTests(baseTemp: baseTemp) != 0 {
+            return 1
+        }
+
         print("SELF_TEST_PASSED")
         return 0
     }
@@ -1965,6 +1980,8 @@ enum SelfTestRunner {
 
     private final class TestSidebarDelegate: SidebarViewControllerDelegate {
         var selectedIds: [String] = []
+        var committedCustomNames: [String] = []
+        var cancelledCustomNameCount: Int = 0
         func sidebarDidSelectSession(_ id: String) { selectedIds.append(id) }
         func sidebarDidRequestNewSession(workspacePath: String?) {}
         func sidebarDidRequestAddWorkspace() {}
@@ -1975,6 +1992,7 @@ enum SelfTestRunner {
         func sidebarDidRequestOpenWorkspaceInFinder(_ path: String) {}
         func sidebarDidRequestRenameSession(_ id: String) {}
         func sidebarDidRequestTogglePin(_ id: String) {}
+        func sidebarDidRequestToggleWorkspacePin(_ path: String) {}
         func sidebarDidRequestHibernateSession(_ id: String) {}
         func sidebarDidRequestRestartSession(_ id: String) {}
         func sidebarDidRequestDeleteSession(_ id: String) {}
@@ -1986,12 +2004,15 @@ enum SelfTestRunner {
         func sidebarDidRequestDeleteArchiveFolder(_ folderId: String) {}
         func sidebarDidChangeCollapsedWorkspaces(_ paths: Set<String>) {}
         func sidebarDidChangeCollapsedArchiveFolders(_ folderIds: Set<String>) {}
+        func sidebarDidChangePinnedCardCollapsed(_ collapsed: Bool) {}
         func sidebarDidChangeDefaultCardCollapsed(_ collapsed: Bool) {}
         func sidebarDidChangeArchiveCardCollapsed(_ collapsed: Bool) {}
         func sidebarDidRequestToggleInspector(_ tab: RightInspectorTab) {}
         func sidebarDidRequestOpenSettings() {}
         func sidebarDidRequestRefreshSessions() {}
         func sidebarDidToggleGlobalPrivacy() {}
+        func sidebarDidCommitCustomDisplayName(_ rawName: String) { committedCustomNames.append(rawName) }
+        func sidebarDidCancelEditingDisplayName() { cancelledCustomNameCount += 1 }
         func sidebarDidToggleWorkspacePrivacy(_ path: String) {}
         func sidebarDidToggleArchiveFolderPrivacy(_ folderId: String) {}
         func sidebarDidToggleSessionPrivacy(_ id: String) {}
@@ -4550,6 +4571,489 @@ enum SelfTestRunner {
             fputs("FAIL: 25b RightInspectorViewController card alignment mismatch\n", stderr)
             return 1
         }
+
+        return 0
+    }
+
+    private static func runSidebarPinnedSectionSelfTests(baseTemp: URL) -> Int32 {
+        let fm = FileManager.default
+        let agyDir = baseTemp.appendingPathComponent("s26-agy", isDirectory: true)
+        let dataDir = baseTemp.appendingPathComponent("s26-data", isDirectory: true)
+        let wsPinURL = baseTemp.appendingPathComponent("s26-ws-pin", isDirectory: true)
+        let wsPinRenamedURL = baseTemp.appendingPathComponent("s26-ws-pin-renamed", isDirectory: true)
+        let wsNormalURL = baseTemp.appendingPathComponent("s26-ws-normal", isDirectory: true)
+        do {
+            for dir in [agyDir, dataDir, wsPinURL, wsNormalURL] {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+        } catch {
+            fputs("FAIL: 26 dir setup error: \(error)\n", stderr)
+            return 1
+        }
+
+        // 26a. Legacy UserPreferences decode & workspace pinning persistence + rename/archive sync
+        let legacyJSON = #"{"theme":"claudeCode","pinnedIds":["s1"]}"#
+        guard let decoded = try? JSONDecoder().decode(UserPreferences.self, from: Data(legacyJSON.utf8)),
+              decoded.pinnedWorkspacePaths.isEmpty,
+              decoded.pinnedCardCollapsed == false else {
+            fputs("FAIL: 26a legacy UserPreferences decode mismatch for pinnedWorkspacePaths / pinnedCardCollapsed\n", stderr)
+            return 1
+        }
+
+        let store = SessionStore(dataDirectoryOverride: dataDir.path, agyDirectoryOverride: agyDir.path)
+        store.load()
+        store.addCustomWorkspace(path: wsPinURL.path)
+        store.addCustomWorkspace(path: wsNormalURL.path)
+
+        store.toggleWorkspacePin(path: wsPinURL.path)
+        store.setPinnedCardCollapsed(true)
+        store.flushPendingWrites()
+
+        guard store.isWorkspacePinned(wsPinURL.path),
+              store.workspaceGroups.first(where: { $0.path == wsPinURL.path })?.isPinned == true,
+              store.workspaceGroups.first(where: { $0.path == wsNormalURL.path })?.isPinned == false else {
+            fputs("FAIL: 26a workspace pin toggle did not update WorkspaceGroup.isPinned\n", stderr)
+            return 1
+        }
+
+        let reloaded = SessionStore(dataDirectoryOverride: dataDir.path, agyDirectoryOverride: agyDir.path)
+        reloaded.load()
+        guard reloaded.isWorkspacePinned(wsPinURL.path),
+              reloaded.isPinnedCardCollapsed == true else {
+            fputs("FAIL: 26a workspace pin or pinnedCardCollapsed did not persist across reload\n", stderr)
+            return 1
+        }
+
+        // Rename migrates workspace pin cleanly
+        try? fm.createDirectory(at: wsPinRenamedURL, withIntermediateDirectories: true)
+        reloaded.handleWorkspaceRenamed(from: wsPinURL.path, to: wsPinRenamedURL.path)
+        guard !reloaded.isWorkspacePinned(wsPinURL.path),
+              reloaded.isWorkspacePinned(wsPinRenamedURL.path) else {
+            fputs("FAIL: 26a handleWorkspaceRenamed did not migrate workspace pin\n", stderr)
+            return 1
+        }
+
+        // Archive removes workspace pin cleanly
+        _ = reloaded.archiveWorkspace(path: wsPinRenamedURL.path)
+        guard !reloaded.isWorkspacePinned(wsPinRenamedURL.path) else {
+            fputs("FAIL: 26a archiveWorkspace should clear workspace pin\n", stderr)
+            return 1
+        }
+
+        // 26b. SidebarViewController Pinned Card rendering, workspace dedup, adaptive height & context menu
+        let sidebar = SidebarViewController()
+        let delegate = TestSidebarDelegate()
+        sidebar.delegate = delegate
+        let rootView = sidebar.view
+        rootView.frame = NSRect(x: 0, y: 0, width: 270, height: 700)
+        rootView.layoutSubtreeIfNeeded()
+
+        let now = Date()
+        let sPinInPinWs = SessionItem(
+            id: "s26-pin-in-pin-ws", agyConversationId: "s26-pin-in-pin-ws", title: "双置顶会话",
+            workspacePath: wsPinURL.path, originalWorkspacePath: wsPinURL.path,
+            isWorkspaceOverridden: false, isPinned: true, stepCount: 2,
+            lastModifiedAt: now, relativeTimeText: "刚刚"
+        )
+        let sNormalInPinWs = SessionItem(
+            id: "s26-normal-in-pin-ws", agyConversationId: "s26-normal-in-pin-ws", title: "置顶区内普通会话",
+            workspacePath: wsPinURL.path, originalWorkspacePath: wsPinURL.path,
+            isWorkspaceOverridden: false, isPinned: false, stepCount: 1,
+            lastModifiedAt: now.addingTimeInterval(-30), relativeTimeText: "1m"
+        )
+        let sNormal = SessionItem(
+            id: "s26-normal", agyConversationId: "s26-normal", title: "普通工作区会话",
+            workspacePath: wsNormalURL.path, originalWorkspacePath: wsNormalURL.path,
+            isWorkspaceOverridden: false, isPinned: false, stepCount: 1,
+            lastModifiedAt: now.addingTimeInterval(-60), relativeTimeText: "1m"
+        )
+        let sDefPin = SessionItem(
+            id: "s26-def-pin", agyConversationId: "s26-def-pin", title: "置顶默认会话",
+            workspacePath: nil, originalWorkspacePath: nil,
+            isWorkspaceOverridden: false, isPinned: true, stepCount: 1,
+            lastModifiedAt: now.addingTimeInterval(-10), relativeTimeText: "刚刚"
+        )
+
+        let unpinnedWs = WorkspaceGroup(
+            path: wsNormalURL.path, name: "normal-ws", displayPath: wsNormalURL.path,
+            sessions: [sNormal], isPinned: false
+        )
+        let pinnedWs = WorkspaceGroup(
+            path: wsPinURL.path, name: "pinned-ws", displayPath: wsPinURL.path,
+            sessions: [sPinInPinWs, sNormalInPinWs], isPinned: true
+        )
+
+        // Initially 0 pinned items -> compact 31pt card
+        sidebar.reloadSessions(
+            workspaceGroups: [unpinnedWs],
+            defaultSessions: [],
+            archiveFolders: [],
+            unfiledArchivedSessions: [],
+            selectedSessionId: nil,
+            privacyState: PrivacyState(),
+            activityProvider: { _ in .hibernated }
+        )
+        guard sidebar.pinnedOutlineViewForTesting.numberOfRows == 0,
+              sidebar.pinnedCardHeightForTesting == 31 else {
+            fputs("FAIL: 26b empty pinned card should stay compact 31pt with 0 rows\n", stderr)
+            return 1
+        }
+
+        // Load pinned sessions (from workspace + default) AND pinned workspace simultaneously
+        sidebar.reloadSessions(
+            workspaceGroups: [pinnedWs, unpinnedWs],
+            defaultSessions: [sDefPin],
+            archiveFolders: [],
+            unfiledArchivedSessions: [],
+            selectedSessionId: sDefPin.id,
+            privacyState: PrivacyState(),
+            activityProvider: { _ in .ready }
+        )
+        // Pinned outline should contain: 2 root pinned sessions + 1 expanded pinned workspace + its 2 child sessions = 5 rows
+        // Workspaces outline should contain ONLY unpinnedWs (1 group + 1 child = 2 rows), no duplication of pinnedWs!
+        guard sidebar.pinnedOutlineViewForTesting.numberOfRows == 5,
+              sidebar.workspaceOutlineViewForTesting.numberOfRows == 2,
+              sidebar.pinnedCardHeightForTesting > 64 else {
+            fputs("FAIL: 26b populated pinned section row count or height mismatch: pinnedRows=\(sidebar.pinnedOutlineViewForTesting.numberOfRows), wsRows=\(sidebar.workspaceOutlineViewForTesting.numberOfRows), height=\(sidebar.pinnedCardHeightForTesting)\n", stderr)
+            return 1
+        }
+
+        // Collapsing Pinned Card shrinks cleanly back to 31pt
+        sidebar.setPinnedCollapsedForTesting(true)
+        guard sidebar.isPinnedCardCollapsedForTesting,
+              sidebar.pinnedCardHeightForTesting == 31 else {
+            fputs("FAIL: 26b collapsing pinned card should shrink height to 31pt\n", stderr)
+            return 1
+        }
+        sidebar.setPinnedCollapsedForTesting(false)
+        guard !sidebar.isPinnedCardCollapsedForTesting,
+              sidebar.pinnedCardHeightForTesting > 64 else {
+            fputs("FAIL: 26b expanding pinned card should restore content height\n", stderr)
+            return 1
+        }
+
+        // Context menu shows 置顶 for unpinned workspace and 取消置顶 for pinned workspace
+        let menuUnpinned = NSMenu()
+        SidebarContextMenuBuilder.buildWorkspaceMenu(
+            menuUnpinned, group: unpinnedWs, privacyState: PrivacyState(),
+            target: sidebar, selector: #selector(NSObject.description)
+        )
+        let menuPinned = NSMenu()
+        SidebarContextMenuBuilder.buildWorkspaceMenu(
+            menuPinned, group: pinnedWs, privacyState: PrivacyState(),
+            target: sidebar, selector: #selector(NSObject.description)
+        )
+        guard menuUnpinned.items.contains(where: { $0.title == "置顶" }),
+              menuPinned.items.contains(where: { $0.title == "取消置顶" }) else {
+            fputs("FAIL: 26b workspace context menu missing 置顶 / 取消置顶 items\n", stderr)
+            return 1
+        }
+
+        return 0
+    }
+
+    private static func runTerminalFileLinkAndPreviewSelfTests(baseTemp: URL) -> Int32 {
+        let fm = FileManager.default
+        let rootDir = baseTemp.appendingPathComponent("s27-files", isDirectory: true)
+        let subDir = rootDir.appendingPathComponent("中文 目录", isDirectory: true)
+        let swiftFile = subDir.appendingPathComponent("demo.swift")
+        let mdFile = rootDir.appendingPathComponent("notes.md")
+        let binFile = rootDir.appendingPathComponent("blob.bin")
+        let missingFile = subDir.appendingPathComponent("missing.txt")
+
+        do {
+            try fm.createDirectory(at: subDir, withIntermediateDirectories: true)
+            let sampleCode = "line 1\n// line 2 comment\nlet answer = 42\nprint(answer)\nline 5"
+            try sampleCode.write(to: swiftFile, atomically: true, encoding: .utf8)
+            try "# Heading\nBody text\n".write(to: mdFile, atomically: true, encoding: .utf8)
+            try Data([0x89, 0x50, 0x4E, 0x47, 0x00, 0x01, 0x02, 0x03]).write(to: binFile)
+        } catch {
+            fputs("FAIL: 27 fixture setup error: \(error)\n", stderr)
+            return 1
+        }
+
+        // 27a. TerminalFileLinkResolver across file://, percent-encoded CJK, #L10-L20, :line:col, relative & external URLs
+        let encodedURLStr = swiftFile.absoluteString + "#L2-L3"
+        let rawUTF8URLStr = "file://\(swiftFile.path)#L4"
+        let colonPath = "\(swiftFile.path):3:5"
+        let relativePath = "notes.md:2"
+
+        guard case .localFile(let tEncoded) = TerminalFileLinkResolver.resolve(rawLink: encodedURLStr),
+              tEncoded.fileURL.path == swiftFile.standardizedFileURL.path,
+              tEncoded.lineRange == 2...3,
+              tEncoded.lineBadgeText == "L2-L3",
+              tEncoded.exists,
+              !tEncoded.isDirectory else {
+            fputs("FAIL: 27a encoded file:// URL with #L2-L3 mismatch\n", stderr)
+            return 1
+        }
+
+        guard case .localFile(let tRawUTF8) = TerminalFileLinkResolver.resolve(rawLink: rawUTF8URLStr),
+              tRawUTF8.fileURL.path == swiftFile.standardizedFileURL.path,
+              tRawUTF8.lineRange == 4...4,
+              tRawUTF8.lineBadgeText == "L4" else {
+            fputs("FAIL: 27a raw UTF-8 file:// URL with #L4 mismatch\n", stderr)
+            return 1
+        }
+
+        guard case .localFile(let tColon) = TerminalFileLinkResolver.resolve(rawLink: colonPath),
+              tColon.fileURL.path == swiftFile.standardizedFileURL.path,
+              tColon.lineRange == 3...3 else {
+            fputs("FAIL: 27a absolute path with :line:col mismatch\n", stderr)
+            return 1
+        }
+
+        guard case .localFile(let tRel) = TerminalFileLinkResolver.resolve(rawLink: relativePath, workingDirectory: rootDir.path),
+              tRel.fileURL.path == mdFile.standardizedFileURL.path,
+              tRel.lineRange == 2...2 else {
+            fputs("FAIL: 27a relative path resolution mismatch\n", stderr)
+            return 1
+        }
+
+        guard case .localFile(let tDir) = TerminalFileLinkResolver.resolve(rawLink: subDir.path),
+              tDir.isDirectory, tDir.exists else {
+            fputs("FAIL: 27a directory path resolution mismatch\n", stderr)
+            return 1
+        }
+
+        guard case .localFile(let tMissing) = TerminalFileLinkResolver.resolve(rawLink: missingFile.absoluteString),
+              !tMissing.exists,
+              TerminalFileLinkResolver.nearestExistingDirectory(for: tMissing.fileURL)?.path == subDir.standardizedFileURL.path else {
+            fputs("FAIL: 27a missing file fallback parent directory mismatch\n", stderr)
+            return 1
+        }
+
+        guard case .externalURL(let extURL) = TerminalFileLinkResolver.resolve(rawLink: "https://github.com/madlunabuilder/MyAgy"),
+              extURL.host == "github.com",
+              TerminalFileLinkResolver.resolve(rawLink: "not-a-real-file:12") == nil else {
+            fputs("FAIL: 27a external URL or non-existent plain text rejection mismatch\n", stderr)
+            return 1
+        }
+
+        // 27b. MyAgyTerminalView single-click mode, OSC 8 hit-test & requestOpenLink routing
+        let term = MyAgyTerminalView(frame: NSRect(x: 0, y: 0, width: 640, height: 320))
+        term.sessionWorkingDirectory = rootDir.path
+        guard term.linkHighlightMode == .hover,
+              term.linkReporting == .implicit else {
+            fputs("FAIL: 27b MyAgyTerminalView linkHighlightMode/linkReporting mismatch\n", stderr)
+            return 1
+        }
+
+        let osc8Sequence = "\u{1B}[34;4m\u{1B}]8;;\(encodedURLStr)\u{1B}\\demo.swift\u{1B}]8;;\u{1B}\\\u{1B}[0m"
+        term.feed(text: osc8Sequence)
+
+        // Top-left cell (col 0, row 0) corresponds to y near frame.height - 2 in AppKit coordinates
+        let hitTarget = term.localFileTarget(atPoint: CGPoint(x: 6, y: term.frame.height - 4))
+        guard hitTarget?.fileURL.path == swiftFile.standardizedFileURL.path,
+              hitTarget?.lineRange == 2...3 else {
+            fputs("FAIL: 27b OSC 8 localFileTarget hit-test mismatch: \(String(describing: hitTarget))\n", stderr)
+            return 1
+        }
+
+        var openedTarget: TerminalFileLinkTarget?
+        term.onOpenLocalFile = { openedTarget = $0 }
+        term.requestOpenLink(source: term, link: encodedURLStr, params: [:])
+        guard openedTarget == tEncoded else {
+            fputs("FAIL: 27b requestOpenLink did not route to onOpenLocalFile\n", stderr)
+            return 1
+        }
+
+        // 27c. FilePreviewContentLoader & FilePreviewWindowController lifecycle
+        let loadedText = FilePreviewContentLoader.load(target: tEncoded)
+        let loadedBin = FilePreviewContentLoader.load(
+            target: TerminalFileLinkTarget(fileURL: binFile, lineRange: nil, isDirectory: false, exists: true)
+        )
+        let loadedMissing = FilePreviewContentLoader.load(target: tMissing)
+        guard loadedText.kind == .text(lineCount: 5, truncated: false),
+              loadedBin.kind == .binary,
+              loadedMissing.kind == .missing else {
+            fputs("FAIL: 27c FilePreviewContentLoader classification mismatch\n", stderr)
+            return 1
+        }
+
+        let previewWin = FilePreviewWindowController()
+        var closedFired = false
+        previewWin.onWindowClosed = { closedFired = true }
+
+        guard !previewWin.isOpen, !previewWin.hasMountedContentForTesting else {
+            fputs("FAIL: 27c FilePreviewWindowController must start closed with no content\n", stderr)
+            return 1
+        }
+
+        previewWin.open(
+            target: tEncoded,
+            theme: ThemeID.claudeCode.theme,
+            terminalFont: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular),
+            relativeTo: nil,
+            activateWindow: false
+        )
+        guard previewWin.isOpen,
+              previewWin.hasMountedContentForTesting,
+              previewWin.previewKindForTesting == .text(lineCount: 5, truncated: false),
+              previewWin.highlightedLineRangeForTesting == 2...3 else {
+            fputs("FAIL: 27c FilePreviewWindowController open text preview mismatch\n", stderr)
+            return 1
+        }
+
+        previewWin.closePreview()
+        guard !previewWin.isOpen,
+              !previewWin.hasMountedContentForTesting,
+              closedFired else {
+            fputs("FAIL: 27c FilePreviewWindowController close must tear down content and notify\n", stderr)
+            return 1
+        }
+
+        return 0
+    }
+
+    private static func runCustomDisplayNameSelfTests(baseTemp: URL) -> Int32 {
+        let fm = FileManager.default
+        let agyDir = baseTemp.appendingPathComponent("s28-agy", isDirectory: true)
+        let dataDir = baseTemp.appendingPathComponent("s28-data", isDirectory: true)
+        do {
+            try fm.createDirectory(at: agyDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        } catch {
+            fputs("FAIL: 28 dir setup error: \(error)\n", stderr)
+            return 1
+        }
+
+        // 28a. Legacy UserPreferences decode & customDisplayName persistence + fallback
+        let legacyJSON = #"{"theme":"claudeCode"}"#
+        guard let decoded = try? JSONDecoder().decode(UserPreferences.self, from: Data(legacyJSON.utf8)),
+              decoded.customDisplayName == nil else {
+            fputs("FAIL: 28a legacy UserPreferences decode should default customDisplayName to nil\n", stderr)
+            return 1
+        }
+
+        let store = SessionStore(dataDirectoryOverride: dataDir.path, agyDirectoryOverride: agyDir.path)
+        store.load()
+        guard store.customDisplayName == nil,
+              store.effectiveDisplayName(fallbackAccountName: "bg_account") == "bg_account",
+              store.effectiveDisplayName(fallbackAccountName: nil) == nil else {
+            fputs("FAIL: 28a fallback to background account name mismatch\n", stderr)
+            return 1
+        }
+
+        store.setCustomDisplayName("  月下客  ")
+        store.flushPendingWrites()
+        guard store.customDisplayName == "月下客",
+              store.effectiveDisplayName(fallbackAccountName: "bg_account") == "月下客" else {
+            fputs("FAIL: 28a customDisplayName override mismatch\n", stderr)
+            return 1
+        }
+
+        let reloaded = SessionStore(dataDirectoryOverride: dataDir.path, agyDirectoryOverride: agyDir.path)
+        reloaded.load()
+        guard reloaded.customDisplayName == "月下客",
+              reloaded.effectiveDisplayName(fallbackAccountName: "bg_account") == "月下客" else {
+            fputs("FAIL: 28a customDisplayName did not persist across reload\n", stderr)
+            return 1
+        }
+
+        // Welcome greeting uses customDisplayName when visible, hides under privacy mode
+        let morningUTC = Date(timeIntervalSince1970: 1_766_019_600) // 09:00 Asia/Shanghai
+        guard WelcomeGreetingFormatter.headline(accountName: reloaded.effectiveDisplayName(fallbackAccountName: "bg_account"), isPrivate: false, date: morningUTC) == "早上好，月下客",
+              WelcomeGreetingFormatter.headline(accountName: reloaded.effectiveDisplayName(fallbackAccountName: "bg_account"), isPrivate: true, date: morningUTC) == "早上好" else {
+            fputs("FAIL: 28a WelcomeGreetingFormatter did not reflect customDisplayName\n", stderr)
+            return 1
+        }
+
+        // Clearing customDisplayName restores fallback to background account name
+        reloaded.setCustomDisplayName("   ")
+        reloaded.flushPendingWrites()
+        guard reloaded.customDisplayName == nil,
+              reloaded.effectiveDisplayName(fallbackAccountName: "bg_account") == "bg_account" else {
+            fputs("FAIL: 28a clearing customDisplayName did not fallback to background account\n", stderr)
+            return 1
+        }
+
+        // 28b. Sidebar avatar (zero hover/icon swap, single-click NSButton) + inline edit with confirm/cancel & Return/Esc
+        let sidebar = SidebarViewController()
+        let delegate = TestSidebarDelegate()
+        sidebar.delegate = delegate
+        let hostWindow = NSWindow(
+            contentRect: NSRect(x: -4000, y: -4000, width: 270, height: 700),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        hostWindow.contentViewController = sidebar
+        hostWindow.layoutIfNeeded()
+        sidebar.updateAccount(name: "bg_account", customName: nil)
+        guard sidebar.displayedAccountNameForTesting == "bg_account",
+              sidebar.accountAvatarTooltipForTesting == "点击编辑显示名称",
+              sidebar.accountAvatarHasZeroSubviewsForTesting,
+              sidebar.accountAvatarHitTestReturnsSelfForTesting,
+              !sidebar.isEditingAccountNameForTesting,
+              !sidebar.accountNameConfirmButtonVisibleForTesting,
+              !sidebar.accountNameCancelButtonVisibleForTesting,
+              sidebar.accountPrivacyButtonVisibleForTesting else {
+            fputs("FAIL: 28b initial sidebar avatar/name state mismatch\n", stderr)
+            return 1
+        }
+
+        // Single click enters edit mode immediately, reveals confirm/cancel buttons, hides privacy button, focuses field
+        sidebar.clickAccountAvatarForTesting()
+        guard sidebar.isEditingAccountNameForTesting,
+              sidebar.isTextInputFocused,
+              sidebar.isAccountNameEditFieldFocusedForTesting,
+              sidebar.accountNameConfirmButtonVisibleForTesting,
+              sidebar.accountNameCancelButtonVisibleForTesting,
+              !sidebar.accountPrivacyButtonVisibleForTesting,
+              sidebar.accountAvatarTooltipForTesting == "点击编辑显示名称" else {
+            fputs("FAIL: 28b single click on avatar did not activate & focus inline editor\n", stderr)
+            return 1
+        }
+
+        // Pressing Return commits live field editor text and exits edit mode
+        sidebar.setAccountNameEditTextForTesting("回车昵称")
+        guard sidebar.sendReturnKeyToAccountNameEditForTesting(),
+              !sidebar.isEditingAccountNameForTesting,
+              delegate.committedCustomNames == ["回车昵称"],
+              !sidebar.accountNameConfirmButtonVisibleForTesting,
+              !sidebar.accountNameCancelButtonVisibleForTesting,
+              sidebar.accountPrivacyButtonVisibleForTesting else {
+            fputs("FAIL: 28b Return key did not commit live edited account name\n", stderr)
+            return 1
+        }
+
+        // Clicking confirm (checkmark) button commits live text
+        sidebar.clickAccountAvatarForTesting()
+        sidebar.setAccountNameEditTextForTesting("按钮昵称")
+        sidebar.clickAccountNameConfirmForTesting()
+        guard !sidebar.isEditingAccountNameForTesting,
+              delegate.committedCustomNames == ["回车昵称", "按钮昵称"],
+              sidebar.accountPrivacyButtonVisibleForTesting else {
+            fputs("FAIL: 28b confirm button did not commit edited account name\n", stderr)
+            return 1
+        }
+
+        // Clicking cancel (xmark) button discards changes without committing
+        sidebar.clickAccountAvatarForTesting()
+        sidebar.setAccountNameEditTextForTesting("不应该保存")
+        sidebar.clickAccountNameCancelForTesting()
+        guard !sidebar.isEditingAccountNameForTesting,
+              delegate.committedCustomNames == ["回车昵称", "按钮昵称"],
+              delegate.cancelledCustomNameCount == 1,
+              sidebar.accountPrivacyButtonVisibleForTesting else {
+            fputs("FAIL: 28b cancel button should discard changes without committing\n", stderr)
+            return 1
+        }
+
+        // Pressing Escape discards changes without committing
+        sidebar.clickAccountAvatarForTesting()
+        sidebar.setAccountNameEditTextForTesting("按Esc取消")
+        guard sidebar.sendEscapeKeyToAccountNameEditForTesting(),
+              !sidebar.isEditingAccountNameForTesting,
+              delegate.committedCustomNames == ["回车昵称", "按钮昵称"],
+              delegate.cancelledCustomNameCount == 2 else {
+            fputs("FAIL: 28b Escape key should discard changes without committing\n", stderr)
+            return 1
+        }
+
+        hostWindow.orderOut(nil)
+        hostWindow.contentViewController = nil
 
         return 0
     }
