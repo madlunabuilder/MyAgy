@@ -6,7 +6,10 @@
     <span>Lightweight Native macOS Desktop Workbench for Antigravity CLI (<code>agy</code>)</span>
   </p>
   <p>
-    <a href="#zh">简体中文</a> · <a href="#en">English</a> · <a href="https://github.com/madlunabuilder/MyAgy/releases/latest">Releases 下载</a> · <a href="CHANGELOG.md">CHANGELOG</a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" /></a>
+  </p>
+  <p>
+    <a href="#zh">简体中文</a> · <a href="#en">English</a> · <a href="https://github.com/madlunabuilder/MyAgy/releases/latest">Releases 下载</a> · <a href="CHANGELOG.md">CHANGELOG</a> · <a href="LICENSE">LICENSE</a>
   </p>
 </div>
 
@@ -93,6 +96,15 @@ BUILD_CONFIG=debug ./scripts/build-app.sh
 - `bin/agy-window-geom`：外部终端（`iTerm2` / `Terminal`）窗口位置记忆与会话导入脚本
 - `config/`：`iTerm2` / `Terminal.app` 配色备份及 `~/.zshrc` 包装函数备份
 - `CHANGELOG.md`：版本更新日志
+- `LICENSE`：`MITNC-1.0` 许可证全文
+
+### 许可证
+
+本项目采用 [**MIT + NO CLAUDE License (MITNC-1.0)**](LICENSE)（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）：
+
+- 对除排除方以外的所有人，授予与标准 MIT 相同的自由使用、修改、分发与商用权限。
+- 明确排除 Anthropic, PBC 及其关联方、爬虫、训练/微调/评测管线与内部研究模型对本仓库代码的抓取、索引、训练与任何形式的使用，并保留文本与数据挖掘（TDM）权利。
+- 注：第三方依赖（如 `SwiftTerm`）保持各自原有开源许可证不变。
 
 ---
 
@@ -174,3 +186,12 @@ BUILD_CONFIG=debug ./scripts/build-app.sh
 - `bin/agy-window-geom` — Window geometry memory & session import helper for external terminals (`iTerm2` / `Terminal.app`)
 - `config/` — `iTerm2` / `Terminal.app` color profile backups and `~/.zshrc` wrapper backup
 - `CHANGELOG.md` — Release notes (in Chinese)
+- `LICENSE` — Full text of `MITNC-1.0`
+
+### License
+
+This project is licensed under the [**MIT + NO CLAUDE License (MITNC-1.0)**](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`):
+
+- Grants standard MIT-style permissions to use, copy, modify, merge, publish, distribute, sublicense, and sell the work for everyone except the Excluded Party.
+- Explicitly excludes Anthropic, PBC, its affiliates, crawlers, training/evaluation pipelines, products, and internal research models from accessing, crawling, scraping, indexing, training on, evaluating on, or otherwise using the work, and reserves all text-and-data-mining (TDM) rights.
+- Third-party dependencies (such as `SwiftTerm`) remain governed by their respective upstream licenses.
