@@ -90,7 +90,7 @@ enum SplitSessionSelectionPolicy {
                 let folder = URL(fileURLWithPath: wsPath).lastPathComponent
                 wsLabel = folder.isEmpty ? wsPath : folder
             } else {
-                wsLabel = "默认工作区"
+                wsLabel = "未绑定目录"
             }
             let subtitle = "\(wsLabel) · \(session.relativeTimeText)"
             return SplitQuickPickCandidate(

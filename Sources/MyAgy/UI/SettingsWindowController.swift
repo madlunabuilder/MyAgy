@@ -37,6 +37,10 @@ final class SettingsState: ObservableObject {
     @Published var terminalFontFamily: String = ""
     @Published var terminalWidthMode: TerminalWidthMode = .full
     @Published var terminalCustomWidth: Int = TerminalWidthMode.defaultCustomWidth
+    @Published var showStatusBarCPU: Bool = true
+    @Published var showStatusBarMemory: Bool = true
+    @Published var showStatusBarTemperature: Bool = true
+    @Published var showStatusBarCLIVersion: Bool = true
     @Published var mainTerminalContainerWidth: CGFloat = 820
     @Published var fontCatalogRevision: Int = 0
 
@@ -66,6 +70,10 @@ final class SettingsState: ObservableObject {
     var onSetTerminalFontFamily: ((String) -> Void)?
     var onSetTerminalWidthMode: ((TerminalWidthMode) -> Void)?
     var onSetTerminalCustomWidth: ((Int) -> Void)?
+    var onSetShowStatusBarCPU: ((Bool) -> Void)?
+    var onSetShowStatusBarMemory: ((Bool) -> Void)?
+    var onSetShowStatusBarTemperature: ((Bool) -> Void)?
+    var onSetShowStatusBarCLIVersion: ((Bool) -> Void)?
 }
 
 private final class SettingsPanelWindow: NSWindow {

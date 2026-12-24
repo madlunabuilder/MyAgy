@@ -5,6 +5,14 @@ enum AccountService {
         pattern: #"applyAuthResult:\s*email=([^\s,]+)|OAuth:\s*authenticated successfully as\s+([^\s,]+)|(Logging out current user)"#,
         options: []
     )
+    private static let ansiEscapeRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\x1B\[[0-9;?]*[ -/]*[@-~]"#,
+        options: []
+    )
+    private static let semverRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?:^|[\s:/(])[vV]?(\d+\.\d+(?:\.\d+)*(?:-[0-9A-Za-z.-]+)?)(?:$|[\s),])"#,
+        options: []
+    )
     private static let cacheLock = NSLock()
     private static var cachedAccountSignature: String?
     private static var cachedAccountName: String?
@@ -146,12 +154,34 @@ enum AccountService {
 
     static func normalizedCLIVersionNumber(_ rawVersion: String?) -> String? {
         guard let rawVersion else { return nil }
-        let firstLine = rawVersion
+        let stripped: String
+        if let ansi = ansiEscapeRegex {
+            let ns = rawVersion as NSString
+            stripped = ansi.stringByReplacingMatches(in: rawVersion, options: [], range: NSRange(location: 0, length: ns.length), withTemplate: "")
+        } else {
+            stripped = rawVersion
+        }
+
+        let lines = stripped
             .split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first(where: { !$0.isEmpty }) ?? ""
-        guard !firstLine.isEmpty else { return nil }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return nil }
 
+        if let regex = semverRegex {
+            for line in lines {
+                let nsLine = line as NSString
+                if let match = regex.firstMatch(in: line, options: [], range: NSRange(location: 0, length: nsLine.length)),
+                   match.range(at: 1).location != NSNotFound {
+                    let matched = nsLine.substring(with: match.range(at: 1))
+                    if !matched.isEmpty {
+                        return matched
+                    }
+                }
+            }
+        }
+
+        let firstLine = lines[0]
         let token = firstLine.split(separator: " ").last.map(String.init) ?? firstLine
         let cleaned = token.hasPrefix("v") || token.hasPrefix("V")
             ? String(token.dropFirst())
@@ -188,10 +218,10 @@ enum AccountService {
         let resolvedBinary = URL(fileURLWithPath: agyPath).resolvingSymlinksInPath().path
         let sig = "\(resolvedBinary)|\(StatuslineIPCPolicy.fileStampString(atPath: resolvedBinary, fileManager: fm))"
         let nowUptime = ProcessInfo.processInfo.systemUptime
+        var previousGoodForSameSig: String?
         if !forceRefresh {
             cacheLock.lock()
-            if cachedVersionSignature == sig {
-                let version = cachedCLIVersion
+            if cachedVersionSignature == sig, let version = cachedCLIVersion, !version.isEmpty {
                 cacheLock.unlock()
                 return version
             }
@@ -200,46 +230,58 @@ enum AccountService {
                 return nil
             }
             cacheLock.unlock()
-        }
-
-        let result: SubprocessRunner.Output
-        do {
-            result = try SubprocessRunner.run(
-                executablePath: agyPath,
-                arguments: ["--version"],
-                environment: SubprocessRunner.augmentedEnvironment(),
-                mergeStderrIntoStdout: true,
-                timeout: 2.0,
-                gracePeriod: 0.5
-            )
-        } catch {
+        } else {
             cacheLock.lock()
-            failedVersionSignature = sig
-            nextVersionRetryUptime = ProcessInfo.processInfo.systemUptime + 120.0
+            if cachedVersionSignature == sig {
+                previousGoodForSameSig = cachedCLIVersion
+            }
             cacheLock.unlock()
-            return nil
         }
 
-        guard !result.timedOut, result.terminationStatus == 0 else {
+        let env = SubprocessRunner.augmentedEnvironment()
+        let extracted = probeCLIVersion(executablePath: agyPath, environment: env, mergeStderr: false)
+            ?? probeCLIVersion(executablePath: agyPath, environment: env, mergeStderr: true)
+
+        if let extracted {
             cacheLock.lock()
-            failedVersionSignature = sig
-            nextVersionRetryUptime = ProcessInfo.processInfo.systemUptime + 120.0
+            cachedVersionSignature = sig
+            cachedCLIVersion = extracted
+            failedVersionSignature = nil
+            nextVersionRetryUptime = 0
             cacheLock.unlock()
-            return nil
+            return extracted
         }
-
-        let output = String(decoding: result.stdoutData, as: UTF8.self)
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first(where: { !$0.isEmpty })
 
         cacheLock.lock()
-        cachedVersionSignature = sig
-        cachedCLIVersion = output
-        failedVersionSignature = nil
-        nextVersionRetryUptime = 0
+        failedVersionSignature = sig
+        nextVersionRetryUptime = ProcessInfo.processInfo.systemUptime + 10.0
         cacheLock.unlock()
-        return output
+        return previousGoodForSameSig
+    }
+
+    private static func probeCLIVersion(
+        executablePath: String,
+        environment: [String: String],
+        mergeStderr: Bool
+    ) -> String? {
+        guard let result = try? SubprocessRunner.run(
+            executablePath: executablePath,
+            arguments: ["--version"],
+            environment: environment,
+            mergeStderrIntoStdout: mergeStderr,
+            timeout: 5.0,
+            gracePeriod: 0.5
+        ),
+        !result.timedOut,
+        result.terminationStatus == 0 else {
+            return nil
+        }
+
+        let rawText = String(decoding: result.stdoutData, as: UTF8.self)
+        guard let normalized = normalizedCLIVersionNumber(rawText) else {
+            return nil
+        }
+        return normalized
     }
 
     private static func readLogSample(atPath path: String) -> String? {

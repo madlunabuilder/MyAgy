@@ -1,4 +1,6 @@
 import AppKit
+import CoreText
+import Darwin
 import SwiftTerm
 
 enum ThemeID: String, Codable, CaseIterable {
@@ -49,18 +51,118 @@ struct AppTheme: Equatable {
         isDark ? "terminal" : "light"
     }
 
+    private struct TerminalFontCacheKey: Hashable {
+        let family: String
+        let size: Int
+    }
+
+    private static let terminalFontCacheLock = NSLock()
+    private static var terminalFontCache: [TerminalFontCacheKey: NSFont] = [:]
+
     static func terminalFont(size: Int, family: String = "") -> NSFont {
-        let clamped = CGFloat(max(9, min(28, size)))
+        let clampedInt = max(9, min(28, size))
+        let key = TerminalFontCacheKey(family: family, size: clampedInt)
+        terminalFontCacheLock.lock()
+        if let cached = terminalFontCache[key] {
+            terminalFontCacheLock.unlock()
+            return cached
+        }
+        terminalFontCacheLock.unlock()
+
+        let clamped = CGFloat(clampedInt)
+        let base: NSFont
         if family == FontCatalog.systemMonoId {
-            return NSFont.monospacedSystemFont(ofSize: clamped, weight: .regular)
+            base = NSFont.monospacedSystemFont(ofSize: clamped, weight: .regular)
+        } else if !family.isEmpty, let resolved = AppFonts.resolve(family: family, size: clamped, weight: .regular) {
+            base = resolved
+        } else if let custom = NSFont(name: "LXGWWenKaiMono-Regular", size: clamped) {
+            base = custom
+        } else {
+            base = NSFont.monospacedSystemFont(ofSize: clamped, weight: .regular)
         }
-        if !family.isEmpty, let resolved = AppFonts.resolve(family: family, size: clamped, weight: .regular) {
-            return resolved
+
+        let finalFont = patchOverflowingSingleCellSymbols(in: base, size: clamped)
+        terminalFontCacheLock.lock()
+        terminalFontCache[key] = finalFont
+        terminalFontCacheLock.unlock()
+        return finalFont
+    }
+
+    /// Prevents CJK-mono or custom fonts whose single-cell Unicode symbols (e.g. `⌘`, `⌥`, `→`, `●`)
+    /// have 2x-wide glyphs (or fall back to wide proportional fonts like LucidaGrande) from overlapping
+    /// adjacent characters in SwiftTerm's fixed-width cell grid.
+    private static func patchOverflowingSingleCellSymbols(in base: NSFont, size: CGFloat) -> NSFont {
+        let ctBase = base as CTFont
+        var mChar: [UniChar] = [0x4D] // 'M'
+        var mGlyph: [CGGlyph] = [0]
+        var mAdv: [CGSize] = [.zero]
+        guard CTFontGetGlyphsForCharacters(ctBase, &mChar, &mGlyph, 1), mGlyph[0] != 0 else {
+            return base
         }
-        if let custom = NSFont(name: "LXGWWenKaiMono-Regular", size: clamped) {
-            return custom
+        _ = CTFontGetAdvancesForGlyphs(ctBase, .horizontal, &mGlyph, &mAdv, 1)
+        let cellW = mAdv[0].width
+        guard cellW.isFinite, cellW >= 3.0 else { return base }
+
+        // Probe whether any wcwidth==1 symbols in U+2010..U+2BFF (skipping Box Drawing & Block Elements
+        // which SwiftTerm draws natively) overflow > 1.25 * cellWidth in `base`.
+        let utf8Locale = newlocale(LC_CTYPE_MASK, "UTF-8", nil)
+        let prevLocale = uselocale(utf8Locale)
+        defer {
+            _ = uselocale(prevLocale)
+            if let utf8Locale { freelocale(utf8Locale) }
         }
-        return NSFont.monospacedSystemFont(ofSize: clamped, weight: .regular)
+
+        var filteredCharSet = CTFontCopyCharacterSet(ctBase) as CharacterSet
+        let overflowThreshold = cellW * 1.25
+        var removedCount = 0
+
+        let scanRanges: [ClosedRange<UInt32>] = [
+            0x2010...0x24FF, // General Punctuation, Arrows, Math, Technical (⌘ ⌥ ⇧ ⌃ ⏎ ⌫ ⎋), Enclosed
+            0x25A0...0x2BFF, // Geometric Shapes (● ◆ ▲), Misc Symbols, Dingbats (✓ ✖ ★), Misc Arrows
+        ]
+        for range in scanRanges {
+            for cp in range {
+                guard let scalar = Unicode.Scalar(cp), filteredCharSet.contains(scalar) else { continue }
+                guard wcwidth(wchar_t(cp)) == 1 else { continue }
+                var u16 = UniChar(cp)
+                var glyph: CGGlyph = 0
+                if CTFontGetGlyphsForCharacters(ctBase, &u16, &glyph, 1), glyph != 0 {
+                    var adv = CGSize.zero
+                    _ = CTFontGetAdvancesForGlyphs(ctBase, .horizontal, &glyph, &adv, 1)
+                    if adv.width > overflowThreshold {
+                        filteredCharSet.remove(scalar)
+                        removedCount += 1
+                    }
+                }
+            }
+        }
+
+        // Also check whether base is missing `⌘` (U+2318); if so, attach monospace cascade so it
+        // falls back to Menlo / SF Mono instead of proportional LucidaGrande (13pt wide).
+        var cmdChar: [UniChar] = [0x2318]
+        var cmdGlyph: [CGGlyph] = [0]
+        let hasNativeCmd = CTFontGetGlyphsForCharacters(ctBase, &cmdChar, &cmdGlyph, 1) && cmdGlyph[0] != 0
+        guard removedCount > 0 || !hasNativeCmd else {
+            return base
+        }
+
+        var cascade: [NSFontDescriptor] = []
+        if let menlo = NSFont(name: "Menlo-Regular", size: size) {
+            cascade.append(menlo.fontDescriptor)
+        }
+        cascade.append(NSFont.monospacedSystemFont(ofSize: size, weight: .regular).fontDescriptor)
+        if let symbols = NSFont(name: "AppleSymbols", size: size) {
+            cascade.append(symbols.fontDescriptor)
+        }
+
+        var attrs: [NSFontDescriptor.AttributeName: Any] = [
+            .cascadeList: cascade,
+        ]
+        if removedCount > 0 {
+            attrs[.characterSet] = filteredCharSet as NSCharacterSet
+        }
+        let patchedDesc = base.fontDescriptor.addingAttributes(attrs)
+        return NSFont(descriptor: patchedDesc, size: size) ?? base
     }
 
     private static let cachedClaudeCodeTheme = AppTheme(

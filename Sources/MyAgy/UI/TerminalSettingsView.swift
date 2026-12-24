@@ -142,6 +142,117 @@ private struct DefaultPresetBanner: View {
     }
 }
 
+private struct StatusBarToggleRow: View {
+    let icon: String
+    let title: String
+    let subtitle: String
+    let isOn: Binding<Bool>
+
+    var body: some View {
+        let iconW: CGFloat = 16
+        let padH: CGFloat = 14
+        let padV: CGFloat = 9
+
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(PanelTheme.sys(size: 12, weight: .medium))
+                .foregroundColor(PanelTheme.text2)
+                .frame(width: iconW, alignment: .center)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(PanelTheme.sys(size: 12.5, weight: .medium))
+                    .foregroundColor(PanelTheme.text)
+                Text(subtitle)
+                    .font(PanelTheme.sys(size: 10.5))
+                    .foregroundColor(PanelTheme.text3)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            Toggle("", isOn: isOn)
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .labelsHidden()
+                .tint(PanelTheme.accent)
+        }
+        .padding(.horizontal, padH)
+        .padding(.vertical, padV)
+    }
+}
+
+private struct StatusBarVisibilitySectionView: View {
+    @ObservedObject var state: SettingsState
+
+    var body: some View {
+        let sepH: CGFloat = 1
+        let padH: CGFloat = 14
+        let padV: CGFloat = 9
+
+        let cpuBinding = Binding<Bool>(
+            get: { state.showStatusBarCPU },
+            set: { state.onSetShowStatusBarCPU?($0) }
+        )
+        let memBinding = Binding<Bool>(
+            get: { state.showStatusBarMemory },
+            set: { state.onSetShowStatusBarMemory?($0) }
+        )
+        let tempBinding = Binding<Bool>(
+            get: { state.showStatusBarTemperature },
+            set: { state.onSetShowStatusBarTemperature?($0) }
+        )
+        let cliBinding = Binding<Bool>(
+            get: { state.showStatusBarCLIVersion },
+            set: { state.onSetShowStatusBarCLIVersion?($0) }
+        )
+
+        PanelSectionCard(title: "底部状态栏显示") {
+            VStack(spacing: 0) {
+                StatusBarToggleRow(
+                    icon: "cpu",
+                    title: "CPU 占用",
+                    subtitle: "显示 CPU 实时负载进度条与百分比",
+                    isOn: cpuBinding
+                )
+                Rectangle().fill(PanelTheme.separator).frame(height: sepH)
+
+                StatusBarToggleRow(
+                    icon: "memorychip",
+                    title: "内存占用",
+                    subtitle: "显示已用 / 总内存容量与占用进度条",
+                    isOn: memBinding
+                )
+                Rectangle().fill(PanelTheme.separator).frame(height: sepH)
+
+                StatusBarToggleRow(
+                    icon: "thermometer.medium",
+                    title: "设备温度",
+                    subtitle: "显示 SoC / CPU 实时传感器温度",
+                    isOn: tempBinding
+                )
+                Rectangle().fill(PanelTheme.separator).frame(height: sepH)
+
+                StatusBarToggleRow(
+                    icon: "terminal",
+                    title: "CLI 版本号",
+                    subtitle: "显示当前检测到的 Antigravity CLI 版本",
+                    isOn: cliBinding
+                )
+                Rectangle().fill(PanelTheme.separator).frame(height: sepH)
+
+                Text("修改会实时生效；全部关闭硬件监控项（CPU / 内存 / 温度）时会自动停止后台定时采样以降低能耗。")
+                    .font(PanelTheme.sys(size: 10.5))
+                    .foregroundColor(PanelTheme.text3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, padH)
+                    .padding(.vertical, padV)
+            }
+        }
+    }
+}
+
 struct TerminalSettingsView: View {
     @ObservedObject var state: SettingsState
 
@@ -327,6 +438,8 @@ struct TerminalSettingsView: View {
                     widthControlCard
                         .opacity(disabledOpacity)
                         .allowsHitTesting(isCustomMode)
+
+                    StatusBarVisibilitySectionView(state: state)
                 }
                 .padding(.horizontal, horizPad)
                 .padding(.top, 14)

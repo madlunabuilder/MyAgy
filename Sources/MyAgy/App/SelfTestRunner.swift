@@ -2005,7 +2005,6 @@ enum SelfTestRunner {
         func sidebarDidChangeCollapsedWorkspaces(_ paths: Set<String>) {}
         func sidebarDidChangeCollapsedArchiveFolders(_ folderIds: Set<String>) {}
         func sidebarDidChangePinnedCardCollapsed(_ collapsed: Bool) {}
-        func sidebarDidChangeDefaultCardCollapsed(_ collapsed: Bool) {}
         func sidebarDidChangeArchiveCardCollapsed(_ collapsed: Bool) {}
         func sidebarDidRequestToggleInspector(_ tab: RightInspectorTab) {}
         func sidebarDidRequestOpenSettings() {}
@@ -2028,7 +2027,6 @@ enum SelfTestRunner {
         sidebar.restoreExpansionState(
             collapsedWorkspaces: [],
             collapsedArchiveFolders: [],
-            defaultCardCollapsed: false,
             archiveCardCollapsed: false
         )
 
@@ -2036,12 +2034,17 @@ enum SelfTestRunner {
         rootView.frame = NSRect(x: 0, y: 0, width: 270, height: 700)
         rootView.layoutSubtreeIfNeeded()
 
+        guard sidebar.framedCardCountForTesting == 4 else {
+            fputs("FAIL: sidebar must have 4 framed cards (actions/pinned/workspaces/archive) without default workspace card, got \(sidebar.framedCardCountForTesting)\n", stderr)
+            return 1
+        }
+
         let now = Date()
         let ws1 = "/tmp/sb-ws-1"
         let ws2 = "/tmp/sb-ws-2"
         let s1 = SessionItem(id: "sb-1", agyConversationId: "sb-1", title: "Alpha 一号", workspacePath: ws1, originalWorkspacePath: ws1, isWorkspaceOverridden: false, isPinned: false, stepCount: 1, lastModifiedAt: now, relativeTimeText: "刚刚")
         let s2 = SessionItem(id: "sb-2", agyConversationId: "sb-2", title: "Beta 二号", workspacePath: ws2, originalWorkspacePath: ws2, isWorkspaceOverridden: false, isPinned: false, stepCount: 1, lastModifiedAt: now.addingTimeInterval(-60), relativeTimeText: "1分钟前")
-        var sDef = SessionItem(id: "sb-def", agyConversationId: "sb-def", title: "初始默认标题", workspacePath: nil, originalWorkspacePath: nil, isWorkspaceOverridden: false, isPinned: false, stepCount: 1, lastModifiedAt: now, relativeTimeText: "刚刚")
+        let sDef = SessionItem(id: "sb-def", agyConversationId: "sb-def", title: "初始默认标题", workspacePath: nil, originalWorkspacePath: nil, isWorkspaceOverridden: false, isPinned: false, stepCount: 1, lastModifiedAt: now, relativeTimeText: "刚刚")
         let sArc = SessionItem(id: "sb-arc", agyConversationId: "sb-arc", title: "归档项", workspacePath: nil, originalWorkspacePath: nil, isWorkspaceOverridden: false, isPinned: false, stepCount: 1, lastModifiedAt: now, relativeTimeText: "刚刚", isArchived: true)
         var folder = ArchiveFolder(id: "sb-folder-1", name: "初始归档夹", createdAt: 1)
 
@@ -2107,10 +2110,9 @@ enum SelfTestRunner {
         sidebar.applySearchQueryForTesting("", flushImmediately: true)
 
         // 13c. Collapsed Default & Archive cards must refresh stale titles & folder names on expand (and handle empty->non-empty safely)
-        sidebar.setDefaultCollapsedForTesting(true)
         sidebar.setArchiveCollapsedForTesting(true)
 
-        // Transition default card empty -> non-empty while collapsed
+        // Update archive folder name while collapsed, then expand and verify refresh
         sidebar.reloadSessions(
             workspaceGroups: groups,
             defaultSessions: [],
@@ -2120,29 +2122,23 @@ enum SelfTestRunner {
             privacyState: PrivacyState(),
             activityProvider: { _ in .ready }
         )
-        sDef.title = "更新后的默认标题"
         folder.name = "重命名后文件夹"
         sidebar.reloadSessions(
             workspaceGroups: groups,
             defaultSessions: [sDef],
             archiveFolders: [ArchiveFolderGroup(folder: folder, sessions: [sArc])],
             unfiledArchivedSessions: [],
-            selectedSessionId: "sb-def",
+            selectedSessionId: "sb-1",
             privacyState: PrivacyState(),
             activityProvider: { _ in .ready }
         )
 
-        sidebar.setDefaultCollapsedForTesting(false)
         sidebar.setArchiveCollapsedForTesting(false)
         rootView.layoutSubtreeIfNeeded()
 
-        let defTable = sidebar.defaultTableViewForTesting
-        let defCell = defTable.view(atColumn: 0, row: 0, makeIfNecessary: true) as? SessionItemCellView
         let arcCell = arcOutline.view(atColumn: 0, row: 0, makeIfNecessary: true) as? ArchiveFolderCellView
-        guard defTable.numberOfRows == 1,
-              defCell?.displayedTitleForTesting == "更新后的默认标题",
-              arcCell?.displayedTitleForTesting == "🗂 重命名后文件夹" else {
-            fputs("FAIL: 13c expanded collapsed cards did not display updated content: def=\(String(describing: defCell?.displayedTitleForTesting)) arc=\(String(describing: arcCell?.displayedTitleForTesting))\n", stderr)
+        guard arcCell?.displayedTitleForTesting == "🗂 重命名后文件夹" else {
+            fputs("FAIL: 13c expanded collapsed archive card did not display updated content: arc=\(String(describing: arcCell?.displayedTitleForTesting))\n", stderr)
             return 1
         }
         return 0
@@ -2619,13 +2615,13 @@ enum SelfTestRunner {
             let liveURL = m7CacheDir.appendingPathComponent("live_state.json")
             let convURL = m7CacheDir.appendingPathComponent("conv_state/m7-nano-conv.json")
             let pendingURL = m7CacheDir.appendingPathComponent("pending_map/pending-m7-test.json")
-            guard nanoPlain.contains("2 步"),
+            guard !nanoPlain.contains("步"),
                   let liveData = try? Data(contentsOf: liveURL),
                   let liveObj = try? JSONSerialization.jsonObject(with: liveData) as? [String: Any],
                   (liveObj["tok_s"] as? NSNumber) != nil,
                   fm.fileExists(atPath: convURL.path),
                   fm.fileExists(atPath: pendingURL.path) else {
-                fputs("FAIL: 17b RFC3339Nano or single-pass step count / IPC write failed: out='\(nanoPlain)'\n", stderr)
+                fputs("FAIL: 17b RFC3339Nano or IPC write / no-step-count check failed: out='\(nanoPlain)'\n", stderr)
                 return 1
             }
 
@@ -3580,11 +3576,22 @@ enum SelfTestRunner {
             return 1
         }
 
-        // 21c. BottomStatusBarView independent slots, uniform regular weight, hysteresis & temperature debounce
-        let statusBar = BottomStatusBarView(frame: NSRect(x: 0, y: 0, width: 920, height: 24))
-        statusBar.updateCLIVersion("1.2.3")
-        guard statusBar.areAllStatusFontsRegularForTesting else {
-            fputs("FAIL: 21c BottomStatusBarView fonts must all be regular weight\n", stderr)
+        // 21c. BottomStatusBarView telemetry pills, CLI version parsing, regular weight, hysteresis & temperature debounce
+        guard AccountService.normalizedCLIVersionNumber("\u{001B}[32m1.6.3\u{001B}[0m\n") == "1.6.3",
+              AccountService.normalizedCLIVersionNumber("Warning: cache notice\nAntigravity CLI v1.6.3 (arm64)") == "1.6.3",
+              AccountService.formatCompactCLIVersion("agy 1.6.3 (build 42)") == "v1.6.3" else {
+            fputs("FAIL: 21c AccountService robust CLI version parsing failed\n", stderr)
+            return 1
+        }
+
+        let statusBar = BottomStatusBarView(frame: NSRect(x: 0, y: 0, width: 920, height: 28))
+        statusBar.updateCLIVersion("1.6.3")
+        statusBar.layoutSubtreeIfNeeded()
+        guard statusBar.areAllStatusFontsRegularForTesting,
+              statusBar.areMetricsLabelsCenteredForTesting,
+              statusBar.metricsSlotValuesForTesting.cli == "v1.6.3",
+              statusBar.metricsPillLayoutValidForTesting else {
+            fputs("FAIL: 21c BottomStatusBarView telemetry pills layout, centering or regular font check failed: cli=\(statusBar.metricsSlotValuesForTesting.cli)\n", stderr)
             return 1
         }
 
@@ -3692,6 +3699,52 @@ enum SelfTestRunner {
         let tempAfterNil3 = statusBar.metricsSlotValuesForTesting.temp
         guard tempAfterNil1 == "62°C", tempAfterNil2 == "62°C", tempAfterNil3 == "--°C" else {
             fputs("FAIL: 21c temp debounce mismatch: nil1=\(tempAfterNil1), nil2=\(tempAfterNil2), nil3=\(tempAfterNil3)\n", stderr)
+            return 1
+        }
+
+        // 21e. Single-cell symbol overflow prevention (e.g. ⌘ in LXGW WenKai Mono / PingFang SC) & status bar switches
+        for candidateFamily in ["LXGW WenKai Mono GB", "LXGW WenKai Mono", "PingFang SC"] where FontCatalog.isInstalled(family: candidateFamily) {
+            let termFont = AppTheme.terminalFont(size: 14, family: candidateFamily)
+            let cmdWidth = NSAttributedString(string: "⌘", attributes: [.font: termFont]).size().width
+            guard cmdWidth > 0 && cmdWidth < 10.5 else {
+                fputs("FAIL: 21e overflowing single-cell symbol ⌘ not patched for \(candidateFamily): width=\(cmdWidth)\n", stderr)
+                return 1
+            }
+        }
+
+        guard widthStore.statusBarDisplayConfig == StatusBarDisplayConfig(showCPU: true, showMemory: true, showTemperature: true, showCLIVersion: true) else {
+            fputs("FAIL: 21e legacy preferences must default all status bar switches to true\n", stderr)
+            return 1
+        }
+        widthStore.setShowStatusBarCPU(false)
+        widthStore.setShowStatusBarTemperature(false)
+        widthStore.flushPendingWrites()
+
+        let cfgReloaded = SessionStore(
+            dataDirectoryOverride: dataDir.path,
+            agyDirectoryOverride: agyDir.path,
+            useAsyncPersistence: false
+        )
+        cfgReloaded.loadPreferencesOnly()
+        guard cfgReloaded.statusBarDisplayConfig == StatusBarDisplayConfig(showCPU: false, showMemory: true, showTemperature: false, showCLIVersion: true) else {
+            fputs("FAIL: 21e status bar display config persistence mismatch: \(cfgReloaded.statusBarDisplayConfig)\n", stderr)
+            return 1
+        }
+
+        statusBar.updateDisplayConfig(cfgReloaded.statusBarDisplayConfig)
+        statusBar.layoutSubtreeIfNeeded()
+        guard statusBar.visibleMetricsPillCountForTesting == 2,
+              statusBar.metricsPillLayoutValidForTesting else {
+            fputs("FAIL: 21e partial status bar pills layout invalid: count=\(statusBar.visibleMetricsPillCountForTesting)\n", stderr)
+            return 1
+        }
+
+        statusBar.updateDisplayConfig(StatusBarDisplayConfig(showCPU: false, showMemory: false, showTemperature: false, showCLIVersion: false))
+        statusBar.layoutSubtreeIfNeeded()
+        guard statusBar.visibleMetricsPillCountForTesting == 0,
+              statusBar.metricsPillLayoutValidForTesting,
+              !statusBar.isMetricsTimerActiveForTesting else {
+            fputs("FAIL: 21e all-hidden status bar must have 0 visible pills and stopped metrics timer\n", stderr)
             return 1
         }
 

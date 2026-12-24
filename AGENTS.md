@@ -7,12 +7,13 @@
 | `x86_64` | MacBook Air（Intel，随身携带） | 日常开发、本地测试；发版时只打 **Intel 版** DMG |
 | `arm64` | Mac mini M4 | 开发、Apple Silicon 相关优化；发版时只打 **Apple Silicon 版** DMG |
 
-## 一、默认工作方式：只在本地测试，不打包
+## 一、默认工作方式：本地编译验证并自动安装到「应用程序」，不打包发版
 
 功能做完后：
-1. 编译本机 Debug 版：`BUILD_CONFIG=debug ./scripts/build-app.sh`
+1. 编译本机架构 Release 版：`./scripts/build-app.sh`（不要加 `UNIVERSAL=1`）
 2. 运行自检：`./dist/MyAgy.app/Contents/MacOS/MyAgy --self-test`，必须输出 `SELF_TEST_PASSED`
-3. 告诉用户改了什么，请用户用 `open dist/MyAgy.app` 自己体验；提醒用户先退出「应用程序」里已安装的 MyAgy。
+3. 替换安装到本机「应用程序」：`rm -rf /Applications/MyAgy.app && cp -R dist/MyAgy.app /Applications/MyAgy.app`（禁止关闭或 kill 正在运行的 MyAgy 进程，避免中断当前会话）
+4. 告诉用户改了什么，并提醒用户退出后重新打开「应用程序」里的 MyAgy 以生效。
 
 除非用户明确说出第二节里对应的指令，否则**禁止**：
 - 用 `UNIVERSAL=1` 构建（两台机器各打各的架构，不再做通用版）
@@ -69,7 +70,7 @@
 ### 安全与分工边界
 - **禁止使用 `agy acp`**，必须通过嵌入式 PTY 运行真实 `agy` CLI。
 - **禁止修改 `~/.gemini/antigravity-cli/settings.json` 与 `~/.zshrc`**；应用自身数据统一落盘到 `~/Library/Application Support/MyAgy/`（如 `preferences.json`、`todos.json`、`fx_cache.json`）。
-- **禁止关闭、kill 或覆盖 `/Applications/MyAgy.app`**（当前开发会话可能正运行在其中）。
+- **禁止关闭或 kill 正在运行的 MyAgy 进程**（当前开发会话可能正运行在其中）；自检通过后允许通过 `rm -rf /Applications/MyAgy.app && cp -R dist/MyAgy.app /Applications/MyAgy.app` 替换安装包体，由用户重启生效。
 - **零新增第三方依赖**：除现有 `SwiftTerm` 外，只使用原生 `Foundation` / `AppKit` / `SwiftUI`。
 - **主题与外观文件边界**：`Sources/MyAgy/Theme/AppTheme.swift`、`Sources/MyAgy/Theme/AppFonts.swift`、`Sources/MyAgy/UI/AppearanceInspectorView.swift` 由专门对话维护，未经用户确认不要修改；新 UI 直接复用 `PanelTheme`、`AppTheme` 与 `AppFonts`。
 

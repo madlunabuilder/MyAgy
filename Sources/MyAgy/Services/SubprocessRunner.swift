@@ -13,11 +13,22 @@ enum SubprocessRunner {
     static let cachedHomePath = FileManager.default.homeDirectoryForCurrentUser.path
 
     static func resolveAgyExecutablePath(fileManager: FileManager = .default) -> String? {
-        let candidates = [
+        var candidates = [
             "\(cachedHomePath)/.local/bin/agy",
+            "\(cachedHomePath)/.antigravity/bin/agy",
             "/opt/homebrew/bin/agy",
             "/usr/local/bin/agy",
+            "\(cachedHomePath)/.npm-global/bin/agy",
+            "\(cachedHomePath)/.volta/bin/agy",
         ]
+        if let envPath = ProcessInfo.processInfo.environment["PATH"], !envPath.isEmpty {
+            for dir in envPath.split(separator: ":") where !dir.isEmpty {
+                let candidate = "\(dir)/agy"
+                if !candidates.contains(candidate) {
+                    candidates.append(candidate)
+                }
+            }
+        }
         return candidates.first(where: { fileManager.isExecutableFile(atPath: $0) })
     }
 
@@ -25,13 +36,26 @@ enum SubprocessRunner {
         base: [String: String] = ProcessInfo.processInfo.environment
     ) -> [String: String] {
         var env = base
-        let localBin = "\(cachedHomePath)/.local/bin"
-        let currentPath = env["PATH"] ?? ""
-        if currentPath.isEmpty {
-            env["PATH"] = "\(localBin):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-        } else if !currentPath.split(separator: ":").contains(Substring(localBin)) {
-            env["PATH"] = "\(localBin):\(currentPath)"
+        let preferredDirs = [
+            "\(cachedHomePath)/.local/bin",
+            "\(cachedHomePath)/.antigravity/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+        ]
+        let existing = (env["PATH"] ?? "")
+            .split(separator: ":")
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        var merged: [String] = []
+        var seen: Set<String> = []
+        for dir in preferredDirs + existing {
+            if seen.insert(dir).inserted {
+                merged.append(dir)
+            }
         }
+        if !seen.contains("/usr/bin") { merged.append("/usr/bin") }
+        if !seen.contains("/bin") { merged.append("/bin") }
+        env["PATH"] = merged.joined(separator: ":")
         return env
     }
 

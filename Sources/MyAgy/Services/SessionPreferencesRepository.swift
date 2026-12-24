@@ -81,6 +81,17 @@ enum TerminalWidthMode: String, Codable, CaseIterable, Equatable, Identifiable {
     }
 }
 
+struct StatusBarDisplayConfig: Equatable {
+    var showCPU: Bool = true
+    var showMemory: Bool = true
+    var showTemperature: Bool = true
+    var showCLIVersion: Bool = true
+
+    var needsSystemMetricsSampling: Bool {
+        showCPU || showMemory || showTemperature
+    }
+}
+
 struct UserPreferences: Codable {
     var theme: ThemeID = .claudeCode
     var presetMode: String = "custom"
@@ -90,6 +101,10 @@ struct UserPreferences: Codable {
     var terminalFontFamily: String = ""
     var terminalWidthMode: TerminalWidthMode = .full
     var terminalCustomWidth: Int = TerminalWidthMode.defaultCustomWidth
+    var showStatusBarCPU: Bool = true
+    var showStatusBarMemory: Bool = true
+    var showStatusBarTemperature: Bool = true
+    var showStatusBarCLIVersion: Bool = true
     var customTitles: [String: String] = [:]
     var pinnedIds: Set<String> = []
     var pinnedWorkspacePaths: Set<String> = []
@@ -124,6 +139,7 @@ struct UserPreferences: Codable {
         case theme, presetMode, terminalFontSize
         case uiFontFamily, uiFontSize, terminalFontFamily
         case terminalWidthMode, terminalCustomWidth
+        case showStatusBarCPU, showStatusBarMemory, showStatusBarTemperature, showStatusBarCLIVersion
         case customTitles, pinnedIds, pinnedWorkspacePaths, deletedIds, archivedIds, archiveFolders, archiveAssignments
         case customWorkspaces, workspaceOverrides, hiddenWorkspaces, workspacePathAliases
         case collapsedWorkspacePaths, collapsedArchiveFolderIds, pinnedCardCollapsed, defaultCardCollapsed, archiveCardCollapsed
@@ -147,6 +163,10 @@ struct UserPreferences: Codable {
         terminalCustomWidth = TerminalWidthMode.clampedCustomWidth(
             c.decodeOrDefault(.terminalCustomWidth, TerminalWidthMode.defaultCustomWidth)
         )
+        showStatusBarCPU = c.decodeOrDefault(.showStatusBarCPU, true)
+        showStatusBarMemory = c.decodeOrDefault(.showStatusBarMemory, true)
+        showStatusBarTemperature = c.decodeOrDefault(.showStatusBarTemperature, true)
+        showStatusBarCLIVersion = c.decodeOrDefault(.showStatusBarCLIVersion, true)
         customTitles = c.decodeOrDefault(.customTitles, [:])
         pinnedIds = c.decodeOrDefault(.pinnedIds, [])
         let rawPinnedWorkspaces: Set<String> = c.decodeOrDefault(.pinnedWorkspacePaths, [])

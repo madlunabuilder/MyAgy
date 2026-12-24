@@ -24,7 +24,6 @@ protocol SidebarViewControllerDelegate: AnyObject {
     func sidebarDidChangeCollapsedWorkspaces(_ paths: Set<String>)
     func sidebarDidChangeCollapsedArchiveFolders(_ folderIds: Set<String>)
     func sidebarDidChangePinnedCardCollapsed(_ collapsed: Bool)
-    func sidebarDidChangeDefaultCardCollapsed(_ collapsed: Bool)
     func sidebarDidChangeArchiveCardCollapsed(_ collapsed: Bool)
     func sidebarDidRequestToggleInspector(_ tab: RightInspectorTab)
     func sidebarDidRequestOpenSettings()
@@ -44,11 +43,10 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     private static let headerIconConfig = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
     private static let searchDebounceDelay: TimeInterval = 0.06
 
-    // Five framed sections
+    // Four framed sections
     private let actionsCard = FramedCardView()
     private let pinnedCard = FramedCardView()
     private let workspacesCard = FramedCardView()
-    private let defaultWorkspaceCard = FramedCardView()
     private let archiveCard = FramedCardView()
 
     // Section 1.5: Pinned (Pinned Sessions + Pinned Workspaces)
@@ -110,17 +108,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     private let outlineView = NSOutlineView()
     private let outlineEmptyLabel = NSTextField(labelWithString: "暂无工作区，点击右上角文件夹图标添加")
 
-    // Section 3: Default Workspace
-    private let defaultHeaderLabel = NSTextField(labelWithString: "默认工作区")
-    private let defaultHintLabel = NSTextField(labelWithString: "未绑定")
-    private let newDefaultSessionButton = SidebarHeaderIconButton(frame: .zero)
-    private let defaultCollapseButton = SidebarHeaderIconButton(frame: .zero)
-    private let defaultDivider = NSView()
-    private let defaultScrollView = NSScrollView()
-    private let defaultTableView = NSTableView()
-    private let defaultEmptyLabel = NSTextField(labelWithString: "暂无未绑定目录的会话")
-
-    // Section 4: Archive
+    // Section 3: Archive
     private let archiveHeaderLabel = NSTextField(labelWithString: "归档")
     private let archiveCountLabel = NSTextField(labelWithString: "(0)")
     private let newArchiveFolderButton = SidebarHeaderIconButton(frame: .zero)
@@ -131,15 +119,12 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     private let archiveEmptyLabel = NSTextField(labelWithString: "暂无归档会话\n右键会话选择「归档」")
 
     private let outlineContextMenu = NSMenu()
-    private let defaultContextMenu = NSMenu()
     private let archiveContextMenu = NSMenu()
 
     // Dedicated adapters & collapsible card controllers
     private let pinnedAdapter = PinnedOutlineAdapter()
     private let workspaceAdapter = WorkspaceOutlineAdapter()
     private let archiveAdapter = ArchiveOutlineAdapter()
-    private let defaultAdapter = DefaultSessionsTableAdapter()
-    private let defaultCardController = SidebarCollapsibleCardController(initialCollapsed: false)
     private let archiveCardController = SidebarCollapsibleCardController(initialCollapsed: true)
 
     // State
@@ -168,7 +153,6 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
 
     private var lastPinnedStructureKey: [String] = []
     private var lastWorkspaceStructureKey: [String] = []
-    private var lastDefaultStructureKey: [String] = []
     private var lastArchiveStructureKey: [String] = []
     private var lastBadgeSignature: String = ""
     private var lastAccountSignature: String = ""
@@ -214,8 +198,10 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         return accountAvatarView.hitTest(centerInSuperview) === accountAvatarView
     }
     var workspaceOutlineViewForTesting: NSOutlineView { outlineView }
-    var defaultTableViewForTesting: NSTableView { defaultTableView }
     var archiveOutlineViewForTesting: NSOutlineView { archiveOutlineView }
+    var framedCardCountForTesting: Int {
+        view.subviews.filter { $0 is FramedCardView }.count
+    }
 
     deinit {
         searchDebounceWorkItem?.cancel()
@@ -248,7 +234,6 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         pinnedAdapter.animationsSuspended = suspended
         workspaceAdapter.animationsSuspended = suspended
         archiveAdapter.animationsSuspended = suspended
-        defaultAdapter.animationsSuspended = suspended
 
         let applyToTable: (NSTableView) -> Void = { table in
             table.enumerateAvailableRowViews { rowView, _ in
@@ -257,7 +242,6 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         }
         if !isPinnedCardCollapsed && !pinnedAdapter.isEmpty { applyToTable(pinnedOutlineView) }
         applyToTable(outlineView)
-        if !defaultCardController.isCollapsed { applyToTable(defaultTableView) }
         if !archiveCardController.isCollapsed { applyToTable(archiveOutlineView) }
     }
 
@@ -266,7 +250,6 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         pinnedAdapter.currentTheme = theme
         workspaceAdapter.currentTheme = theme
         archiveAdapter.currentTheme = theme
-        defaultAdapter.currentTheme = theme
 
         view.layer?.backgroundColor = theme.sidebarBackground.cgColor
         applyFonts()
@@ -274,7 +257,6 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         actionsCard.applyTheme(theme)
         pinnedCard.applyTheme(theme)
         workspacesCard.applyTheme(theme)
-        defaultWorkspaceCard.applyTheme(theme)
         archiveCard.applyTheme(theme)
 
         accountAvatarView.applyTheme(theme)
@@ -308,13 +290,6 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         applySearchAndFilterTheme(theme)
         outlineEmptyLabel.textColor = theme.secondaryText
 
-        defaultHeaderLabel.textColor = theme.primaryText
-        defaultHintLabel.textColor = theme.secondaryText
-        newDefaultSessionButton.applyTheme(theme)
-        defaultCollapseButton.applyTheme(theme)
-        defaultDivider.layer?.backgroundColor = theme.borderColor.cgColor
-        defaultEmptyLabel.textColor = theme.secondaryText
-
         archiveHeaderLabel.textColor = theme.primaryText
         archiveCountLabel.textColor = theme.secondaryText
         newArchiveFolderButton.applyTheme(theme)
@@ -322,7 +297,6 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         archiveDivider.layer?.backgroundColor = theme.borderColor.cgColor
         archiveEmptyLabel.textColor = theme.secondaryText
 
-        defaultTableView.rowHeight = (30.0 * AppFonts.scale).rounded()
         reloadPinnedOutlinePreservingExpansion()
         reloadOutlinePreservingExpansion()
 
@@ -334,18 +308,9 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
             archiveCardController.needsReloadOnExpand = false
         }
 
-        if defaultCardController.isCollapsed {
-            defaultCardController.needsReloadOnExpand = true
-        } else {
-            defaultAdapter.updateDisplayedSessions(defaultSessions)
-            defaultTableView.reloadData()
-            defaultCardController.needsReloadOnExpand = false
-        }
-
         updateRowViewsTheme(pinnedOutlineView, theme: theme)
         updateRowViewsTheme(outlineView, theme: theme)
         updateRowViewsTheme(archiveOutlineView, theme: theme)
-        updateRowViewsTheme(defaultTableView, theme: theme)
         lastBadgeSignature = ""
         syncSelection(scrollToVisible: false)
     }
@@ -409,27 +374,10 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
             refreshAccountRow()
         }
 
-        let nextDefaultKey = defaultSessions.map(\.id)
         let nextArchiveKey = archiveStructureKey(archiveFolders, unfiled: unfiledArchivedSessions)
 
         applyPinnedListUpdate()
         applyWorkspaceListUpdate(preserveSelection: false)
-
-        // Default Workspace Card (never mutates displayedSessions while collapsed)
-        if defaultCardController.isCollapsed {
-            defaultCardController.needsReloadOnExpand = true
-            lastDefaultStructureKey = nextDefaultKey
-        } else {
-            defaultAdapter.updateDisplayedSessions(defaultSessions)
-            if nextDefaultKey != lastDefaultStructureKey || defaultCardController.needsReloadOnExpand {
-                lastDefaultStructureKey = nextDefaultKey
-                defaultCardController.needsReloadOnExpand = false
-                defaultTableView.reloadData()
-            } else {
-                defaultAdapter.refreshVisibleCells(in: defaultTableView, now: Date())
-            }
-        }
-        updateDefaultEmptyState()
 
         // Archive Card (never mutates archiveAdapter.rootNodes while collapsed)
         if archiveCardController.isCollapsed {
@@ -472,9 +420,6 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         } else {
             workspaceAdapter.refreshVisibleCells(in: outlineView, now: now)
         }
-        if !defaultCardController.isCollapsed {
-            defaultAdapter.refreshVisibleCells(in: defaultTableView, now: now)
-        }
         if !archiveCardController.isCollapsed {
             archiveAdapter.refreshVisibleCells(in: archiveOutlineView, now: now)
         }
@@ -483,14 +428,12 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     func restoreExpansionState(
         collapsedWorkspaces: Set<String>,
         collapsedArchiveFolders: Set<String>,
-        defaultCardCollapsed: Bool,
         archiveCardCollapsed: Bool,
         pinnedCardCollapsed: Bool = false
     ) {
         self.collapsedWorkspacePaths = collapsedWorkspaces
         self.collapsedArchiveFolderIds = collapsedArchiveFolders
         setPinnedCollapsed(pinnedCardCollapsed, notify: false)
-        setDefaultCollapsed(defaultCardCollapsed, notify: false)
         setArchiveCollapsed(archiveCardCollapsed, notify: false)
     }
 
@@ -543,12 +486,6 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
 
     func handleWorkspaceRemoved(_ path: String) {
         collapsedWorkspacePaths.remove(path)
-    }
-
-    func revealDefaultWorkspace() {
-        if defaultCardController.isCollapsed {
-            setDefaultCollapsed(false, notify: true)
-        }
     }
 
     func revealArchive() {
@@ -623,10 +560,6 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     func commitEditingAccountNameForTesting(_ text: String) {
         setAccountNameEditTextForTesting(text)
         commitAccountNameEdit()
-    }
-
-    func setDefaultCollapsedForTesting(_ collapsed: Bool) {
-        setDefaultCollapsed(collapsed, notify: false)
     }
 
     func setArchiveCollapsedForTesting(_ collapsed: Bool) {
@@ -721,16 +654,6 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         archiveAdapter.onDropSessionToFolder = { [weak self] sessionId, folderId in
             self?.delegate?.sidebarDidRequestArchiveSession(sessionId, folderId: folderId)
         }
-
-        defaultAdapter.onUserSelectSession = { [weak self] id in
-            self?.commitUserSessionSelection(id)
-        }
-        defaultAdapter.onRowClickedSession = { [weak self] id in
-            self?.handleSessionRowClick(id)
-        }
-        defaultAdapter.onRowDoubleClickedSession = { [weak self] id in
-            self?.handleSessionRowDoubleClick(id)
-        }
     }
 
     private func syncAdapterContext() {
@@ -748,11 +671,6 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         archiveAdapter.privacyState = privacyState
         archiveAdapter.activityProvider = activityProvider
         archiveAdapter.animationsSuspended = animationsSuspended
-
-        defaultAdapter.currentTheme = currentTheme
-        defaultAdapter.privacyState = privacyState
-        defaultAdapter.activityProvider = activityProvider
-        defaultAdapter.animationsSuspended = animationsSuspended
     }
 
     /// Single source of truth for user-driven session selection (click or Search-Enter).
@@ -970,12 +888,10 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         pinnedAdapter.isProgrammaticSelection = true
         workspaceAdapter.isProgrammaticSelection = true
         archiveAdapter.isProgrammaticSelection = true
-        defaultAdapter.isProgrammaticSelection = true
         defer {
             pinnedAdapter.isProgrammaticSelection = false
             workspaceAdapter.isProgrammaticSelection = false
             archiveAdapter.isProgrammaticSelection = false
-            defaultAdapter.isProgrammaticSelection = false
         }
 
         if !isPinnedCardCollapsed,
@@ -990,7 +906,6 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
                 if scrollToVisible { pinnedOutlineView.scrollRowToVisible(row) }
                 if outlineView.selectedRow >= 0 { outlineView.deselectAll(nil) }
                 if archiveOutlineView.selectedRow >= 0 { archiveOutlineView.deselectAll(nil) }
-                if defaultTableView.selectedRow >= 0 { defaultTableView.deselectAll(nil) }
                 return
             }
         }
@@ -1004,7 +919,6 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
                 }
                 if scrollToVisible { outlineView.scrollRowToVisible(row) }
                 if archiveOutlineView.selectedRow >= 0 { archiveOutlineView.deselectAll(nil) }
-                if defaultTableView.selectedRow >= 0 { defaultTableView.deselectAll(nil) }
                 return
             }
         }
@@ -1019,23 +933,10 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
                     archiveOutlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
                 }
                 if scrollToVisible { archiveOutlineView.scrollRowToVisible(row) }
-                if defaultTableView.selectedRow >= 0 { defaultTableView.deselectAll(nil) }
                 return
             }
         }
         if archiveOutlineView.selectedRow >= 0 { archiveOutlineView.deselectAll(nil) }
-
-        if !defaultCardController.isCollapsed,
-           let selectedSessionId,
-           let row = defaultAdapter.displayedSessions.firstIndex(where: { $0.id == selectedSessionId }),
-           row < defaultTableView.numberOfRows {
-            if defaultTableView.selectedRow != row {
-                defaultTableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            }
-            if scrollToVisible { defaultTableView.scrollRowToVisible(row) }
-        } else if defaultTableView.selectedRow >= 0 {
-            defaultTableView.deselectAll(nil)
-        }
     }
 
     private func reloadPinnedOutlinePreservingExpansion() {
@@ -1136,34 +1037,6 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         }
     }
 
-    private func setDefaultCollapsed(_ collapsed: Bool, notify: Bool = true) {
-        defaultCardController.setCollapsed(
-            collapsed,
-            onNotify: notify ? { [weak self] in
-                self?.delegate?.sidebarDidChangeDefaultCardCollapsed(collapsed)
-            } : nil,
-            onBeforeShowExpanded: { [weak self] in
-                guard let self else { return }
-                let needsReload = self.defaultCardController.needsReloadOnExpand
-                    || self.defaultAdapter.displayedSessions != self.defaultSessions
-                self.defaultCardController.needsReloadOnExpand = false
-                self.defaultAdapter.updateDisplayedSessions(self.defaultSessions)
-                if needsReload {
-                    self.defaultTableView.reloadData()
-                } else {
-                    self.defaultAdapter.refreshVisibleCells(in: self.defaultTableView, now: Date())
-                }
-            },
-            onAfterStateApplied: { [weak self] in
-                guard let self else { return }
-                self.updateDefaultEmptyState()
-                if !collapsed {
-                    self.syncSelection(scrollToVisible: false)
-                }
-            }
-        )
-    }
-
     private func setArchiveCollapsed(_ collapsed: Bool, notify: Bool = true) {
         archiveCardController.setCollapsed(
             collapsed,
@@ -1192,10 +1065,6 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
                 }
             }
         )
-    }
-
-    private func updateDefaultEmptyState() {
-        defaultEmptyLabel.isHidden = defaultCardController.isCollapsed || !defaultSessions.isEmpty
     }
 
     private func updateArchiveEmptyState() {
@@ -1238,9 +1107,6 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         searchTextField.font = AppFonts.ui(11, weight: .regular)
         filterStatusLabel.font = AppFonts.ui(11, weight: .regular)
         outlineEmptyLabel.font = AppFonts.ui(11, weight: .regular)
-        defaultHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
-        defaultHintLabel.font = AppFonts.ui(11, weight: .regular)
-        defaultEmptyLabel.font = AppFonts.ui(11, weight: .regular)
         archiveHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
         archiveCountLabel.font = AppFonts.uiMonoDigit(11, weight: .regular)
         archiveEmptyLabel.font = AppFonts.ui(11, weight: .regular)
@@ -1397,19 +1263,6 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
                     selector: actionSel
                 )
             }
-        } else if menu === defaultContextMenu {
-            let row = defaultTableView.clickedRow
-            guard row >= 0, row < defaultAdapter.displayedSessions.count else { return }
-            let session = defaultAdapter.displayedSessions[row]
-            SidebarContextMenuBuilder.buildSessionMenu(
-                menu,
-                session: session,
-                activity: activityProvider(session.id),
-                archiveFolderGroups: archiveFolderGroups,
-                privacyState: privacyState,
-                target: self,
-                selector: actionSel
-            )
         } else if menu === archiveContextMenu {
             let row = archiveOutlineView.clickedRow
             if row < 0 {
@@ -1620,12 +1473,10 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
 
     @objc private func handleRefreshSessions() { delegate?.sidebarDidRequestRefreshSessions() }
     @objc private func handleAddWorkspace() { delegate?.sidebarDidRequestAddWorkspace() }
-    @objc private func handleNewDefaultSession() { delegate?.sidebarDidRequestNewSession(workspacePath: nil) }
     @objc private func handleTogglePinnedCollapse() {
         guard !pinnedAdapter.isEmpty else { return }
         setPinnedCollapsed(!isPinnedCardCollapsed)
     }
-    @objc private func handleToggleDefaultCollapse() { setDefaultCollapsed(!defaultCardController.isCollapsed) }
     @objc private func handleToggleArchiveCollapse() { setArchiveCollapsed(!archiveCardController.isCollapsed) }
     @objc private func handleNewArchiveFolder() { delegate?.sidebarDidRequestCreateArchiveFolder(assigningSessionId: nil) }
 
@@ -1691,35 +1542,16 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         setupActionsCard()
         setupPinnedCard()
         setupWorkspacesCard()
-        setupDefaultWorkspaceCard()
         setupArchiveCard()
 
         view.addSubview(actionsCard)
         view.addSubview(pinnedCard)
         view.addSubview(workspacesCard)
-        view.addSubview(defaultWorkspaceCard)
         view.addSubview(archiveCard)
 
         let pinnedHeightC = pinnedCard.heightAnchor.constraint(equalToConstant: 31)
         pinnedHeightC.priority = NSLayoutConstraint.Priority(999)
         pinnedCardHeightConstraint = pinnedHeightC
-
-        let defaultCollapsedC = defaultWorkspaceCard.heightAnchor.constraint(equalToConstant: 31)
-        let defaultMinH = defaultWorkspaceCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 80)
-        defaultMinH.priority = NSLayoutConstraint.Priority(999)
-        let defaultRatio = defaultWorkspaceCard.heightAnchor.constraint(equalTo: workspacesCard.heightAnchor, multiplier: 1.0 / 1.38)
-        defaultRatio.priority = .defaultHigh
-        let defaultScrollBottom = defaultScrollView.bottomAnchor.constraint(equalTo: defaultWorkspaceCard.bottomAnchor, constant: -4)
-        defaultCardController.attach(
-            collapsedConstraint: defaultCollapsedC,
-            expandedConstraints: [defaultMinH, defaultRatio, defaultScrollBottom],
-            dividerView: defaultDivider,
-            scrollView: defaultScrollView,
-            collapseButton: defaultCollapseButton,
-            expandTooltip: "展开默认工作区",
-            collapseTooltip: "收起默认工作区",
-            symbolProvider: { [weak self] sym, desc in self?.makeHeaderSymbol(sym, accessibilityDescription: desc) }
-        )
 
         let archiveCollapsedC = archiveCard.heightAnchor.constraint(equalToConstant: 31)
         let archiveMinH = archiveCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 80)
@@ -1753,17 +1585,12 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
             workspacesCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
             workspacesCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 110),
 
-            defaultWorkspaceCard.topAnchor.constraint(equalTo: workspacesCard.bottomAnchor, constant: 10),
-            defaultWorkspaceCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
-            defaultWorkspaceCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
-
-            archiveCard.topAnchor.constraint(equalTo: defaultWorkspaceCard.bottomAnchor, constant: 10),
+            archiveCard.topAnchor.constraint(equalTo: workspacesCard.bottomAnchor, constant: 10),
             archiveCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
             archiveCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
             archiveCard.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10),
         ])
 
-        setDefaultCollapsed(defaultCardController.isCollapsed, notify: false)
         setArchiveCollapsed(archiveCardController.isCollapsed, notify: false)
         updatePinnedCardChromeAndHeight()
     }
@@ -2248,76 +2075,6 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
                 ? "暂无工作区，点击右上角文件夹图标添加"
                 : "所有工作区均已置顶"
         }
-    }
-
-    private func setupDefaultWorkspaceCard() {
-        defaultHeaderLabel.translatesAutoresizingMaskIntoConstraints = false
-        defaultHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
-        defaultHeaderLabel.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(handleToggleDefaultCollapse)))
-
-        defaultHintLabel.translatesAutoresizingMaskIntoConstraints = false
-        defaultHintLabel.font = AppFonts.ui(11, weight: .regular)
-
-        configureHeaderIconButton(newDefaultSessionButton, symbol: "plus", tooltip: "在默认工作区新建会话", action: #selector(handleNewDefaultSession))
-        configureHeaderIconButton(defaultCollapseButton, symbol: "chevron.down", tooltip: "收起默认工作区", action: #selector(handleToggleDefaultCollapse))
-
-        defaultDivider.translatesAutoresizingMaskIntoConstraints = false
-        defaultDivider.wantsLayer = true
-
-        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("DefaultSessionCol"))
-        col.resizingMask = .autoresizingMask
-        defaultTableView.addTableColumn(col)
-        defaultTableView.headerView = nil
-        defaultTableView.style = .plain
-        defaultTableView.backgroundColor = .clear
-        defaultTableView.rowHeight = 30
-        defaultTableView.intercellSpacing = NSSize(width: 0, height: 2)
-        defaultTableView.selectionHighlightStyle = .none
-        defaultTableView.dataSource = defaultAdapter
-        defaultTableView.delegate = defaultAdapter
-        defaultTableView.target = defaultAdapter
-        defaultTableView.action = #selector(DefaultSessionsTableAdapter.handleRowClick(_:))
-        defaultTableView.doubleAction = #selector(DefaultSessionsTableAdapter.handleRowDoubleClick(_:))
-
-        defaultContextMenu.delegate = self
-        defaultTableView.menu = defaultContextMenu
-
-        configureScrollView(defaultScrollView, documentView: defaultTableView)
-
-        defaultEmptyLabel.translatesAutoresizingMaskIntoConstraints = false
-        defaultEmptyLabel.font = AppFonts.ui(11, weight: .regular)
-        defaultEmptyLabel.alignment = .center
-
-        for sub in [defaultHeaderLabel, defaultHintLabel, newDefaultSessionButton, defaultCollapseButton,
-                    defaultDivider, defaultScrollView, defaultEmptyLabel] {
-            defaultWorkspaceCard.addSubview(sub)
-        }
-
-        NSLayoutConstraint.activate([
-            defaultHeaderLabel.topAnchor.constraint(equalTo: defaultWorkspaceCard.topAnchor, constant: 7),
-            defaultHeaderLabel.leadingAnchor.constraint(equalTo: defaultWorkspaceCard.leadingAnchor, constant: 11),
-
-            defaultHintLabel.centerYAnchor.constraint(equalTo: defaultHeaderLabel.centerYAnchor),
-            defaultHintLabel.leadingAnchor.constraint(equalTo: defaultHeaderLabel.trailingAnchor, constant: 6),
-
-            defaultCollapseButton.centerYAnchor.constraint(equalTo: defaultHeaderLabel.centerYAnchor),
-            defaultCollapseButton.trailingAnchor.constraint(equalTo: defaultWorkspaceCard.trailingAnchor, constant: -8),
-
-            newDefaultSessionButton.centerYAnchor.constraint(equalTo: defaultHeaderLabel.centerYAnchor),
-            newDefaultSessionButton.trailingAnchor.constraint(equalTo: defaultCollapseButton.leadingAnchor, constant: -4),
-
-            defaultDivider.topAnchor.constraint(equalTo: defaultHeaderLabel.bottomAnchor, constant: 7),
-            defaultDivider.leadingAnchor.constraint(equalTo: defaultWorkspaceCard.leadingAnchor),
-            defaultDivider.trailingAnchor.constraint(equalTo: defaultWorkspaceCard.trailingAnchor),
-            defaultDivider.heightAnchor.constraint(equalToConstant: 1),
-
-            defaultScrollView.topAnchor.constraint(equalTo: defaultDivider.bottomAnchor, constant: 3),
-            defaultScrollView.leadingAnchor.constraint(equalTo: defaultWorkspaceCard.leadingAnchor, constant: 3),
-            defaultScrollView.trailingAnchor.constraint(equalTo: defaultWorkspaceCard.trailingAnchor, constant: -3),
-
-            defaultEmptyLabel.centerXAnchor.constraint(equalTo: defaultScrollView.centerXAnchor),
-            defaultEmptyLabel.centerYAnchor.constraint(equalTo: defaultScrollView.centerYAnchor),
-        ])
     }
 
     private func setupArchiveCard() {

@@ -80,7 +80,7 @@ struct SessionItem: Identifiable, Equatable {
 
     var displayPath: String {
         guard let workspacePath else {
-            return "默认工作区（未绑定目录）"
+            return "未绑定目录"
         }
         return Self.abbreviatePath(workspacePath)
     }

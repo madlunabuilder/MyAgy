@@ -118,6 +118,14 @@ final class SessionStore {
             presetMode: preferences.presetMode
         )
     }
+    var statusBarDisplayConfig: StatusBarDisplayConfig {
+        StatusBarDisplayConfig(
+            showCPU: preferences.showStatusBarCPU,
+            showMemory: preferences.showStatusBarMemory,
+            showTemperature: preferences.showStatusBarTemperature,
+            showCLIVersion: preferences.showStatusBarCLIVersion
+        )
+    }
     var isSidebarCollapsed: Bool { preferences.sidebarCollapsed }
     var isPinnedCardCollapsed: Bool { preferences.pinnedCardCollapsed }
     var isTodoFloatingCardCollapsed: Bool { preferences.todoFloatingCardCollapsed }
@@ -1162,6 +1170,30 @@ final class SessionStore {
         preferences.presetMode = "custom"
         preferences.terminalFontFamily = family
         commitPreferences(rebuild: false)
+    }
+
+    func setShowStatusBarCPU(_ show: Bool) {
+        guard preferences.showStatusBarCPU != show else { return }
+        preferences.showStatusBarCPU = show
+        repository.savePreferences(preferences)
+    }
+
+    func setShowStatusBarMemory(_ show: Bool) {
+        guard preferences.showStatusBarMemory != show else { return }
+        preferences.showStatusBarMemory = show
+        repository.savePreferences(preferences)
+    }
+
+    func setShowStatusBarTemperature(_ show: Bool) {
+        guard preferences.showStatusBarTemperature != show else { return }
+        preferences.showStatusBarTemperature = show
+        repository.savePreferences(preferences)
+    }
+
+    func setShowStatusBarCLIVersion(_ show: Bool) {
+        guard preferences.showStatusBarCLIVersion != show else { return }
+        preferences.showStatusBarCLIVersion = show
+        repository.savePreferences(preferences)
     }
 
     func setTerminalWidthMode(_ mode: TerminalWidthMode) {

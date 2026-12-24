@@ -46,6 +46,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
     private var isSuppressingStateChangeWorkspaceRefresh = false
     private var cachedConversationStates: [String: ConversationLiveState] = [:]
     private var cachedAccountName: String?
+    private var cachedCLIVersion: String?
 
     init(
         sessionStore: SessionStore,
@@ -123,7 +124,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         sidebarController.restoreExpansionState(
             collapsedWorkspaces: sessionStore.collapsedWorkspacePaths,
             collapsedArchiveFolders: sessionStore.collapsedArchiveFolderIds,
-            defaultCardCollapsed: sessionStore.isDefaultCardCollapsed,
             archiveCardCollapsed: sessionStore.isArchiveCardCollapsed,
             pinnedCardCollapsed: sessionStore.isPinnedCardCollapsed
         )
@@ -278,6 +278,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
 
     @objc func newAgySession(_ sender: Any?) {
         let workspacePath = sessionStore.session(withId: sessionStore.selectedSessionId)?.workspacePath
+            ?? sessionStore.workspaceGroups.first?.path
         sidebarDidRequestNewSession(workspacePath: workspacePath)
     }
 
@@ -567,8 +568,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         metricsStore.updateDisplayedSessionTitle(effectiveMetricsTitle(for: created))
         if let workspacePath {
             sidebarController.revealWorkspace(workspacePath)
-        } else {
-            sidebarController.revealDefaultWorkspace()
         }
         refreshWorkspace(wakeSelectedIfNeeded: true)
     }
@@ -945,10 +944,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
 
     func sidebarDidChangePinnedCardCollapsed(_ collapsed: Bool) {
         sessionStore.setPinnedCardCollapsed(collapsed)
-    }
-
-    func sidebarDidChangeDefaultCardCollapsed(_ collapsed: Bool) {
-        sessionStore.setDefaultCardCollapsed(collapsed)
     }
 
     func sidebarDidChangeArchiveCardCollapsed(_ collapsed: Bool) {
@@ -1373,6 +1368,35 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
                 self.sessionStore.setTerminalCustomWidth(width)
             }
         }
+        settingsState.onSetShowStatusBarCPU = { [weak self] show in
+            guard let self else { return }
+            self.sessionStore.setShowStatusBarCPU(show)
+            self.applyStatusBarDisplayConfig()
+        }
+        settingsState.onSetShowStatusBarMemory = { [weak self] show in
+            guard let self else { return }
+            self.sessionStore.setShowStatusBarMemory(show)
+            self.applyStatusBarDisplayConfig()
+        }
+        settingsState.onSetShowStatusBarTemperature = { [weak self] show in
+            guard let self else { return }
+            self.sessionStore.setShowStatusBarTemperature(show)
+            self.applyStatusBarDisplayConfig()
+        }
+        settingsState.onSetShowStatusBarCLIVersion = { [weak self] show in
+            guard let self else { return }
+            self.sessionStore.setShowStatusBarCLIVersion(show)
+            self.applyStatusBarDisplayConfig()
+        }
+    }
+
+    private func applyStatusBarDisplayConfig() {
+        let cfg = sessionStore.statusBarDisplayConfig
+        settingsState.showStatusBarCPU = cfg.showCPU
+        settingsState.showStatusBarMemory = cfg.showMemory
+        settingsState.showStatusBarTemperature = cfg.showTemperature
+        settingsState.showStatusBarCLIVersion = cfg.showCLIVersion
+        containerController.bottomBar.updateDisplayConfig(cfg)
     }
 
     private func withAppearanceUpdate(_ mutation: () -> Void) {
@@ -1409,6 +1433,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         let runningCids = runningIds.compactMap { sessionStore.session(withId: $0)?.agyConversationId }
         let livePath = metricsStore.liveStateFilePath
         let shouldCheckAccount = (tick % 10 == 0)
+        let shouldCheckCLIVersion = shouldCheckAccount || (cachedCLIVersion == nil && tick % 2 == 0)
         let shouldRefreshTodayCost = (activeInspectorTab != .tokens && tick % 10 == 0)
         let store = sessionStore
 
@@ -1417,9 +1442,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
             let pendingMappings = pendingIds.isEmpty ? [:] : PendingSessionMapReader.conversationIds(forPendingIds: pendingIds)
             let convStates = runningCids.isEmpty ? [:] : SessionActivityReader.conversationStates(for: runningCids)
             let liveDict = readCachedJSONDict(at: livePath)
-            let accountPair: (String?, String?)? = shouldCheckAccount
-                ? (AccountService.resolveAccountName(), AccountService.resolveCLIVersion(forceRefresh: false))
-                : nil
+            let resolvedAccount: String?? = shouldCheckAccount ? .some(AccountService.resolveAccountName()) : nil
+            let resolvedCLIVersion: String?? = shouldCheckCLIVersion ? .some(AccountService.resolveCLIVersion(forceRefresh: false)) : nil
 
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -1457,8 +1481,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
                     }
                 }
 
-                if let (account, cliVersion) = accountPair {
-                    self.applyResolvedAccount(name: account, cliVersion: cliVersion)
+                if let account = resolvedAccount {
+                    self.applyResolvedAccount(name: account, cliVersion: resolvedCLIVersion ?? self.cachedCLIVersion)
+                } else if let cliVersion = resolvedCLIVersion {
+                    self.applyResolvedCLIVersion(cliVersion)
                 }
 
                 if self.activeInspectorTab == .tokens {
@@ -1513,8 +1539,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
 
     private func applyResolvedAccount(name: String?, cliVersion: String?) {
         cachedAccountName = name
-        containerController.bottomBar.updateCLIVersion(cliVersion)
+        applyResolvedCLIVersion(cliVersion)
         syncAccountDisplayToUI()
+    }
+
+    private func applyResolvedCLIVersion(_ cliVersion: String?) {
+        if let valid = AccountService.normalizedCLIVersionNumber(cliVersion) {
+            cachedCLIVersion = valid
+            containerController.bottomBar.updateCLIVersion(valid)
+        } else if cachedCLIVersion == nil {
+            containerController.bottomBar.updateCLIVersion(nil)
+        }
     }
 
     private func displayedWorkspaceSignature() -> String {
@@ -1554,6 +1589,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         settingsState.terminalFontFamily = sessionStore.terminalFontFamily
         settingsState.terminalWidthMode = sessionStore.terminalWidthMode
         settingsState.terminalCustomWidth = sessionStore.terminalCustomWidth
+        let statusBarCfg = sessionStore.statusBarDisplayConfig
+        settingsState.showStatusBarCPU = statusBarCfg.showCPU
+        settingsState.showStatusBarMemory = statusBarCfg.showMemory
+        settingsState.showStatusBarTemperature = statusBarCfg.showTemperature
+        settingsState.showStatusBarCLIVersion = statusBarCfg.showCLIVersion
     }
 
     private func applyCurrentAppearance() {
@@ -1576,6 +1616,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
             terminalFont: AppTheme.terminalFont(size: effectiveTerminalSize, family: effectiveTerminalFamily)
         )
         containerController.bottomBar.applyTheme(theme)
+        containerController.bottomBar.updateDisplayConfig(sessionStore.statusBarDisplayConfig)
         terminalManager.updateAppearance(
             theme: theme,
             fontSize: effectiveTerminalSize,
@@ -2258,7 +2299,7 @@ private final class MainContainerViewController: NSViewController {
             bottomBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             bottomBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             bottomBar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            bottomBar.heightAnchor.constraint(equalToConstant: 24),
+            bottomBar.heightAnchor.constraint(equalToConstant: 28),
         ])
     }
 }

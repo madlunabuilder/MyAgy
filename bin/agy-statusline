@@ -901,8 +901,6 @@ def main():
             f"{model_str} "
             f"{MUTED}│{R} {MUTED}Ctx{R} {pct_str}"
         )
-        if step_count is not None:
-            line1_prefix += f" {MUTED}│{R} {IVORY}{step_count}{R} {MUTED}步{R}"
     else:
         line1_prefix = (
             f"{state_str} {MUTED}·{R} {title_str} {MUTED}·{R} {model_str} "
