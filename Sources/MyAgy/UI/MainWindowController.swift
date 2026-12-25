@@ -47,6 +47,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
     private var cachedConversationStates: [String: ConversationLiveState] = [:]
     private var cachedAccountName: String?
     private var cachedCLIVersion: String?
+    private var latestRemoteCLIVersion: String?
+    private var hasTriggeredInitialCLIUpdateCheck = false
 
     init(
         sessionStore: SessionStore,
@@ -1320,6 +1322,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         containerController.bottomBar.onPomodoroOpenPanel = { [weak self] in
             self?.openToolboxTab(.pomodoro)
         }
+        containerController.bottomBar.onRequestCLIUpdateCheck = { [weak self] in
+            self?.refreshAccount(forceCLIVersion: true)
+            self?.checkCLIUpdateAsync(force: true)
+        }
         settingsState.onSetPresetMode = { [weak self] mode in
             guard let self else { return }
             self.withAppearanceUpdate {
@@ -1547,9 +1553,35 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         if let valid = AccountService.normalizedCLIVersionNumber(cliVersion) {
             cachedCLIVersion = valid
             containerController.bottomBar.updateCLIVersion(valid)
+            syncCLIUpdateAvailability()
+            if !hasTriggeredInitialCLIUpdateCheck {
+                hasTriggeredInitialCLIUpdateCheck = true
+                checkCLIUpdateAsync(force: false)
+            }
         } else if cachedCLIVersion == nil {
             containerController.bottomBar.updateCLIVersion(nil)
+            containerController.bottomBar.updateAvailableCLIVersion(nil)
         }
+    }
+
+    private func checkCLIUpdateAsync(force: Bool) {
+        CLIUpdateChecker.checkLatestVersion(force: force) { [weak self] remoteVersion in
+            guard let self, !self.isTerminating else { return }
+            if let remoteVersion {
+                self.latestRemoteCLIVersion = remoteVersion
+            }
+            self.syncCLIUpdateAvailability()
+        }
+    }
+
+    private func syncCLIUpdateAvailability() {
+        guard let local = cachedCLIVersion,
+              let remote = latestRemoteCLIVersion,
+              CLIUpdateChecker.isVersion(remote, newerThan: local) else {
+            containerController.bottomBar.updateAvailableCLIVersion(nil)
+            return
+        }
+        containerController.bottomBar.updateAvailableCLIVersion(remote)
     }
 
     private func displayedWorkspaceSignature() -> String {

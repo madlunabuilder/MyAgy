@@ -2,6 +2,18 @@
 
 本项目所有重要变更都会记录在此文件中。
 
+## [0.5.3] - 2026-12-25
+
+### 新增
+- **异步 Antigravity CLI 更新检测与底栏提醒胶囊**：新增零缓存异步版本检测服务 `CLIUpdateChecker`（`URLSessionConfiguration.ephemeral` + `urlCache = nil`，按本机架构查询官方 CLI 更新清单并在失败时回退至 releases 目录，离线静默跳过）；应用启动检测到本机 CLI 版本后自动异步检查，仅当远端存在更新版本时在右下角 `CLI vX.Y.Z` 前浮现主题强调色微胶囊（`↑ 可更新 vX.Y.Z`），支持左键一键复制 `agy update`（附内联绿色反馈）、右键打开更新日志 / 重新检测 / 本次会话隐藏，升级后自动消失。
+- **内置打包并自动注入输入框下方状态行**：`scripts/build-app.sh` 将 `bin/agy-statusline` 打包进 `MyAgy.app/Contents/Resources/agy-statusline`，`TerminalSessionManager` 启动内嵌 `agy` 时通过 `--settings` 会话级临时注入 `statusLine`（不改动 `~/.gemini/antigravity-cli/settings.json` 与 `~/.zshrc`），新机开箱即可生效。
+
+### 优化
+- **改版输入框下方状态行布局与指标**：将 `bin/agy-statusline` 调整为 `模型 · 模式 │ CTX 百分比 · 缓存命中率 │ 5h 剩余额度(倒计时) │ 周余 │ 速率 tok/s`（无进度条、`5h` 后无冒号仅空格、窄屏自动紧凑排版），实时解析 `cycle_mode`（`auto` / `plan` / `accept-edits` / `default`）、`current_usage` / `transcript.jsonl` 缓存命中率与输出速率，并同步落盘 `cycle_mode` 与 `cache_hit_pct` 至状态缓存。
+
+### 其他
+- 内置自检（`--self-test`）同步更新第 `9` 组 `agy-statusline` 断言与 `TerminalSessionManager.buildAgySettingsJSON` 校验，并新增第 `21f` 组回归测试覆盖 `CLIUpdateChecker` 清单解析、语义化版本比较与底栏更新提醒胶囊显隐、排序及自消除逻辑。
+
 ## [0.5.2] - 2026-12-24
 
 ### 新增

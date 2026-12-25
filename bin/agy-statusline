@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Dynamic 2-line bottom-left status line for Antigravity CLI (agy).
+"""Dynamic bottom status line for Antigravity CLI (agy).
 
-Line 1 displays agent state, conversation title, active model (with Orchestrator
-phase detection), context window progress bar, and active model-pool 5h / weekly
-quotas with reset countdowns (width-adaptive).
-Line 2 displays local date, weekday, time (HH:MM), and Chinese lunar date.
-Still writes estimated tok/s into live_state.json for MyAgy.
+Embedded line displays:
+  Model · Mode │ CTX xx.x% · 缓存 xx.x% │ 5h xx.x%(countdown) │ 周余 xx.x%(countdown) │ xx tok/s
+Standalone line adds agent state, conversation title, and line 2 date/lunar info.
+Also writes structured live_state.json / conv_state / pending_map for MyAgy.
 """
 
 from datetime import date, datetime, timezone
@@ -359,11 +358,12 @@ def detect_pending_background_tasks(steps, now_ts) -> bool:
 
 
 def inspect_transcript(transcript_path, conversation_id, cw):
-    """Single-pass read of last 256 KiB of transcript.jsonl for live engine, tok/s, step count, and pending bg tasks."""
+    """Single-pass read of last 256 KiB of transcript.jsonl for live engine, tok/s, step count, cache hit, and pending bg tasks."""
     last_engine = ""
     tok_s = None
     step_count = None
     has_pending_bg_task = False
+    last_cache_hit_pct = None
     now_ts = time.time()
 
     cache_key = conversation_id or "__default__"
@@ -438,7 +438,14 @@ def inspect_transcript(transcript_path, conversation_id, cw):
                         step_count = si + 1
                 if not last_engine and s.get("source") == "MODEL" and s.get("model"):
                     last_engine = str(s["model"])
-                if step_count is not None and last_engine:
+                if last_cache_hit_pct is None and s.get("source") == "MODEL":
+                    in_t = max(0, int(s.get("input_tokens") or 0))
+                    cr_t = max(0, int(s.get("cache_read_tokens") or s.get("cache_read_input_tokens") or 0))
+                    cw_t = max(0, int(s.get("cache_creation_input_tokens") or s.get("cache_write_tokens") or 0))
+                    tot_in = in_t + cr_t + cw_t
+                    if tot_in > 0:
+                        last_cache_hit_pct = max(0.0, min(100.0, cr_t * 100.0 / tot_in))
+                if step_count is not None and last_engine and last_cache_hit_pct is not None:
                     break
 
             has_pending_bg_task = detect_pending_background_tasks(steps, now_ts)
@@ -512,7 +519,7 @@ def inspect_transcript(transcript_path, conversation_id, cw):
         except Exception:
             pass
 
-    return last_engine, tok_s, step_count, has_pending_bg_task
+    return last_engine, tok_s, step_count, has_pending_bg_task, last_cache_hit_pct
 
 
 def classify_buckets(quota):
@@ -605,7 +612,7 @@ def resolve_pool(classified, broad_group, preferred_tags, default_label):
     return k5, kw, label
 
 
-def format_bucket_val(classified, bucket_key, show_reset_word=True, tight=False):
+def format_bucket_val(classified, bucket_key, show_reset_word=True, tight=False, show_countdown=True):
     if bucket_key is None or bucket_key not in classified:
         return f"{MUTED}—{R}"
     entry = classified[bucket_key]["entry"]
@@ -621,32 +628,89 @@ def format_bucket_val(classified, bucket_key, show_reset_word=True, tight=False)
     else:
         return f"{MUTED}—{R}"
 
-    sec = entry.get("reset_in_seconds")
-    if sec is None and entry.get("reset_time"):
-        rt = parse_iso(entry.get("reset_time"))
-        if rt is not None:
-            sec = max(0, int(rt - time.time()))
-    cd = fmt_countdown(sec)
-    if cd:
-        sep = "" if tight else " "
-        return f"{val_str}{sep}{MUTED}({cd}){R}"
+    if show_countdown:
+        sec = entry.get("reset_in_seconds")
+        if sec is None and entry.get("reset_time"):
+            rt = parse_iso(entry.get("reset_time"))
+            if rt is not None:
+                sec = max(0, int(rt - time.time()))
+        cd = fmt_countdown(sec)
+        if cd:
+            sep = "" if tight else " "
+            return f"{val_str}{sep}{MUTED}({cd}){R}"
     return val_str
 
 
-def format_bucket_tight(classified, bucket_key):
-    return format_bucket_val(classified, bucket_key, show_reset_word=False, tight=True)
+def format_bucket_tight(classified, bucket_key, show_countdown=True):
+    return format_bucket_val(classified, bucket_key, show_reset_word=False, tight=True, show_countdown=show_countdown)
 
 
 def single_pool_candidates(classified, k5, kw):
-    v5 = format_bucket_val(classified, k5)
-    vw = format_bucket_val(classified, kw)
-    v5_t = format_bucket_tight(classified, k5)
-    vw_t = format_bucket_tight(classified, kw)
+    v5_t = format_bucket_tight(classified, k5, show_countdown=True)
+    vw_t = format_bucket_tight(classified, kw, show_countdown=True)
+    vw_nocd = format_bucket_tight(classified, kw, show_countdown=False)
     return [
-        f"{MUTED}5h余量:{R} {v5} {MUTED}·{R} {MUTED}周余量:{R} {vw}",
-        f"{MUTED}5h{R} {v5} {MUTED}· 周{R} {vw}",
-        f"{MUTED}5h{R} {v5_t} {MUTED}· 周{R} {vw_t}",
+        f"{MUTED}5h{R} {v5_t} {MUTED}│{R} {MUTED}周余{R} {vw_t}",
+        f"{MUTED}5h{R} {v5_t} {MUTED}│{R} {MUTED}周余{R} {vw_nocd}",
+        f"{MUTED}5h{R} {v5_t}{MUTED}│周余{R} {vw_nocd}",
     ]
+
+
+def format_tok_speed(tok_s, tight: bool = False) -> str:
+    if tok_s is None or tok_s <= 0:
+        return f"{MUTED}{'—t/s' if tight else '— tok/s'}{R}"
+    val = int(round(tok_s))
+    if tight:
+        return f"{TEAL}{B}{val}{R}{MUTED}t/s{R}"
+    return f"{TEAL}{B}{val}{R} {MUTED}tok/s{R}"
+
+
+def extract_cycle_mode(payload) -> str:
+    if not isinstance(payload, dict):
+        return "default"
+    for key in ("cycle_mode", "agent_mode", "mode"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            norm = val.strip().lower().replace("_", "-")
+            if norm in ("auto", "plan", "accept-edits", "default"):
+                return norm
+            return norm
+    return "default"
+
+
+def format_cycle_mode(mode: str, tight: bool = False) -> str:
+    if mode == "auto":
+        return f"{GREEN}{B}auto{R}"
+    if mode == "plan":
+        return f"{BLUE}{B}plan{R}"
+    if mode == "accept-edits":
+        label = "edits" if tight else "accept-edits"
+        return f"{AMBER}{B}{label}{R}"
+    if mode == "default" or not mode:
+        return f"{MUTED}default{R}"
+    return f"{IVORY}{mode}{R}"
+
+
+def compute_cache_hit_pct(cw, transcript_cache_hit_pct):
+    if isinstance(cw, dict):
+        cu = cw.get("current_usage")
+        if isinstance(cu, dict):
+            in_tok = max(0, int(cu.get("input_tokens") or 0))
+            cache_read = max(0, int(cu.get("cache_read_input_tokens") or cu.get("cache_read_tokens") or 0))
+            cache_write = max(0, int(cu.get("cache_creation_input_tokens") or cu.get("cache_write_tokens") or 0))
+            total_in = in_tok + cache_read + cache_write
+            if total_in > 0:
+                return max(0.0, min(100.0, cache_read * 100.0 / total_in))
+    return transcript_cache_hit_pct
+
+
+def format_cache_hit(cache_hit_pct, tight: bool = False) -> str:
+    if cache_hit_pct is None:
+        return f"{MUTED}{'缓—' if tight else '缓存 —'}{R}"
+    color = GREEN if cache_hit_pct >= 70.0 else AMBER if cache_hit_pct >= 30.0 else MUTED
+    if tight:
+        return f"{MUTED}缓{R}{color}{B}{cache_hit_pct:.0f}%{R}"
+    return f"{MUTED}缓存{R} {color}{B}{cache_hit_pct:.1f}%{R}"
 
 
 def resolve_account_prefix(payload) -> str:
@@ -826,7 +890,9 @@ def main():
     cw = payload.get("context_window") or {}
     transcript_path = payload.get("transcript_path") or ""
     conversation_id = payload.get("conversation_id") or payload.get("session_id") or ""
-    last_engine, tok_s, step_count, has_pending_bg_task = inspect_transcript(transcript_path, conversation_id, cw)
+    last_engine, tok_s, step_count, has_pending_bg_task, transcript_cache_hit_pct = inspect_transcript(
+        transcript_path, conversation_id, cw
+    )
 
     raw_agent_state = str(payload.get("agent_state") or "idle").strip().lower()
     if raw_agent_state in ("waiting", "waiting_for_task", "waiting_for_background", "background_waiting", "not_fully_idle"):
@@ -892,19 +958,31 @@ def main():
     else:
         used_tok = 0
 
-    pct_str = f"{pct_color}{B}{used_pct:.1f}%{R}"
-    if cw_size > 0:
-        pct_str += f" {MUTED}({fmt_tok(used_tok)}/{fmt_tok(cw_size)}){R}"
+    pct_only_str = f"{pct_color}{B}{used_pct:.1f}%{R}"
+    cycle_mode = extract_cycle_mode(payload)
+    mode_str = format_cycle_mode(cycle_mode, tight=False)
+    mode_str_tight = format_cycle_mode(cycle_mode, tight=True)
+    cache_hit_pct = compute_cache_hit_pct(cw, transcript_cache_hit_pct)
+    cache_str = format_cache_hit(cache_hit_pct, tight=False)
+    cache_str_tight = format_cache_hit(cache_hit_pct, tight=True)
 
     if embedded:
         line1_prefix = (
-            f"{model_str} "
-            f"{MUTED}│{R} {MUTED}Ctx{R} {pct_str}"
+            f"{model_str} {MUTED}·{R} {mode_str} "
+            f"{MUTED}│{R} {MUTED}CTX{R} {pct_only_str} {MUTED}·{R} {cache_str}"
+        )
+        line1_prefix_tight = (
+            f"{model_str}{MUTED}·{R}{mode_str_tight}"
+            f"{MUTED}│CTX{R} {pct_only_str}{MUTED}·{R}{cache_str_tight}"
         )
     else:
         line1_prefix = (
-            f"{state_str} {MUTED}·{R} {title_str} {MUTED}·{R} {model_str} "
-            f"{MUTED}│{R} {MUTED}Ctx{R} {pct_str}"
+            f"{state_str} {MUTED}·{R} {title_str} {MUTED}·{R} {model_str} {MUTED}·{R} {mode_str} "
+            f"{MUTED}│{R} {MUTED}CTX{R} {pct_only_str} {MUTED}·{R} {cache_str}"
+        )
+        line1_prefix_tight = (
+            f"{state_str} {MUTED}·{R} {model_str}{MUTED}·{R}{mode_str_tight}"
+            f"{MUTED}│CTX{R} {pct_only_str}{MUTED}·{R}{cache_str_tight}"
         )
 
     quota = payload.get("quota") or {}
@@ -915,7 +993,10 @@ def main():
 
     active_5h_key = None
     if not classified:
-        candidates = [f"{MUTED}余量待同步{R}"]
+        candidates = [
+            f"{MUTED}5h — │ 周余 —{R}",
+            f"{MUTED}5h —│周余 —{R}",
+        ]
     elif unified:
         k5 = win5_keys[0] if win5_keys else None
         kw = winw_keys[0] if winw_keys else None
@@ -949,25 +1030,23 @@ def main():
         if (pk5, pkw) == (ek5, ekw):
             candidates = single_pool_candidates(classified, pk5, pkw)
         else:
-            pv5 = format_bucket_val(classified, pk5, show_reset_word=False)
-            pvw = format_bucket_val(classified, pkw, show_reset_word=False)
-            ev5 = format_bucket_val(classified, ek5, show_reset_word=False)
-            evw = format_bucket_val(classified, ekw, show_reset_word=False)
-            pv5_t = format_bucket_tight(classified, pk5)
-            pvw_t = format_bucket_tight(classified, pkw)
-            ev5_t = format_bucket_tight(classified, ek5)
-            evw_t = format_bucket_tight(classified, ekw)
+            pv5_t = format_bucket_tight(classified, pk5, show_countdown=True)
+            pvw_nocd = format_bucket_tight(classified, pkw, show_countdown=False)
+            ev5_t = format_bucket_tight(classified, ek5, show_countdown=True)
+            evw_nocd = format_bucket_tight(classified, ekw, show_countdown=False)
             ak5, akw = (ek5, ekw) if "[执行]" in phase_badge else (pk5, pkw)
-            av5_t = format_bucket_tight(classified, ak5)
-            avw_t = format_bucket_tight(classified, akw)
+            av5_t = format_bucket_tight(classified, ak5, show_countdown=True)
+            avw_t = format_bucket_tight(classified, akw, show_countdown=True)
+            avw_nocd = format_bucket_tight(classified, akw, show_countdown=False)
             candidates = [
                 (
-                    f"{TERRACOTTA}规划{MUTED} 5h{R} {pv5} {MUTED}· 周{R} {pvw}"
+                    f"{TERRACOTTA}规划{MUTED} 5h{R} {pv5_t} {MUTED}│ 周余{R} {pvw_nocd}"
                     f" {MUTED}│{R} "
-                    f"{TEAL}执行{MUTED} 5h{R} {ev5} {MUTED}· 周{R} {evw}"
+                    f"{TEAL}执行{MUTED} 5h{R} {ev5_t} {MUTED}│ 周余{R} {evw_nocd}"
                 ),
-                f"{TERRACOTTA}规{R} {pv5_t}{MUTED}/{R}{pvw_t} {MUTED}·{R} {TEAL}执{R} {ev5_t}{MUTED}/{R}{evw_t}",
-                f"{MUTED}5h{R} {av5_t} {MUTED}· 周{R} {avw_t}",
+                f"{MUTED}5h{R} {av5_t} {MUTED}│{R} {MUTED}周余{R} {avw_t}",
+                f"{MUTED}5h{R} {av5_t} {MUTED}│{R} {MUTED}周余{R} {avw_nocd}",
+                f"{MUTED}5h{R} {av5_t}{MUTED}│周余{R} {avw_nocd}",
             ]
     else:
         if any(t in mfull for t in ("claude", "opus", "sonnet", "anthropic", "gpt", "openai")):
@@ -989,18 +1068,41 @@ def main():
         active_5h_key = k5
         candidates = single_pool_candidates(classified, k5, kw)
 
+    speed_str = format_tok_speed(tok_s, tight=False)
+    speed_str_tight = format_tok_speed(tok_s, tight=True)
+
     term_width = resolve_terminal_width(payload)
     limit = max(40, term_width - 1)
+    chosen_line1 = None
     quota_str = candidates[-1]
     for cand in candidates:
-        if display_width(f"{line1_prefix} {MUTED}│{R} {cand}") <= limit:
+        full_line = f"{line1_prefix} {MUTED}│{R} {cand} {MUTED}│{R} {speed_str}"
+        if display_width(full_line) <= limit:
+            chosen_line1 = full_line
             quota_str = cand
             break
+    if chosen_line1 is None:
+        for cand in candidates:
+            full_tight_speed = f"{line1_prefix} {MUTED}│{R} {cand} {MUTED}│{R} {speed_str_tight}"
+            if display_width(full_tight_speed) <= limit:
+                chosen_line1 = full_tight_speed
+                quota_str = cand
+                break
+    if chosen_line1 is None:
+        for cand in candidates:
+            tight_line = f"{line1_prefix_tight}{MUTED}│{R}{cand}{MUTED}│{R}{speed_str_tight}"
+            if display_width(tight_line) <= limit:
+                chosen_line1 = tight_line
+                quota_str = cand
+                break
+    if chosen_line1 is None:
+        quota_str = candidates[-1]
+        chosen_line1 = f"{line1_prefix_tight}{MUTED}│{R}{quota_str}{MUTED}│{R}{speed_str_tight}"
 
     account_name = resolve_account_prefix(payload)
     user_badge = format_user_badge(account_name)
 
-    line1 = f"{line1_prefix} {MUTED}│{R} {quota_str}"
+    line1 = chosen_line1
     line2 = format_datetime_lunar_line()
 
     active_5h_pct = None
@@ -1012,6 +1114,7 @@ def main():
     now_ts = time.time()
     phase_plain = ANSI_RE.sub("", phase_badge).strip()
     used_pct_rounded = round(used_pct, 1)
+    cache_hit_rounded = round(cache_hit_pct, 1) if cache_hit_pct is not None else None
     used_tok_fmt = fmt_tok(used_tok)
     cw_size_fmt = fmt_tok(cw_size) if cw_size > 0 else ""
     tok_s_rounded = round(tok_s) if tok_s is not None else None
@@ -1024,9 +1127,11 @@ def main():
             "model_id": raw_mid,
             "model_name": mname,
             "model_effort": model_effort,
+            "cycle_mode": cycle_mode,
             "phase": phase_plain,
             "agent_state": agent_state,
             "used_pct": used_pct_rounded,
+            "cache_hit_pct": cache_hit_rounded,
             "used_tok_fmt": used_tok_fmt,
             "cw_size_fmt": cw_size_fmt,
             "tok_s": tok_s_rounded,
@@ -1050,8 +1155,10 @@ def main():
                 "model_id": raw_mid,
                 "model_name": clean_mname,
                 "model_effort": model_effort,
+                "cycle_mode": cycle_mode,
                 "phase": phase_plain,
                 "used_pct": used_pct_rounded,
+                "cache_hit_pct": cache_hit_rounded,
                 "used_tok_fmt": used_tok_fmt,
                 "cw_size_fmt": cw_size_fmt,
                 "tok_s": tok_s_rounded,

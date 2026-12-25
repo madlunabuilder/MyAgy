@@ -11,6 +11,7 @@ final class BottomStatusBarView: NSView {
     private let cpuPill = StatusMeterPillView(symbolName: "cpu", accessibility: "CPU")
     private let memoryPill = StatusMeterPillView(symbolName: "memorychip", accessibility: "内存")
     private let tempPill = StatusTempPillView()
+    private let cliUpdatePill = StatusCLIUpdatePillView()
     private let cliPill = StatusCLIPillView()
     private var activeMetricsPillConstraints: [NSLayoutConstraint] = []
     private var displayConfig = StatusBarDisplayConfig()
@@ -33,6 +34,7 @@ final class BottomStatusBarView: NSView {
     private var lastRenderedCPUKey: String = ""
     private var lastRenderedMemoryKey: String = ""
     private var lastRenderedTempKey: String = ""
+    private var lastRenderedCLIUpdateKey: String = ""
     private var lastRenderedCLIKey: String = ""
     private var measuredMemoryTotalBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
 
@@ -45,6 +47,8 @@ final class BottomStatusBarView: NSView {
     private var isPomodoroSuppressedByPanel: Bool = false
     private var rawCLIVersion: String?
     private var hasResolvedCLIVersion: Bool = false
+    private var availableCLIUpdateVersion: String?
+    private var isCLIUpdateDismissed: Bool = false
     private var occlusionObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     private var isWindowVisible: Bool = true
@@ -77,7 +81,13 @@ final class BottomStatusBarView: NSView {
     }
 
     var visibleMetricsPillCountForTesting: Int {
-        [cpuPill, memoryPill, tempPill, cliPill].filter { !$0.isHidden }.count
+        [cpuPill, memoryPill, tempPill, cliUpdatePill, cliPill].filter { !$0.isHidden }.count
+    }
+
+    var cliUpdateStateForTesting: (isVisible: Bool, text: String, isBeforeCLIPill: Bool) {
+        let visible = !cliUpdatePill.isHidden
+        let beforeCLI = visible && !cliPill.isHidden && (cliUpdatePill.frame.maxX <= cliPill.frame.minX + 0.5)
+        return (visible, cliUpdatePill.valueText, beforeCLI)
     }
 
     var isMetricsTimerActiveForTesting: Bool {
@@ -85,7 +95,7 @@ final class BottomStatusBarView: NSView {
     }
 
     var metricsPillLayoutValidForTesting: Bool {
-        let visiblePills: [NSView] = [cpuPill, memoryPill, tempPill, cliPill].filter { !$0.isHidden }
+        let visiblePills: [NSView] = [cpuPill, memoryPill, tempPill, cliUpdatePill, cliPill].filter { !$0.isHidden }
         if visiblePills.isEmpty {
             return metricsContainer.isHidden && !hasAmbiguousLayout
         }
@@ -104,6 +114,7 @@ final class BottomStatusBarView: NSView {
         cpuPill.valueLabel.alignment == .center
             && memoryPill.valueLabel.alignment == .center
             && tempPill.valueLabel.alignment == .center
+            && cliUpdatePill.valueLabel.alignment == .center
             && cliPill.titleLabel.alignment == .center
             && cliPill.valueLabel.alignment == .center
     }
@@ -114,6 +125,7 @@ final class BottomStatusBarView: NSView {
             cpuPill.valueLabel,
             memoryPill.valueLabel,
             tempPill.valueLabel,
+            cliUpdatePill.valueLabel,
             cliPill.titleLabel,
             cliPill.valueLabel,
         ]
@@ -142,6 +154,7 @@ final class BottomStatusBarView: NSView {
     var onPomodoroTogglePause: (() -> Void)?
     var onPomodoroCancel: (() -> Void)?
     var onPomodoroOpenPanel: (() -> Void)?
+    var onRequestCLIUpdateCheck: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -232,6 +245,7 @@ final class BottomStatusBarView: NSView {
         lastRenderedCPUKey = ""
         lastRenderedMemoryKey = ""
         lastRenderedTempKey = ""
+        lastRenderedCLIUpdateKey = ""
         lastRenderedCLIKey = ""
         refresh()
         renderMetrics()
@@ -245,10 +259,49 @@ final class BottomStatusBarView: NSView {
     }
 
     func updateCLIVersion(_ rawVersion: String?) {
-        if hasResolvedCLIVersion && rawCLIVersion == rawVersion { return }
+        let versionChanged = !hasResolvedCLIVersion || rawCLIVersion != rawVersion
         hasResolvedCLIVersion = true
         rawCLIVersion = rawVersion
+
+        var layoutChanged = false
+        if let available = availableCLIUpdateVersion,
+           !CLIUpdateChecker.isVersion(available, newerThan: rawVersion) {
+            availableCLIUpdateVersion = nil
+            layoutChanged = true
+        }
+        if layoutChanged {
+            rebuildMetricsPillLayout()
+        }
+        if versionChanged || layoutChanged {
+            renderMetrics()
+        }
+    }
+
+    func updateAvailableCLIVersion(_ latestVersion: String?) {
+        let normalized = AccountService.normalizedCLIVersionNumber(latestVersion)
+        let effective: String?
+        if let normalized, CLIUpdateChecker.isVersion(normalized, newerThan: rawCLIVersion) {
+            effective = normalized
+        } else {
+            effective = nil
+        }
+
+        let wasVisible = shouldShowCLIUpdatePill
+        if effective != availableCLIUpdateVersion {
+            if effective != nil {
+                isCLIUpdateDismissed = false
+            }
+            availableCLIUpdateVersion = effective
+        }
+        let isNowVisible = shouldShowCLIUpdatePill
+        if wasVisible != isNowVisible {
+            rebuildMetricsPillLayout()
+        }
         renderMetrics()
+    }
+
+    private var shouldShowCLIUpdatePill: Bool {
+        displayConfig.showCLIVersion && !isCLIUpdateDismissed && availableCLIUpdateVersion != nil
     }
 
     func updateDisplayConfig(_ config: StatusBarDisplayConfig) {
@@ -371,9 +424,18 @@ final class BottomStatusBarView: NSView {
         metricsContainer.setContentHuggingPriority(.required, for: .horizontal)
         metricsContainer.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        for pill in [cpuPill, memoryPill, tempPill, cliPill] {
+        for pill in [cpuPill, memoryPill, tempPill, cliUpdatePill, cliPill] {
             pill.translatesAutoresizingMaskIntoConstraints = false
             metricsContainer.addSubview(pill)
+        }
+
+        cliUpdatePill.onDismiss = { [weak self] in
+            guard let self else { return }
+            self.isCLIUpdateDismissed = true
+            self.rebuildMetricsPillLayout()
+        }
+        cliUpdatePill.onRecheck = { [weak self] in
+            self?.onRequestCLIUpdateCheck?()
         }
 
         rebuildMetricsPillLayout()
@@ -386,9 +448,10 @@ final class BottomStatusBarView: NSView {
         cpuPill.isHidden = !displayConfig.showCPU
         memoryPill.isHidden = !displayConfig.showMemory
         tempPill.isHidden = !displayConfig.showTemperature
+        cliUpdatePill.isHidden = !shouldShowCLIUpdatePill
         cliPill.isHidden = !displayConfig.showCLIVersion
 
-        let visiblePills: [NSView] = [cpuPill, memoryPill, tempPill, cliPill].filter { !$0.isHidden }
+        let visiblePills: [NSView] = [cpuPill, memoryPill, tempPill, cliUpdatePill, cliPill].filter { !$0.isHidden }
         if visiblePills.isEmpty {
             metricsContainer.isHidden = true
             let collapsedW = metricsContainer.widthAnchor.constraint(equalToConstant: 0)
@@ -474,6 +537,7 @@ final class BottomStatusBarView: NSView {
         cpuPill.applyTypography(digitFont: digitRegularFont, minValueWidth: cpuMinW, theme: currentTheme)
         memoryPill.applyTypography(digitFont: digitRegularFont, minValueWidth: memMinW, theme: currentTheme)
         tempPill.applyTypography(digitFont: digitRegularFont, minValueWidth: tempMinW, theme: currentTheme)
+        cliUpdatePill.applyTypography(digitFont: digitRegularFont, theme: currentTheme)
         cliPill.applyTypography(titleFont: uiRegularFont, digitFont: digitRegularFont, theme: currentTheme)
     }
 
@@ -615,7 +679,21 @@ final class BottomStatusBarView: NSView {
             tempSlotUpdateCount += 1
         }
 
-        // 4. CLI Version Capsule
+        // 4. CLI Update Reminder Capsule (positioned directly before CLI Version Capsule when available)
+        let updateVersionText = availableCLIUpdateVersion ?? ""
+        let updateKey = "\(styleTag)|\(shouldShowCLIUpdatePill)|\(cliValue)|\(updateVersionText)"
+        if updateKey != lastRenderedCLIUpdateKey {
+            lastRenderedCLIUpdateKey = updateKey
+            if shouldShowCLIUpdatePill, let latest = availableCLIUpdateVersion {
+                cliUpdatePill.render(
+                    currentVersion: cliValue,
+                    latestVersion: latest,
+                    theme: currentTheme
+                )
+            }
+        }
+
+        // 5. CLI Version Capsule
         let cliKey = "\(styleTag)|\(cliValue)|\(hasCLIVersion)"
         if cliKey != lastRenderedCLIKey {
             lastRenderedCLIKey = cliKey
@@ -721,6 +799,7 @@ final class BottomStatusBarView: NSView {
         }
         stopClockTimers()
         stopMetricsTimers()
+        cliUpdatePill.cancelPendingFeedbackTimer()
     }
 }
 
@@ -1004,6 +1083,190 @@ private final class StatusTempPillView: NSView {
 
         layer?.backgroundColor = tier.capsuleFill(in: theme)
         layer?.borderColor = tier.capsuleBorder(in: theme)
+    }
+}
+
+private final class StatusCLIUpdatePillView: HoverClickableView {
+    private static let symbolConfig = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .regular)
+    private static let updateIcon = NSImage(systemSymbolName: "arrow.up.circle.fill", accessibilityDescription: "有可用更新")?
+        .withSymbolConfiguration(symbolConfig)
+    private static let copiedIcon = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "已复制")?
+        .withSymbolConfiguration(symbolConfig)
+
+    private let iconView = NSImageView()
+    let valueLabel = NSTextField(labelWithString: "")
+
+    private var currentTheme: AppTheme = ThemeID.claudeCode.theme
+    private var latestVersion: String = ""
+    private var currentVersion: String = "--"
+    private var isShowingCopiedFeedback: Bool = false
+    private var feedbackResetTimer: Timer?
+
+    var onDismiss: (() -> Void)?
+    var onRecheck: (() -> Void)?
+
+    var valueText: String { valueLabel.stringValue }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        layer?.borderWidth = 0.75
+        showsPointingHandCursor = true
+
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.image = Self.updateIcon
+        iconView.imageScaling = .scaleProportionallyDown
+
+        valueLabel.translatesAutoresizingMaskIntoConstraints = false
+        valueLabel.alignment = .center
+        valueLabel.lineBreakMode = .byClipping
+        valueLabel.usesSingleLineMode = true
+        valueLabel.setContentHuggingPriority(.required, for: .horizontal)
+        valueLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        addSubview(iconView)
+        addSubview(valueLabel)
+
+        NSLayoutConstraint.activate([
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 11),
+            iconView.heightAnchor.constraint(equalToConstant: 11),
+
+            valueLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 4),
+            valueLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -7),
+            valueLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+
+        onTap = { [weak self] in
+            self?.copyUpdateCommand()
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        cancelPendingFeedbackTimer()
+    }
+
+    func cancelPendingFeedbackTimer() {
+        feedbackResetTimer?.invalidate()
+        feedbackResetTimer = nil
+        isShowingCopiedFeedback = false
+    }
+
+    func applyTypography(digitFont: NSFont, theme: AppTheme) {
+        currentTheme = theme
+        valueLabel.font = digitFont
+        updateAppearance()
+    }
+
+    func render(currentVersion: String, latestVersion: String, theme: AppTheme) {
+        self.currentVersion = currentVersion
+        self.latestVersion = latestVersion
+        self.currentTheme = theme
+        if !isShowingCopiedFeedback {
+            valueLabel.stringValue = "可更新 v\(latestVersion)"
+        }
+        toolTip = "Antigravity CLI 有可用更新：\(currentVersion) → v\(latestVersion)\n左键复制 agy update · 右键更多选项"
+        updateAppearance()
+    }
+
+    override func hoverStateDidChange() {
+        updateAppearance()
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        let menu = NSMenu()
+
+        let copyItem = NSMenuItem(title: "复制更新命令 (agy update)", action: #selector(handleCopyCommand), keyEquivalent: "")
+        copyItem.target = self
+        menu.addItem(copyItem)
+
+        let changelogItem = NSMenuItem(title: "查看 CLI 更新日志", action: #selector(handleOpenChangelog), keyEquivalent: "")
+        changelogItem.target = self
+        menu.addItem(changelogItem)
+
+        menu.addItem(.separator())
+
+        let recheckItem = NSMenuItem(title: "重新检测更新", action: #selector(handleRecheck), keyEquivalent: "")
+        recheckItem.target = self
+        menu.addItem(recheckItem)
+
+        let dismissItem = NSMenuItem(title: "本次会话隐藏提醒", action: #selector(handleDismiss), keyEquivalent: "")
+        dismissItem.target = self
+        menu.addItem(dismissItem)
+
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+
+    private func updateAppearance() {
+        if isShowingCopiedFeedback {
+            let tint = currentTheme.runningColor
+            iconView.image = Self.copiedIcon ?? Self.updateIcon
+            iconView.contentTintColor = tint
+            valueLabel.textColor = tint
+            layer?.backgroundColor = tint.withAlphaComponent(currentTheme.isDark ? 0.18 : 0.13).cgColor
+            layer?.borderColor = tint.withAlphaComponent(0.50).cgColor
+            return
+        }
+
+        let tint = currentTheme.accentColor
+        iconView.image = Self.updateIcon
+        iconView.contentTintColor = tint
+        valueLabel.textColor = tint
+        let fillAlpha: CGFloat = isHovered
+            ? (currentTheme.isDark ? 0.24 : 0.18)
+            : (currentTheme.isDark ? 0.15 : 0.11)
+        let borderAlpha: CGFloat = isHovered ? 0.68 : 0.45
+        layer?.backgroundColor = tint.withAlphaComponent(fillAlpha).cgColor
+        layer?.borderColor = tint.withAlphaComponent(borderAlpha).cgColor
+    }
+
+    private func copyUpdateCommand() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString("agy update", forType: .string)
+
+        feedbackResetTimer?.invalidate()
+        isShowingCopiedFeedback = true
+        valueLabel.stringValue = "已复制 agy update"
+        updateAppearance()
+
+        let timer = Timer(timeInterval: 1.8, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.feedbackResetTimer = nil
+            self.isShowingCopiedFeedback = false
+            self.valueLabel.stringValue = "可更新 v\(self.latestVersion)"
+            self.updateAppearance()
+        }
+        timer.tolerance = 0.15
+        RunLoop.main.add(timer, forMode: .common)
+        feedbackResetTimer = timer
+    }
+
+    @objc private func handleCopyCommand() {
+        copyUpdateCommand()
+    }
+
+    @objc private func handleOpenChangelog() {
+        guard let url = URL(string: CLIUpdateChecker.changelogURLString) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    @objc private func handleRecheck() {
+        onRecheck?()
+    }
+
+    @objc private func handleDismiss() {
+        onDismiss?()
     }
 }
 

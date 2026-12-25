@@ -1234,7 +1234,7 @@ enum SelfTestRunner {
             return 1
         }
 
-        // 9. Test agy-statusline (Ctx no-bar, embedded hides state but writes files, effort formatting & dedup)
+        // 9. Test agy-statusline (Model · Mode │ CTX% · Cache% │ 5h │ Weekly, no progress bar, IPC writes, effort dedup, settings JSON)
         if let statuslineScript = locateStatuslineScript() {
             let slCacheDir = baseTemp.appendingPathComponent("sl-cache", isDirectory: true)
             let slAgyDir = baseTemp.appendingPathComponent("sl-agy", isDirectory: true)
@@ -1244,10 +1244,24 @@ enum SelfTestRunner {
             let payload1 = """
             {
               "agent_state": "working",
+              "cycle_mode": "auto",
               "conversation_id": "selftest-conv-01",
               "conversation_title": "测试标题",
               "model": { "id": "claude-opus-4-6", "display_name": "Claude Opus 4.6", "effort": "high" },
-              "context_window": { "used_percentage": 31.2, "context_window_size": 200000 },
+              "context_window": {
+                "used_percentage": 31.2,
+                "context_window_size": 200000,
+                "current_usage": {
+                  "input_tokens": 1000,
+                  "cache_read_input_tokens": 9000,
+                  "cache_creation_input_tokens": 0,
+                  "output_tokens": 100
+                }
+              },
+              "quota": {
+                "claude_5h": { "remaining_fraction": 0.75, "reset_in_seconds": 7200 },
+                "claude_weekly": { "remaining_fraction": 0.88, "reset_in_seconds": 345600 }
+              },
               "terminal_width": 160
             }
             """
@@ -1266,8 +1280,10 @@ enum SelfTestRunner {
                   !plain1.contains("░"),
                   !plain1.contains("READY"),
                   !plain1.contains("WORKING"),
-                  plain1.contains("Ctx 31.2%"),
-                  plain1.contains("Claude Opus 4.6 (High)") else {
+                  plain1.contains("Claude Opus 4.6 (High) · auto"),
+                  plain1.contains("CTX 31.2% · 缓存 90.0%"),
+                  plain1.contains("5h 75.0%(2h0m) │ 周余 88.0%(4d0h) │ — tok/s"),
+                  !plain1.contains("5h:") else {
                 fputs("FAIL: embedded statusline output mismatch: '\(plain1)'\n", stderr)
                 return 1
             }
@@ -1277,18 +1293,22 @@ enum SelfTestRunner {
             guard let convData = try? Data(contentsOf: convStateURL),
                   let convJSON = try? JSONSerialization.jsonObject(with: convData) as? [String: Any],
                   (convJSON["agent_state"] as? String) == "working",
+                  (convJSON["cycle_mode"] as? String) == "auto",
+                  abs(((convJSON["cache_hit_pct"] as? NSNumber)?.doubleValue ?? -1) - 90.0) < 0.05,
                   let liveData = try? Data(contentsOf: liveStateURL),
                   let liveJSON = try? JSONSerialization.jsonObject(with: liveData) as? [String: Any],
                   (liveJSON["agent_state"] as? String) == "working",
-                  (liveJSON["model_effort"] as? String) == "High" else {
+                  (liveJSON["model_effort"] as? String) == "High",
+                  (liveJSON["cycle_mode"] as? String) == "auto" else {
                 fputs("FAIL: embedded statusline did not write conv_state / live_state correctly\n", stderr)
                 return 1
             }
 
-            // Dedup: Gemini 4 Neon (High) + effort=high must NOT produce duplicate (High)
+            // Dedup + plan mode: Gemini 4 Neon (High) + effort=high must NOT produce duplicate (High)
             let payloadDedup = """
             {
               "agent_state": "idle",
+              "cycle_mode": "plan",
               "conversation_id": "selftest-conv-02",
               "model": { "id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon (High)", "effort": "high" },
               "context_window": { "used_percentage": 68.5, "context_window_size": 200000 },
@@ -1307,9 +1327,11 @@ enum SelfTestRunner {
             }
             let plainDedup = stripANSI(outDedup)
             let highOccurrences = plainDedup.components(separatedBy: "(High)").count - 1
-            guard plainDedup.contains("Gemini 4 Neon (High)"),
+            guard plainDedup.contains("Gemini 4 Neon (High) · plan"),
+                  plainDedup.contains("CTX 68.5% · 缓存 —"),
+                  plainDedup.contains("5h — │ 周余 — │ — tok/s"),
                   highOccurrences == 1 else {
-                fputs("FAIL: statusline duplicated effort suffix: '\(plainDedup)'\n", stderr)
+                fputs("FAIL: statusline dedup/plan output mismatch: '\(plainDedup)'\n", stderr)
                 return 1
             }
 
@@ -1355,8 +1377,39 @@ enum SelfTestRunner {
                   !plainNoEffort.contains("█"),
                   !plainNoEffort.contains("░"),
                   plainNoEffort.contains("READY"),
+                  plainNoEffort.contains("default"),
                   plainXHigh.contains("Claude Opus 4.6 (XHigh)") else {
                 fputs("FAIL: statusline empty-effort/non-embedded/xhigh mismatch: '\(plainNoEffort)' / '\(plainXHigh)'\n", stderr)
+                return 1
+            }
+
+            // Verify TerminalSessionManager builds valid MYAGY_SETTINGS_JSON with bundled statusLine
+            if let customSettingsStr = TerminalSessionManager.buildAgySettingsJSON(
+                presetMode: "custom",
+                agyColorScheme: "dark",
+                statuslineScriptPath: "/Applications/My Agy/Contents/Resources/agy-statusline"
+            ),
+               let customData = customSettingsStr.data(using: .utf8),
+               let customObj = try? JSONSerialization.jsonObject(with: customData) as? [String: Any],
+               (customObj["altScreenMode"] as? String) == "always",
+               (customObj["colorScheme"] as? String) == "dark",
+               let slObj = customObj["statusLine"] as? [String: Any],
+               (slObj["type"] as? String) == "command",
+               (slObj["command"] as? String) == "'/Applications/My Agy/Contents/Resources/agy-statusline'",
+               (slObj["enabled"] as? Bool) == true,
+               (slObj["stack_with_default"] as? Bool) == false,
+               let defaultSettingsStr = TerminalSessionManager.buildAgySettingsJSON(
+                   presetMode: "default",
+                   agyColorScheme: "dark",
+                   statuslineScriptPath: statuslineScript
+               ),
+               let defaultData = defaultSettingsStr.data(using: .utf8),
+               let defaultObj = try? JSONSerialization.jsonObject(with: defaultData) as? [String: Any],
+               defaultObj["altScreenMode"] == nil,
+               defaultObj["statusLine"] is [String: Any] {
+                // OK
+            } else {
+                fputs("FAIL: TerminalSessionManager.buildAgySettingsJSON statusLine payload invalid\n", stderr)
                 return 1
             }
         } else {
@@ -2616,6 +2669,9 @@ enum SelfTestRunner {
             let convURL = m7CacheDir.appendingPathComponent("conv_state/m7-nano-conv.json")
             let pendingURL = m7CacheDir.appendingPathComponent("pending_map/pending-m7-test.json")
             guard !nanoPlain.contains("步"),
+                  !nanoPlain.contains("5h:"),
+                  nanoPlain.contains("5h 75.0%"),
+                  nanoPlain.contains("tok/s"),
                   let liveData = try? Data(contentsOf: liveURL),
                   let liveObj = try? JSONSerialization.jsonObject(with: liveData) as? [String: Any],
                   (liveObj["tok_s"] as? NSNumber) != nil,
@@ -3073,6 +3129,10 @@ enum SelfTestRunner {
             .appendingPathComponent("bin/agy-statusline").path
         if fm.isExecutableFile(atPath: cwdCandidate) || fm.fileExists(atPath: cwdCandidate) {
             return cwdCandidate
+        }
+        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("agy-statusline").path,
+           fm.fileExists(atPath: bundled) {
+            return bundled
         }
         var cursor = Bundle.main.bundleURL
         for _ in 0..<6 {
@@ -3745,6 +3805,72 @@ enum SelfTestRunner {
               statusBar.metricsPillLayoutValidForTesting,
               !statusBar.isMetricsTimerActiveForTesting else {
             fputs("FAIL: 21e all-hidden status bar must have 0 visible pills and stopped metrics timer\n", stderr)
+            return 1
+        }
+
+        // 21f. CLIUpdateChecker semver/JSON parsing & BottomStatusBarView update pill placement before CLI pill
+        let manifestSample = Data(#"{"version":"1.7.0","url":"https://example.com/cli.tar.gz"}"#.utf8)
+        let catalogSample = Data(#"{"latest":{"cli":{"version":"1.6.10"}}}"#.utf8)
+        guard CLIUpdateChecker.parseManifestVersion(manifestSample) == "1.7.0",
+              CLIUpdateChecker.parseReleasesCatalogVersion(catalogSample) == "1.6.10",
+              CLIUpdateChecker.isVersion("1.6.10", newerThan: "1.6.4"),
+              CLIUpdateChecker.isVersion("1.7.0", newerThan: "1.7.0-beta.1"),
+              CLIUpdateChecker.isVersion("2.0.0", newerThan: "1.99.9"),
+              !CLIUpdateChecker.isVersion("1.6.4", newerThan: "1.6.4"),
+              !CLIUpdateChecker.isVersion("1.5.30", newerThan: "1.6.4") else {
+            fputs("FAIL: 21f CLIUpdateChecker parsing or semver comparison failed\n", stderr)
+            return 1
+        }
+
+        let updateBar = BottomStatusBarView(frame: NSRect(x: 0, y: 0, width: 960, height: 28))
+        updateBar.updateCLIVersion("1.6.4")
+        updateBar.layoutSubtreeIfNeeded()
+        guard !updateBar.cliUpdateStateForTesting.isVisible else {
+            fputs("FAIL: 21f update pill must be hidden before remote check\n", stderr)
+            return 1
+        }
+
+        // Same or older version must NOT trigger reminder
+        updateBar.updateAvailableCLIVersion("1.6.4")
+        updateBar.layoutSubtreeIfNeeded()
+        guard !updateBar.cliUpdateStateForTesting.isVisible else {
+            fputs("FAIL: 21f update pill must stay hidden when remote == local\n", stderr)
+            return 1
+        }
+
+        // Newer version must appear directly before CLI pill with regular font & valid layout
+        updateBar.updateAvailableCLIVersion("1.7.0")
+        updateBar.layoutSubtreeIfNeeded()
+        let updateState = updateBar.cliUpdateStateForTesting
+        guard updateState.isVisible,
+              updateState.text == "可更新 v1.7.0",
+              updateState.isBeforeCLIPill,
+              updateBar.visibleMetricsPillCountForTesting == 5,
+              updateBar.metricsPillLayoutValidForTesting,
+              updateBar.areAllStatusFontsRegularForTesting,
+              updateBar.areMetricsLabelsCenteredForTesting else {
+            fputs("FAIL: 21f CLI update pill rendering/placement check failed: \(updateState)\n", stderr)
+            return 1
+        }
+
+        // Upgrading local CLI to >= remote must auto-clear the update reminder
+        updateBar.updateCLIVersion("1.7.0")
+        updateBar.layoutSubtreeIfNeeded()
+        guard !updateBar.cliUpdateStateForTesting.isVisible,
+              updateBar.visibleMetricsPillCountForTesting == 4,
+              updateBar.metricsPillLayoutValidForTesting else {
+            fputs("FAIL: 21f CLI update pill did not auto-clear after local version caught up\n", stderr)
+            return 1
+        }
+
+        // Re-enable update and verify turning off showCLIVersion hides both pills cleanly
+        updateBar.updateAvailableCLIVersion("1.8.0")
+        updateBar.updateDisplayConfig(StatusBarDisplayConfig(showCPU: true, showMemory: true, showTemperature: true, showCLIVersion: false))
+        updateBar.layoutSubtreeIfNeeded()
+        guard !updateBar.cliUpdateStateForTesting.isVisible,
+              updateBar.visibleMetricsPillCountForTesting == 3,
+              updateBar.metricsPillLayoutValidForTesting else {
+            fputs("FAIL: 21f hiding CLI version must also hide CLI update reminder pill\n", stderr)
             return 1
         }
 

@@ -510,8 +510,12 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
             env.removeValue(forKey: "MYAGY_PREFS_PATH")
         }
 
-        if currentPresetMode != "default" {
-            env["MYAGY_SETTINGS_JSON"] = "{\"altScreenMode\":\"always\",\"colorScheme\":\"\(currentTheme.agyColorScheme)\"}"
+        if let settingsJSON = Self.buildAgySettingsJSON(
+            presetMode: currentPresetMode,
+            agyColorScheme: currentTheme.agyColorScheme,
+            statuslineScriptPath: Self.resolveStatuslineScriptPath()
+        ) {
+            env["MYAGY_SETTINGS_JSON"] = settingsJSON
         } else {
             env.removeValue(forKey: "MYAGY_SETTINGS_JSON")
         }
@@ -529,6 +533,63 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
         }
 
         return env.map { "\($0.key)=\($0.value)" }
+    }
+
+    static func resolveStatuslineScriptPath(
+        resourceURL: URL? = Bundle.main.resourceURL,
+        bundleURL: URL = Bundle.main.bundleURL,
+        currentDirectoryPath: String = FileManager.default.currentDirectoryPath
+    ) -> String? {
+        let fm = FileManager.default
+        if let bundled = resourceURL?.appendingPathComponent("agy-statusline").path,
+           fm.fileExists(atPath: bundled) {
+            return bundled
+        }
+        let cwdCandidate = URL(fileURLWithPath: currentDirectoryPath)
+            .appendingPathComponent("bin/agy-statusline").path
+        if fm.fileExists(atPath: cwdCandidate) {
+            return cwdCandidate
+        }
+        var cursor = bundleURL
+        for _ in 0..<6 {
+            cursor.deleteLastPathComponent()
+            let candidate = cursor.appendingPathComponent("bin/agy-statusline").path
+            if fm.fileExists(atPath: candidate) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    static func shellQuotePath(_ path: String) -> String {
+        "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    static func buildAgySettingsJSON(
+        presetMode: String,
+        agyColorScheme: String,
+        statuslineScriptPath: String?
+    ) -> String? {
+        var settings: [String: Any] = [:]
+        if presetMode != "default" {
+            settings["altScreenMode"] = "always"
+            settings["colorScheme"] = agyColorScheme
+        }
+        if let scriptPath = statuslineScriptPath, !scriptPath.isEmpty {
+            settings["statusLine"] = [
+                "type": "command",
+                "command": shellQuotePath(scriptPath),
+                "enabled": true,
+                "stack_with_default": false,
+                "padding": 0
+            ]
+        }
+        guard !settings.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: settings, options: [.sortedKeys]),
+              let json = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return json
     }
 
     private func buildLaunchScript() -> String {
