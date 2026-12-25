@@ -4653,6 +4653,7 @@ enum SelfTestRunner {
         guard !wsVC.isSplitModeForTesting,
               !wsVC.hasSecondaryPaneAllocatedForTesting,
               !wsVC.isPrimaryFocusAccentVisibleForTesting,
+              !wsVC.isPrimaryFocusBorderVisibleForTesting,
               wsVC.splitToggleTooltipForTesting == "开启左右分屏",
               termA.isHidden,
               termA.superview == nil,
@@ -4661,6 +4662,77 @@ enum SelfTestRunner {
             fputs("FAIL: 24b exit split teardown did not cleanly release secondary pane\n", stderr)
             return 1
         }
+
+        // 24c. Split mode default left focus, red outer focus border overlay, and Tab focus-switch key policy
+        wsVC.setSplitMode(true)
+        guard wsVC.isSplitModeForTesting,
+              wsVC.activePane == .primary,
+              wsVC.isPrimaryFocusBorderVisibleForTesting,
+              !wsVC.isSecondaryFocusBorderVisibleForTesting,
+              wsVC.primaryFocusBorderWidthForTesting >= 2.0 else {
+            fputs("FAIL: 24c split mode default left focus / red outer border check failed\n", stderr)
+            return 1
+        }
+        let toggled1 = wsVC.toggleActivePane()
+        guard toggled1 == .secondary,
+              !wsVC.isPrimaryFocusBorderVisibleForTesting,
+              wsVC.isSecondaryFocusBorderVisibleForTesting else {
+            fputs("FAIL: 24c toggleActivePane primary->secondary did not move focus border\n", stderr)
+            return 1
+        }
+        let toggled2 = wsVC.toggleActivePane()
+        guard toggled2 == .primary,
+              wsVC.isPrimaryFocusBorderVisibleForTesting,
+              !wsVC.isSecondaryFocusBorderVisibleForTesting else {
+            fputs("FAIL: 24c toggleActivePane secondary->primary did not restore focus border\n", stderr)
+            return 1
+        }
+        guard SplitPaneFocusKeyPolicy.shouldToggleSplitPaneFocus(
+                isSplitMode: true,
+                keyCode: SplitPaneFocusKeyPolicy.tabKeyCode,
+                modifierFlags: [],
+                isEditingTextInput: false,
+                hasMarkedText: false
+              ),
+              !SplitPaneFocusKeyPolicy.shouldToggleSplitPaneFocus(
+                isSplitMode: false,
+                keyCode: SplitPaneFocusKeyPolicy.tabKeyCode,
+                modifierFlags: [],
+                isEditingTextInput: false,
+                hasMarkedText: false
+              ),
+              !SplitPaneFocusKeyPolicy.shouldToggleSplitPaneFocus(
+                isSplitMode: true,
+                keyCode: SplitPaneFocusKeyPolicy.tabKeyCode,
+                modifierFlags: [.shift],
+                isEditingTextInput: false,
+                hasMarkedText: false
+              ),
+              !SplitPaneFocusKeyPolicy.shouldToggleSplitPaneFocus(
+                isSplitMode: true,
+                keyCode: SplitPaneFocusKeyPolicy.tabKeyCode,
+                modifierFlags: [.command],
+                isEditingTextInput: false,
+                hasMarkedText: false
+              ),
+              !SplitPaneFocusKeyPolicy.shouldToggleSplitPaneFocus(
+                isSplitMode: true,
+                keyCode: SplitPaneFocusKeyPolicy.tabKeyCode,
+                modifierFlags: [],
+                isEditingTextInput: true,
+                hasMarkedText: false
+              ),
+              !SplitPaneFocusKeyPolicy.shouldToggleSplitPaneFocus(
+                isSplitMode: true,
+                keyCode: SplitPaneFocusKeyPolicy.tabKeyCode,
+                modifierFlags: [],
+                isEditingTextInput: false,
+                hasMarkedText: true
+              ) else {
+            fputs("FAIL: 24c SplitPaneFocusKeyPolicy Tab / Shift+Tab / IME checks failed\n", stderr)
+            return 1
+        }
+        wsVC.setSplitMode(false)
 
         return 0
     }

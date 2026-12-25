@@ -32,6 +32,33 @@ private final class PaneFocusableContainerView: NSView {
     }
 }
 
+/// Transparent top-most border overlay so the split-screen red focus frame sits cleanly
+/// on top of header/terminal child layers without ever intercepting mouse or scroll events.
+private final class PaneFocusBorderOverlayView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 2.0
+        layer?.backgroundColor = nil
+        isHidden = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    func applyBorderColor(_ color: NSColor) {
+        layer?.borderColor = color.cgColor
+    }
+}
+
 /// Reusable pure AppKit controller for a single terminal pane (`.primary` or `.secondary`).
 /// Single-pane mode mounts only `.primary`; split mode lazily creates `.secondary`.
 final class TerminalPaneViewController: NSViewController {
@@ -49,6 +76,7 @@ final class TerminalPaneViewController: NSViewController {
     private var closeSplitButton: WorkspaceHeaderIconButton?
     private let headerBottomLine = NSView()
     private let focusAccentLine = NSView()
+    private let focusBorderOverlay = PaneFocusBorderOverlayView()
 
     private var badgeTrailingToActionsConstraint: NSLayoutConstraint!
     private var badgeTrailingToHeaderConstraint: NSLayoutConstraint!
@@ -137,6 +165,14 @@ final class TerminalPaneViewController: NSViewController {
         !focusAccentLine.isHidden
     }
 
+    var isFocusBorderVisibleForTesting: Bool {
+        !focusBorderOverlay.isHidden
+    }
+
+    var focusBorderWidthForTesting: CGFloat {
+        focusBorderOverlay.layer?.borderWidth ?? 0
+    }
+
     var isQuickLauncherVisibleForTesting: Bool {
         guard let launcher = quickLauncherView else { return false }
         return !launcher.isHidden
@@ -178,6 +214,7 @@ final class TerminalPaneViewController: NSViewController {
         if slot == .secondary {
             setupQuickLauncher()
         }
+        setupFocusBorderOverlay()
         applyTheme(currentTheme)
     }
 
@@ -289,7 +326,9 @@ final class TerminalPaneViewController: NSViewController {
         headerLeadingDivider?.layer?.backgroundColor = theme.borderColor
             .withAlphaComponent(theme.isDark ? 0.85 : 0.72).cgColor
         headerBottomLine.layer?.backgroundColor = theme.borderColor.cgColor
-        focusAccentLine.layer?.backgroundColor = theme.accentColor.cgColor
+        let focusRed = Self.splitFocusBorderColor(for: theme)
+        focusAccentLine.layer?.backgroundColor = focusRed.cgColor
+        focusBorderOverlay.applyBorderColor(focusRed)
         terminalContainer.layer?.backgroundColor = theme.terminalBackground.cgColor
         placeholderView.layer?.backgroundColor = theme.terminalBackground.cgColor
 
@@ -582,8 +621,24 @@ final class TerminalPaneViewController: NSViewController {
         terminalConstraints = terminalConstraints.filter { liveIds.contains($0.key) }
     }
 
+    private static func splitFocusBorderColor(for theme: AppTheme) -> NSColor {
+        if theme.isDark {
+            return NSColor(srgbRed: 0.92, green: 0.30, blue: 0.28, alpha: 0.95)
+        }
+        return NSColor(srgbRed: 0.85, green: 0.22, blue: 0.20, alpha: 0.92)
+    }
+
     private func updateFocusAppearance() {
-        focusAccentLine.isHidden = !(isSplitMode && isFocusedPane)
+        let showFocusFrame = isSplitMode && isFocusedPane
+        focusAccentLine.isHidden = !showFocusFrame
+        focusBorderOverlay.isHidden = !showFocusFrame
+        if showFocusFrame {
+            let focusRed = Self.splitFocusBorderColor(for: currentTheme)
+            focusBorderOverlay.applyBorderColor(focusRed)
+            view.layer?.borderColor = focusRed.cgColor
+        } else {
+            view.layer?.borderColor = currentTheme.borderColor.cgColor
+        }
         if slot == .secondary && currentSession == nil {
             titleLabel.textColor = isFocusedPane
                 ? currentTheme.secondaryText
@@ -593,6 +648,17 @@ final class TerminalPaneViewController: NSViewController {
         } else {
             titleLabel.textColor = currentTheme.primaryText
         }
+    }
+
+    private func setupFocusBorderOverlay() {
+        focusBorderOverlay.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(focusBorderOverlay, positioned: .above, relativeTo: nil)
+        NSLayoutConstraint.activate([
+            focusBorderOverlay.topAnchor.constraint(equalTo: view.topAnchor),
+            focusBorderOverlay.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            focusBorderOverlay.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            focusBorderOverlay.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+        ])
     }
 
     private func updateTodoCapsuleVisibility() {

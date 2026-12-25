@@ -23,6 +23,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
     private var inspectorItem: NSSplitViewItem!
     private var sidebarCollapseObserver: NSKeyValueObservation?
     private var inspectorCollapseObserver: NSKeyValueObservation?
+    private var splitTabKeyMonitor: Any?
 
     private var activeInspectorTab: RightInspectorTab? = nil
     private var isSplitModeEnabled: Bool = false
@@ -153,6 +154,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         windowFrameSaveWorkItem?.cancel()
         sidebarCollapseObserver?.invalidate()
         inspectorCollapseObserver?.invalidate()
+        removeSplitTabKeyMonitor()
         stopPollingTimer()
     }
 
@@ -169,6 +171,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         sidebarCollapseObserver = nil
         inspectorCollapseObserver?.invalidate()
         inspectorCollapseObserver = nil
+        removeSplitTabKeyMonitor()
         stopPollingTimer()
         settingsController.closeSettings()
         filePreviewController?.closePreview()
@@ -425,7 +428,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         )
 
         isSplitModeEnabled = true
-        activePane = .secondary
+        activePane = .primary
+        installSplitTabKeyMonitor()
 
         ensureWindowWidthForSplitMode()
         if !sidebarItem.isCollapsed {
@@ -439,6 +443,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
 
     private func exitSplitMode(keepPane: WorkspacePaneSlot) {
         guard isSplitModeEnabled else { return }
+        removeSplitTabKeyMonitor()
         let keptId: String?
         switch keepPane {
         case .primary:
@@ -462,6 +467,48 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
 
         syncSelectedSessionWithActivePane(notifySidebar: true)
         refreshWorkspace(wakeSelectedIfNeeded: false)
+    }
+
+    private func installSplitTabKeyMonitor() {
+        guard splitTabKeyMonitor == nil else { return }
+        splitTabKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self,
+                  !self.isTerminating,
+                  self.isSplitModeEnabled,
+                  event.window === self.window else {
+                return event
+            }
+            let responder = self.window?.firstResponder
+            let isEditingText = (responder is NSTextView) || (responder is NSTextField)
+            let hasMarkedText = (responder as? NSTextInputClient)?.hasMarkedText() ?? false
+            guard SplitPaneFocusKeyPolicy.shouldToggleSplitPaneFocus(
+                isSplitMode: self.isSplitModeEnabled,
+                keyCode: event.keyCode,
+                modifierFlags: event.modifierFlags,
+                isEditingTextInput: isEditingText,
+                hasMarkedText: hasMarkedText
+            ) else {
+                return event
+            }
+            self.toggleSplitPaneFocus()
+            return nil
+        }
+    }
+
+    private func removeSplitTabKeyMonitor() {
+        if let monitor = splitTabKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            splitTabKeyMonitor = nil
+        }
+    }
+
+    private func toggleSplitPaneFocus() {
+        guard isSplitModeEnabled else { return }
+        let nextSlot = activePane.opposite
+        workspaceDidFocusPane(nextSlot)
+        if !workspaceController.focusTerminal(for: nextSlot) {
+            window?.makeFirstResponder(nil)
+        }
     }
 
     private func swapSplitPanes() {

@@ -3,6 +3,34 @@ import AppKit
 enum WorkspacePaneSlot: Int, Equatable {
     case primary = 0
     case secondary = 1
+
+    var opposite: WorkspacePaneSlot {
+        self == .primary ? .secondary : .primary
+    }
+}
+
+enum SplitPaneFocusKeyPolicy {
+    static let tabKeyCode: UInt16 = 48
+
+    /// Intercepts plain `Tab` (without Shift/Cmd/Ctrl/Option) in split mode to switch pane focus,
+    /// while leaving `Shift+Tab` (agy auto/plan mode toggle), single-pane Tab autocomplete,
+    /// text-field editing, and active IME composition untouched.
+    static func shouldToggleSplitPaneFocus(
+        isSplitMode: Bool,
+        keyCode: UInt16,
+        modifierFlags: NSEvent.ModifierFlags,
+        isEditingTextInput: Bool,
+        hasMarkedText: Bool
+    ) -> Bool {
+        guard isSplitMode,
+              keyCode == tabKeyCode,
+              !isEditingTextInput,
+              !hasMarkedText else {
+            return false
+        }
+        let blockingModifiers: NSEvent.ModifierFlags = [.shift, .command, .control, .option]
+        return modifierFlags.intersection(blockingModifiers).isEmpty
+    }
 }
 
 struct SplitQuickPickCandidate: Equatable {

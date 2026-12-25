@@ -371,6 +371,18 @@ final class TerminalWorkspaceViewController: NSViewController, NSSplitViewDelega
         secondaryPane?.isFocusAccentLineVisibleForTesting ?? false
     }
 
+    var isPrimaryFocusBorderVisibleForTesting: Bool {
+        primaryPane.isFocusBorderVisibleForTesting
+    }
+
+    var isSecondaryFocusBorderVisibleForTesting: Bool {
+        secondaryPane?.isFocusBorderVisibleForTesting ?? false
+    }
+
+    var primaryFocusBorderWidthForTesting: CGFloat {
+        primaryPane.focusBorderWidthForTesting
+    }
+
     var isSecondaryQuickLauncherVisibleForTesting: Bool {
         secondaryPane?.isQuickLauncherVisibleForTesting ?? false
     }
@@ -485,6 +497,14 @@ final class TerminalWorkspaceViewController: NSViewController, NSSplitViewDelega
         activePane = resolved
         primaryPane.setSplitAppearance(isSplit: isSplitMode, isFocused: resolved == .primary)
         secondaryPane?.setSplitAppearance(isSplit: true, isFocused: resolved == .secondary)
+    }
+
+    @discardableResult
+    func toggleActivePane() -> WorkspacePaneSlot {
+        guard isSplitMode else { return .primary }
+        let next = activePane.opposite
+        setActivePane(next)
+        return next
     }
 
     func setMaxTerminalContentWidth(_ maxWidth: CGFloat?) {
