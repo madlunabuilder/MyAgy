@@ -5,6 +5,7 @@ enum SidebarMenuAction {
     case openWorkspaceInFinder(String)
     case toggleWorkspacePin(String)
     case toggleWorkspacePrivacy(String)
+    case hibernateWorkspace(String)
     case renameWorkspace(String)
     case archiveWorkspace(String)
     case removeWorkspace(String)
@@ -39,6 +40,7 @@ enum SidebarContextMenuBuilder {
         _ menu: NSMenu,
         group: WorkspaceGroup,
         privacyState: PrivacyState,
+        canHibernate: Bool = false,
         target: AnyObject,
         selector: Selector
     ) {
@@ -53,6 +55,7 @@ enum SidebarContextMenuBuilder {
         addItem(menu, title: group.isPinned ? "取消置顶" : "置顶", action: .toggleWorkspacePin(group.path), enabled: true, target: target, selector: selector)
         let isWorkspacePrivate = privacyState.isWorkspaceExplicitlyPrivate(group.path)
         addItem(menu, title: isWorkspacePrivate ? "取消隐私模式" : "隐私模式", action: .toggleWorkspacePrivacy(group.path), enabled: true, target: target, selector: selector)
+        addItem(menu, title: "休眠", action: .hibernateWorkspace(group.path), enabled: canHibernate, target: target, selector: selector)
         addItem(menu, title: "更改名称…", action: .renameWorkspace(group.path), enabled: exists && !isProtected, target: target, selector: selector)
         addItem(menu, title: "归档文件夹", action: .archiveWorkspace(group.path), enabled: true, target: target, selector: selector)
 
@@ -219,6 +222,38 @@ enum SidebarContextMenuBuilder {
             selector: selector
         )
         return sub
+    }
+
+    static func canHibernateWorkspace(
+        _ group: WorkspaceGroup,
+        activityProvider: (String) -> SessionActivity
+    ) -> Bool {
+        group.sessions.contains { session in
+            switch activityProvider(session.id) {
+            case .generating, .waiting, .ready, .exited:
+                return true
+            case .hibernated:
+                return false
+            }
+        }
+    }
+
+    static func hibernatableWorkspaceSessionIds(
+        in sessions: [SessionItem],
+        workspacePath: String,
+        runtimeStateProvider: (String) -> SessionRuntimeState
+    ) -> [String] {
+        guard let normalized = AgyDataService.normalizeWorkspacePath(workspacePath) else {
+            return []
+        }
+        return sessions.compactMap { session in
+            guard !session.isArchived,
+                  session.workspacePath == normalized,
+                  runtimeStateProvider(session.id) != .hibernated else {
+                return nil
+            }
+            return session.id
+        }
     }
 
     @discardableResult

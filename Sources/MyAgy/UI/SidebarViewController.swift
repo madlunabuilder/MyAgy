@@ -6,6 +6,7 @@ protocol SidebarViewControllerDelegate: AnyObject {
     func sidebarDidRequestAddWorkspace()
     func sidebarDidRequestRemoveWorkspace(_ path: String)
     func sidebarDidRequestRenameWorkspace(_ path: String)
+    func sidebarDidRequestHibernateWorkspace(_ path: String)
     func sidebarDidRequestArchiveWorkspace(_ path: String)
     func sidebarDidRequestDeleteWorkspace(_ path: String)
     func sidebarDidRequestOpenWorkspaceInFinder(_ path: String)
@@ -1231,8 +1232,12 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
             let row = pinnedOutlineView.clickedRow
             guard row >= 0, let item = pinnedOutlineView.item(atRow: row) else { return }
             if let groupNode = item as? WorkspaceOutlineItem {
+                let canHibernate = SidebarContextMenuBuilder.canHibernateWorkspace(
+                    groupNode.group, activityProvider: activityProvider
+                )
                 SidebarContextMenuBuilder.buildWorkspaceMenu(
-                    menu, group: groupNode.group, privacyState: privacyState, target: self, selector: actionSel
+                    menu, group: groupNode.group, privacyState: privacyState,
+                    canHibernate: canHibernate, target: self, selector: actionSel
                 )
             } else if let sessionNode = item as? SessionOutlineItem {
                 SidebarContextMenuBuilder.buildSessionMenu(
@@ -1249,8 +1254,12 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
             let row = outlineView.clickedRow
             guard row >= 0, let item = outlineView.item(atRow: row) else { return }
             if let groupNode = item as? WorkspaceOutlineItem {
+                let canHibernate = SidebarContextMenuBuilder.canHibernateWorkspace(
+                    groupNode.group, activityProvider: activityProvider
+                )
                 SidebarContextMenuBuilder.buildWorkspaceMenu(
-                    menu, group: groupNode.group, privacyState: privacyState, target: self, selector: actionSel
+                    menu, group: groupNode.group, privacyState: privacyState,
+                    canHibernate: canHibernate, target: self, selector: actionSel
                 )
             } else if let sessionNode = item as? SessionOutlineItem {
                 SidebarContextMenuBuilder.buildSessionMenu(
@@ -1299,6 +1308,8 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
             delegate?.sidebarDidRequestToggleWorkspacePin(path)
         case .toggleWorkspacePrivacy(let path):
             delegate?.sidebarDidToggleWorkspacePrivacy(path)
+        case .hibernateWorkspace(let path):
+            delegate?.sidebarDidRequestHibernateWorkspace(path)
         case .renameWorkspace(let path):
             delegate?.sidebarDidRequestRenameWorkspace(path)
         case .archiveWorkspace(let path):

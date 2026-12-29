@@ -821,6 +821,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         hibernateSession(id: id)
     }
 
+    func sidebarDidRequestHibernateWorkspace(_ path: String) {
+        hibernateWorkspace(path: path)
+    }
+
     func sidebarDidRequestRestartSession(_ id: String) {
         let resolvedId = sessionStore.resolveLatestSessionId(id)
         restartSession(id: resolvedId)
@@ -2175,6 +2179,34 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
             sessionStore.removePendingSession(id: id)
         }
         refreshWorkspace(wakeSelectedIfNeeded: false)
+    }
+
+    private func hibernateWorkspace(path: String) {
+        let targetIds = SidebarContextMenuBuilder.hibernatableWorkspaceSessionIds(
+            in: sessionStore.allSessions,
+            workspacePath: path,
+            runtimeStateProvider: { [weak self] id in
+                self?.terminalManager.runtimeState(for: id) ?? .hibernated
+            }
+        )
+        guard !targetIds.isEmpty else { return }
+
+        var pendingIdsToRemove: [String] = []
+        isSuppressingStateChangeWorkspaceRefresh = true
+        for id in targetIds {
+            explicitlyHibernatedIds.insert(id)
+            terminalManager.hibernateSession(id: id)
+            if id.hasPrefix("pending-") {
+                pendingIdsToRemove.append(id)
+            }
+        }
+        isSuppressingStateChangeWorkspaceRefresh = false
+
+        for pid in pendingIdsToRemove {
+            explicitlyHibernatedIds.remove(pid)
+            sessionStore.removePendingSession(id: pid)
+        }
+        refreshAllUI(wakeSelectedIfNeeded: false)
     }
 
     private func wakeSession(id: String, in preferredSlot: WorkspacePaneSlot? = nil) {

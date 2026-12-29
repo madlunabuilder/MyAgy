@@ -2040,6 +2040,7 @@ enum SelfTestRunner {
         func sidebarDidRequestAddWorkspace() {}
         func sidebarDidRequestRemoveWorkspace(_ path: String) {}
         func sidebarDidRequestRenameWorkspace(_ path: String) {}
+        func sidebarDidRequestHibernateWorkspace(_ path: String) {}
         func sidebarDidRequestArchiveWorkspace(_ path: String) {}
         func sidebarDidRequestDeleteWorkspace(_ path: String) {}
         func sidebarDidRequestOpenWorkspaceInFinder(_ path: String) {}
@@ -4983,20 +4984,64 @@ enum SelfTestRunner {
             return 1
         }
 
-        // Context menu shows 置顶 for unpinned workspace and 取消置顶 for pinned workspace
+        // Context menu shows 置顶 / 取消置顶 and 休眠 with proper enable state
         let menuUnpinned = NSMenu()
         SidebarContextMenuBuilder.buildWorkspaceMenu(
             menuUnpinned, group: unpinnedWs, privacyState: PrivacyState(),
-            target: sidebar, selector: #selector(NSObject.description)
+            canHibernate: false, target: sidebar, selector: #selector(NSObject.description)
         )
         let menuPinned = NSMenu()
         SidebarContextMenuBuilder.buildWorkspaceMenu(
             menuPinned, group: pinnedWs, privacyState: PrivacyState(),
-            target: sidebar, selector: #selector(NSObject.description)
+            canHibernate: true, target: sidebar, selector: #selector(NSObject.description)
         )
+        let hibernateDisabledItem = menuUnpinned.items.first(where: { $0.title == "休眠" })
+        let hibernateEnabledItem = menuPinned.items.first(where: { $0.title == "休眠" })
+        let hibernateActionMatches: Bool
+        if let box = hibernateEnabledItem?.representedObject as? SidebarMenuActionBox,
+           case .hibernateWorkspace(let actionPath) = box.action {
+            hibernateActionMatches = (actionPath == pinnedWs.path)
+        } else {
+            hibernateActionMatches = false
+        }
         guard menuUnpinned.items.contains(where: { $0.title == "置顶" }),
-              menuPinned.items.contains(where: { $0.title == "取消置顶" }) else {
-            fputs("FAIL: 26b workspace context menu missing 置顶 / 取消置顶 items\n", stderr)
+              menuPinned.items.contains(where: { $0.title == "取消置顶" }),
+              hibernateDisabledItem != nil,
+              hibernateDisabledItem?.isEnabled == false,
+              hibernateEnabledItem != nil,
+              hibernateEnabledItem?.isEnabled == true,
+              hibernateActionMatches else {
+            fputs("FAIL: 26b workspace context menu missing 置顶 / 取消置顶 / 休眠 items or enable state mismatch\n", stderr)
+            return 1
+        }
+
+        // Workspace hibernate targeting: selects only non-archived, non-hibernated sessions in target workspace
+        let hibWs = AgyDataService.normalizeWorkspacePath(pinnedWs.path) ?? pinnedWs.path
+        let otherWs = AgyDataService.normalizeWorkspacePath(unpinnedWs.path) ?? unpinnedWs.path
+        let wsSessions: [SessionItem] = [
+            SessionItem(id: "ws-run-1", agyConversationId: "ws-run-1", title: "Run 1", workspacePath: hibWs, originalWorkspacePath: hibWs, isWorkspaceOverridden: false, isPinned: true, stepCount: 1, lastModifiedAt: now, relativeTimeText: "刚刚", isArchived: false),
+            SessionItem(id: "ws-exit-2", agyConversationId: "ws-exit-2", title: "Exit 2", workspacePath: hibWs, originalWorkspacePath: hibWs, isWorkspaceOverridden: false, isPinned: false, stepCount: 1, lastModifiedAt: now, relativeTimeText: "刚刚", isArchived: false),
+            SessionItem(id: "ws-hib-3", agyConversationId: "ws-hib-3", title: "Hib 3", workspacePath: hibWs, originalWorkspacePath: hibWs, isWorkspaceOverridden: false, isPinned: false, stepCount: 1, lastModifiedAt: now, relativeTimeText: "刚刚", isArchived: false),
+            SessionItem(id: "ws-arc-4", agyConversationId: "ws-arc-4", title: "Arc 4", workspacePath: hibWs, originalWorkspacePath: hibWs, isWorkspaceOverridden: false, isPinned: false, stepCount: 1, lastModifiedAt: now, relativeTimeText: "刚刚", isArchived: true),
+            SessionItem(id: "other-run-5", agyConversationId: "other-run-5", title: "Other 5", workspacePath: otherWs, originalWorkspacePath: otherWs, isWorkspaceOverridden: false, isPinned: false, stepCount: 1, lastModifiedAt: now, relativeTimeText: "刚刚", isArchived: false),
+        ]
+        let wsHibTargets = SidebarContextMenuBuilder.hibernatableWorkspaceSessionIds(
+            in: wsSessions,
+            workspacePath: hibWs,
+            runtimeStateProvider: { id in
+                switch id {
+                case "ws-run-1", "ws-arc-4", "other-run-5": return .running
+                case "ws-exit-2": return .exited(1)
+                default: return .hibernated
+                }
+            }
+        )
+        let hibGroupActive = WorkspaceGroup(path: hibWs, name: "hib-ws", displayPath: hibWs, sessions: [wsSessions[0], wsSessions[2]], isPinned: true)
+        let hibGroupIdle = WorkspaceGroup(path: hibWs, name: "hib-ws", displayPath: hibWs, sessions: [wsSessions[2]], isPinned: true)
+        guard wsHibTargets == ["ws-run-1", "ws-exit-2"],
+              SidebarContextMenuBuilder.canHibernateWorkspace(hibGroupActive, activityProvider: { $0 == "ws-run-1" ? .ready : .hibernated }),
+              !SidebarContextMenuBuilder.canHibernateWorkspace(hibGroupIdle, activityProvider: { _ in .hibernated }) else {
+            fputs("FAIL: 26b workspace hibernate session filtering mismatch: targets=\(wsHibTargets)\n", stderr)
             return 1
         }
 
