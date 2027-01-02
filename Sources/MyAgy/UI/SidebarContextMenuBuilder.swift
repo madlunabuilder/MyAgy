@@ -17,6 +17,17 @@ enum SidebarMenuAction {
     case deleteArchiveFolder(String)
     case newArchiveFolder(assigningSessionId: String?)
 
+    case newCloudSession(projectName: String?, newProject: Bool)
+    case openCloudAgentView
+    case addCloudProject
+    case toggleCloudProjectPrivacy(String)
+    case hibernateCloudProject(String)
+    case renameCloudProject(String)
+    case removeCloudProject(String)
+    case copyCloudConversationId(String)
+    case bindCloudConversationId(String)
+    case removeCloudSession(String)
+
     case renameSession(String)
     case togglePin(String)
     case toggleSessionPrivacy(String)
@@ -95,6 +106,86 @@ enum SidebarContextMenuBuilder {
         addItem(menu, title: "新建文件夹…", action: .newArchiveFolder(assigningSessionId: nil), enabled: true, target: target, selector: selector)
     }
 
+    static func buildCloudBackgroundMenu(
+        _ menu: NSMenu,
+        target: AnyObject,
+        selector: Selector
+    ) {
+        menu.autoenablesItems = false
+        addItem(menu, title: "新建云端会话", action: .newCloudSession(projectName: nil, newProject: false), enabled: true, target: target, selector: selector)
+        addItem(menu, title: "新建云端项目…", action: .addCloudProject, enabled: true, target: target, selector: selector)
+        addItem(menu, title: "使用 --new-project 新建云端会话", action: .newCloudSession(projectName: nil, newProject: true), enabled: true, target: target, selector: selector)
+        menu.addItem(NSMenuItem.separator())
+        addItem(menu, title: "打开云端总览 (Agent View)", action: .openCloudAgentView, enabled: true, target: target, selector: selector)
+    }
+
+    static func buildCloudProjectMenu(
+        _ menu: NSMenu,
+        group: CloudProjectGroup,
+        privacyState: PrivacyState,
+        canHibernate: Bool = false,
+        target: AnyObject,
+        selector: Selector
+    ) {
+        menu.autoenablesItems = false
+        addItem(
+            menu,
+            title: "在此项目新建云端会话",
+            action: .newCloudSession(projectName: group.projectName, newProject: false),
+            enabled: true,
+            target: target,
+            selector: selector
+        )
+        if group.isDefaultProject {
+            addItem(
+                menu,
+                title: "使用 --new-project 新建云端会话",
+                action: .newCloudSession(projectName: nil, newProject: true),
+                enabled: true,
+                target: target,
+                selector: selector
+            )
+        }
+        menu.addItem(NSMenuItem.separator())
+
+        let isPrivate = privacyState.isCloudProjectExplicitlyPrivate(group.key)
+        addItem(
+            menu,
+            title: isPrivate ? "取消隐私模式" : "隐私模式",
+            action: .toggleCloudProjectPrivacy(group.key),
+            enabled: true,
+            target: target,
+            selector: selector
+        )
+        addItem(
+            menu,
+            title: "休眠",
+            action: .hibernateCloudProject(group.key),
+            enabled: canHibernate,
+            target: target,
+            selector: selector
+        )
+        if let projectName = group.projectName {
+            addItem(
+                menu,
+                title: "重命名项目…",
+                action: .renameCloudProject(projectName),
+                enabled: true,
+                target: target,
+                selector: selector
+            )
+        }
+        menu.addItem(NSMenuItem.separator())
+        addItem(
+            menu,
+            title: group.isDefaultProject ? "清空默认项目记录…" : "移除云端项目…",
+            action: .removeCloudProject(group.key),
+            enabled: true,
+            target: target,
+            selector: selector
+        )
+    }
+
     static func buildSessionMenu(
         _ menu: NSMenu,
         session: SessionItem,
@@ -106,11 +197,65 @@ enum SidebarContextMenuBuilder {
     ) {
         menu.autoenablesItems = false
 
+        if session.isCloud {
+            if session.cloudLaunchMode == .agentView {
+                let canHibernate: Bool
+                switch activity {
+                case .generating, .waiting, .ready, .exited:
+                    canHibernate = true
+                case .hibernated:
+                    canHibernate = false
+                }
+                addItem(menu, title: "休眠", action: .hibernateSession(session.id), enabled: canHibernate, target: target, selector: selector)
+                addItem(menu, title: "重新启动", action: .restartSession(session.id), enabled: true, target: target, selector: selector)
+                menu.addItem(NSMenuItem.separator())
+                addItem(menu, title: "关闭云端总览", action: .removeCloudSession(session.id), enabled: true, target: target, selector: selector)
+                return
+            }
+
+            addItem(menu, title: "重命名…", action: .renameSession(session.id), enabled: true, target: target, selector: selector)
+            addItem(menu, title: session.isPinned ? "取消置顶" : "置顶", action: .togglePin(session.id), enabled: true, target: target, selector: selector)
+
+            if let inheritedReason = privacyState.sessionInheritedPrivacyReason(session), inheritedReason == .cloudProject {
+                let disabledItem = menu.addItem(withTitle: "所属云端项目已启用隐私模式", action: nil, keyEquivalent: "")
+                disabledItem.isEnabled = false
+            } else {
+                let isPrivate = privacyState.isSessionExplicitlyPrivate(session.id)
+                addItem(menu, title: isPrivate ? "取消隐私模式" : "隐私模式", action: .toggleSessionPrivacy(session.id), enabled: true, target: target, selector: selector)
+            }
+
+            let canHibernate: Bool
+            switch activity {
+            case .generating, .waiting, .ready, .exited:
+                canHibernate = true
+            case .hibernated:
+                canHibernate = false
+            }
+            addItem(menu, title: "休眠", action: .hibernateSession(session.id), enabled: canHibernate, target: target, selector: selector)
+            addItem(menu, title: "重新启动", action: .restartSession(session.id), enabled: true, target: target, selector: selector)
+
+            menu.addItem(NSMenuItem.separator())
+            let hasCid = (session.agyConversationId?.isEmpty == false)
+            addItem(menu, title: "复制云端会话 ID", action: .copyCloudConversationId(session.id), enabled: hasCid, target: target, selector: selector)
+            addItem(menu, title: hasCid ? "修改绑定的会话 ID…" : "绑定云端会话 ID…", action: .bindCloudConversationId(session.id), enabled: true, target: target, selector: selector)
+            menu.addItem(NSMenuItem.separator())
+            addItem(menu, title: "从列表移除…", action: .removeCloudSession(session.id), enabled: true, target: target, selector: selector)
+            return
+        }
+
         addItem(menu, title: "重命名…", action: .renameSession(session.id), enabled: true, target: target, selector: selector)
         addItem(menu, title: session.isPinned ? "取消置顶" : "置顶", action: .togglePin(session.id), enabled: true, target: target, selector: selector)
 
         if let inheritedReason = privacyState.sessionInheritedPrivacyReason(session) {
-            let reasonTitle = (inheritedReason == .workspace) ? "所属工作区已启用隐私模式" : "所属文件夹已启用隐私模式"
+            let reasonTitle: String
+            switch inheritedReason {
+            case .workspace:
+                reasonTitle = "所属工作区已启用隐私模式"
+            case .archiveFolder:
+                reasonTitle = "所属文件夹已启用隐私模式"
+            case .cloudProject:
+                reasonTitle = "所属云端项目已启用隐私模式"
+            }
             let disabledItem = menu.addItem(withTitle: reasonTitle, action: nil, keyEquivalent: "")
             disabledItem.isEnabled = false
         } else {
@@ -249,6 +394,36 @@ enum SidebarContextMenuBuilder {
         return sessions.compactMap { session in
             guard !session.isArchived,
                   session.workspacePath == normalized,
+                  runtimeStateProvider(session.id) != .hibernated else {
+                return nil
+            }
+            return session.id
+        }
+    }
+
+    static func canHibernateCloudProject(
+        _ group: CloudProjectGroup,
+        activityProvider: (String) -> SessionActivity
+    ) -> Bool {
+        group.sessions.contains { session in
+            switch activityProvider(session.id) {
+            case .generating, .waiting, .ready, .exited:
+                return true
+            case .hibernated:
+                return false
+            }
+        }
+    }
+
+    static func hibernatableCloudProjectSessionIds(
+        in sessions: [SessionItem],
+        projectKey: String,
+        runtimeStateProvider: (String) -> SessionRuntimeState
+    ) -> [String] {
+        sessions.compactMap { session in
+            guard session.isCloud,
+                  session.cloudLaunchMode != .agentView,
+                  session.cloudProjectKey == projectKey,
                   runtimeStateProvider(session.id) != .hibernated else {
                 return nil
             }

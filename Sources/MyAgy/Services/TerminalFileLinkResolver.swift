@@ -63,6 +63,22 @@ enum TerminalFileLinkResolver {
     }
 
     @discardableResult
+    static func openWithDefaultApp(
+        _ target: TerminalFileLinkTarget,
+        fileManager: FileManager = .default,
+        urlOpener: (URL) -> Bool = { NSWorkspace.shared.open($0) },
+        finderRevealer: (TerminalFileLinkTarget, FileManager) -> Bool = { revealInFinder($0, fileManager: $1) }
+    ) -> Bool {
+        if fileManager.fileExists(atPath: target.fileURL.path) {
+            if urlOpener(target.fileURL) {
+                return true
+            }
+            return finderRevealer(target, fileManager)
+        }
+        return finderRevealer(target, fileManager)
+    }
+
+    @discardableResult
     static func revealInFinder(_ target: TerminalFileLinkTarget, fileManager: FileManager = .default) -> Bool {
         var isDir: ObjCBool = false
         if fileManager.fileExists(atPath: target.fileURL.path, isDirectory: &isDir) {

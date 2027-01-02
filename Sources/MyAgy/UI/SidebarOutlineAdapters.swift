@@ -800,3 +800,229 @@ final class PinnedOutlineAdapter: NSObject, NSOutlineViewDataSource, NSOutlineVi
         )
     }
 }
+
+// MARK: - Cloud Outline Adapter (Cloud Agent View + Remote Projects & Cloud Sessions)
+
+final class CloudOutlineAdapter: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
+    private static let rowViewId = NSUserInterfaceItemIdentifier("ThemedSidebarRowView")
+    private static let projectCellId = NSUserInterfaceItemIdentifier("CloudProjectGroupCell")
+    private static let sessionCellId = NSUserInterfaceItemIdentifier("CloudSessionCell")
+
+    private(set) var rootNodes: [NSObject] = []
+    private(set) var projectNodes: [CloudProjectOutlineItem] = []
+    private var agentViewNode: SessionOutlineItem?
+    private var projectNodeCache: [String: CloudProjectOutlineItem] = [:]
+    private var sessionNodeCache: [String: SessionOutlineItem] = [:]
+
+    var isProgrammaticSelection: Bool = false
+    var isRestoringExpansion: Bool = false
+    var currentTheme: AppTheme = ThemeID.claudeCode.theme
+    var privacyState: PrivacyState = PrivacyState()
+    var animationsSuspended: Bool = false
+    var activityProvider: (String) -> SessionActivity = { _ in .hibernated }
+
+    var onAddSessionInCloudProject: ((String?) -> Void)?
+    var onUserSelectSession: ((String) -> Void)?
+    var onRowClickedSession: ((String) -> Void)?
+    var onRowDoubleClickedSession: ((String) -> Void)?
+    var onToggleProjectHeader: ((CloudProjectOutlineItem) -> Void)?
+    var onProjectExpansionChanged: ((String, Bool) -> Void)?
+
+    var isEmpty: Bool { rootNodes.isEmpty }
+
+    var totalCloudSessionCount: Int {
+        projectNodes.reduce(0) { $0 + $1.group.sessions.count }
+    }
+
+    func nodeForProject(key: String) -> CloudProjectOutlineItem? {
+        projectNodeCache[key]
+    }
+
+    func nodeForSession(id: String) -> SessionOutlineItem? {
+        if let av = agentViewNode, av.session.id == id {
+            return av
+        }
+        return sessionNodeCache[id]
+    }
+
+    func rebuildNodes(projects: [CloudProjectGroup], agentViewSession: SessionItem?) {
+        var nextRoots: [NSObject] = []
+        var nextProjects: [CloudProjectOutlineItem] = []
+        var activeProjectKeys: Set<String> = []
+        var activeSessionIds: Set<String> = []
+
+        if let av = agentViewSession {
+            let node = agentViewNode ?? SessionOutlineItem(session: av)
+            node.session = av
+            node.sourceTag = "总览"
+            node.isSourcePrivate = false
+            agentViewNode = node
+            nextRoots.append(node)
+        } else {
+            agentViewNode = nil
+        }
+
+        for group in projects {
+            activeProjectKeys.insert(group.key)
+            let node = projectNodeCache[group.key] ?? CloudProjectOutlineItem(group: group)
+            node.group = group
+            node.childNodes = group.sessions.map { session in
+                activeSessionIds.insert(session.id)
+                let child = sessionNodeCache[session.id] ?? SessionOutlineItem(session: session)
+                child.session = session
+                child.sourceTag = nil
+                child.isSourcePrivate = false
+                sessionNodeCache[session.id] = child
+                return child
+            }
+            projectNodeCache[group.key] = node
+            nextProjects.append(node)
+            nextRoots.append(node)
+        }
+
+        for key in projectNodeCache.keys where !activeProjectKeys.contains(key) {
+            projectNodeCache.removeValue(forKey: key)
+        }
+        for key in sessionNodeCache.keys where !activeSessionIds.contains(key) {
+            sessionNodeCache.removeValue(forKey: key)
+        }
+
+        projectNodes = nextProjects
+        rootNodes = nextRoots
+    }
+
+    func refreshVisibleCells(in outlineView: NSOutlineView, now: Date) {
+        outlineView.enumerateAvailableRowViews { [weak self] rowView, row in
+            guard let self, let item = outlineView.item(atRow: row),
+                  let cellView = rowView.view(atColumn: 0) else { return }
+            if let groupNode = item as? CloudProjectOutlineItem,
+               let groupCell = cellView as? CloudProjectGroupCellView {
+                let isPrivate = self.privacyState.isCloudProjectPrivate(groupNode.group.key)
+                groupCell.configure(group: groupNode.group, theme: self.currentTheme, isPrivate: isPrivate) { [weak self] projectName in
+                    self?.onAddSessionInCloudProject?(projectName)
+                }
+            } else if let sessionNode = item as? SessionOutlineItem,
+                      let sessionCell = cellView as? SessionItemCellView {
+                self.configureSessionCell(sessionCell, node: sessionNode, now: now)
+            }
+        }
+    }
+
+    @objc func handleRowClick(_ sender: NSOutlineView) {
+        let row = sender.clickedRow
+        guard row >= 0, let item = sender.item(atRow: row) else { return }
+        if let event = NSApp.currentEvent {
+            let pt = sender.convert(event.locationInWindow, from: nil)
+            if sender.frameOfOutlineCell(atRow: row).contains(pt) {
+                return
+            }
+        }
+        if let groupNode = item as? CloudProjectOutlineItem {
+            onToggleProjectHeader?(groupNode)
+        } else if let sessionNode = item as? SessionOutlineItem {
+            onRowClickedSession?(sessionNode.session.id)
+        }
+    }
+
+    @objc func handleRowDoubleClick(_ sender: NSOutlineView) {
+        let row = sender.clickedRow
+        guard row >= 0, let sessionNode = sender.item(atRow: row) as? SessionOutlineItem else { return }
+        if let event = NSApp.currentEvent {
+            let pt = sender.convert(event.locationInWindow, from: nil)
+            if sender.frameOfOutlineCell(atRow: row).contains(pt) {
+                return
+            }
+        }
+        onRowDoubleClickedSession?(sessionNode.session.id)
+    }
+
+    // MARK: - NSOutlineViewDataSource & Delegate
+
+    func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
+        if item == nil { return rootNodes.count }
+        if let groupNode = item as? CloudProjectOutlineItem { return groupNode.childNodes.count }
+        return 0
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
+        if item == nil { return rootNodes[index] }
+        if let groupNode = item as? CloudProjectOutlineItem { return groupNode.childNodes[index] }
+        fatalError("Unexpected cloud outline parent")
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
+        item is CloudProjectOutlineItem
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
+        let base: CGFloat = (item is CloudProjectOutlineItem) ? 28.0 : 30.0
+        return (base * AppFonts.scale).rounded()
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool {
+        item is SessionOutlineItem
+    }
+
+    func outlineViewItemDidExpand(_ notification: Notification) {
+        guard !isRestoringExpansion,
+              let groupNode = notification.userInfo?["NSObject"] as? CloudProjectOutlineItem else { return }
+        onProjectExpansionChanged?(groupNode.group.key, true)
+    }
+
+    func outlineViewItemDidCollapse(_ notification: Notification) {
+        guard !isRestoringExpansion,
+              let groupNode = notification.userInfo?["NSObject"] as? CloudProjectOutlineItem else { return }
+        onProjectExpansionChanged?(groupNode.group.key, false)
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {
+        let rowView = outlineView.dequeueOrCreateCell(identifier: Self.rowViewId) { ThemedSidebarRowView() }
+        rowView.applyTheme(currentTheme)
+        return rowView
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
+        if let groupNode = item as? CloudProjectOutlineItem {
+            let cell = outlineView.dequeueOrCreateCell(identifier: Self.projectCellId) { CloudProjectGroupCellView() }
+            let isPrivate = privacyState.isCloudProjectPrivate(groupNode.group.key)
+            cell.configure(group: groupNode.group, theme: currentTheme, isPrivate: isPrivate) { [weak self] projectName in
+                self?.onAddSessionInCloudProject?(projectName)
+            }
+            return cell
+        }
+        if let sessionNode = item as? SessionOutlineItem {
+            let cell = outlineView.dequeueOrCreateCell(identifier: Self.sessionCellId) { SessionItemCellView() }
+            configureSessionCell(cell, node: sessionNode, now: Date())
+            return cell
+        }
+        return nil
+    }
+
+    func outlineViewSelectionDidChange(_ notification: Notification) {
+        guard !isProgrammaticSelection,
+              let outlineView = notification.object as? NSOutlineView else { return }
+        let row = outlineView.selectedRow
+        guard row >= 0, let sessionNode = outlineView.item(atRow: row) as? SessionOutlineItem else { return }
+        onUserSelectSession?(sessionNode.session.id)
+    }
+
+    private func configureSessionCell(_ cell: SessionItemCellView, node: SessionOutlineItem, now: Date) {
+        let activity = activityProvider(node.session.id)
+        let isPrivate = privacyState.isSessionPrivate(node.session)
+        let resolvedSource: String?
+        if let rawSource = node.sourceTag {
+            resolvedSource = (isPrivate || node.isSourcePrivate) ? SessionStore.privacyMask : rawSource
+        } else {
+            resolvedSource = nil
+        }
+        cell.configure(
+            session: node.session,
+            activity: activity,
+            theme: currentTheme,
+            isPrivate: isPrivate,
+            sourceTag: resolvedSource,
+            animationsSuspended: animationsSuspended,
+            now: now
+        )
+    }
+}

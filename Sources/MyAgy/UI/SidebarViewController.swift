@@ -36,6 +36,19 @@ protocol SidebarViewControllerDelegate: AnyObject {
     func sidebarDidToggleArchiveFolderPrivacy(_ folderId: String)
     func sidebarDidToggleSessionPrivacy(_ id: String)
     func sidebarDidDismissSearch()
+
+    func sidebarDidRequestNewCloudSession(projectName: String?, newProject: Bool)
+    func sidebarDidRequestOpenCloudAgentView()
+    func sidebarDidRequestAddCloudProject()
+    func sidebarDidRequestRenameCloudProject(_ projectName: String)
+    func sidebarDidRequestRemoveCloudProject(_ projectKey: String)
+    func sidebarDidRequestHibernateCloudProject(_ projectKey: String)
+    func sidebarDidToggleCloudProjectPrivacy(_ projectKey: String)
+    func sidebarDidRequestCopyCloudConversationId(_ sessionId: String)
+    func sidebarDidRequestBindCloudConversationId(_ sessionId: String)
+    func sidebarDidRequestRemoveCloudSession(_ sessionId: String)
+    func sidebarDidChangeCollapsedCloudProjects(_ keys: Set<String>)
+    func sidebarDidChangeCloudCardCollapsed(_ collapsed: Bool)
 }
 
 final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextFieldDelegate {
@@ -44,9 +57,10 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     private static let headerIconConfig = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
     private static let searchDebounceDelay: TimeInterval = 0.06
 
-    // Four framed sections
+    // Five framed sections
     private let actionsCard = FramedCardView()
     private let pinnedCard = FramedCardView()
+    private let cloudCard = FramedCardView()
     private let workspacesCard = FramedCardView()
     private let archiveCard = FramedCardView()
 
@@ -62,6 +76,22 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     private var pinnedCardHeightConstraint: NSLayoutConstraint?
     private var pinnedScrollBottomConstraint: NSLayoutConstraint?
     private var isPinnedCardCollapsed: Bool = false
+
+    // Section 1.75: Cloud Sessions (Remote Agents grouped by Cloud Project)
+    private let cloudHeaderLabel = NSTextField(labelWithString: "云端会话")
+    private let cloudCountLabel = NSTextField(labelWithString: "")
+    private let cloudAgentViewButton = SidebarHeaderIconButton(frame: .zero)
+    private let addCloudProjectButton = SidebarHeaderIconButton(frame: .zero)
+    private let newCloudSessionButton = SidebarHeaderIconButton(frame: .zero)
+    private let cloudCollapseButton = SidebarHeaderIconButton(frame: .zero)
+    private let cloudDivider = NSView()
+    private let cloudScrollView = NSScrollView()
+    private let cloudOutlineView = NSOutlineView()
+    private let cloudEmptyLabel = NSTextField(labelWithString: "点 + 新建云端会话，或点 🌐 打开云端总览")
+    private let cloudContextMenu = NSMenu()
+    private var cloudCardHeightConstraint: NSLayoutConstraint?
+    private var cloudScrollBottomConstraint: NSLayoutConstraint?
+    private var isCloudCardCollapsed: Bool = false
 
     // Section 1: Account + Inspector nav buttons
     private let accountRowView = NSView()
@@ -124,6 +154,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
 
     // Dedicated adapters & collapsible card controllers
     private let pinnedAdapter = PinnedOutlineAdapter()
+    private let cloudAdapter = CloudOutlineAdapter()
     private let workspaceAdapter = WorkspaceOutlineAdapter()
     private let archiveAdapter = ArchiveOutlineAdapter()
     private let archiveCardController = SidebarCollapsibleCardController(initialCollapsed: true)
@@ -134,6 +165,8 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     private var isSettingsWindowOpen: Bool = false
     private var workspaceGroups: [WorkspaceGroup] = []
     private var defaultSessions: [SessionItem] = []
+    private var cloudProjectGroups: [CloudProjectGroup] = []
+    private var cloudAgentViewSession: SessionItem? = nil
     private var archiveFolderGroups: [ArchiveFolderGroup] = []
     private var unfiledArchivedSessions: [SessionItem] = []
     private var selectedSessionId: String?
@@ -146,6 +179,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
 
     private var collapsedWorkspacePaths: Set<String> = []
     private var collapsedArchiveFolderIds: Set<String> = []
+    private var collapsedCloudProjectKeys: Set<String> = []
 
     private var activeFilter: SidebarSessionFilter = .all
     private var isSearchExpanded: Bool = false
@@ -153,6 +187,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     private var searchDebounceWorkItem: DispatchWorkItem?
 
     private var lastPinnedStructureKey: [String] = []
+    private var lastCloudStructureKey: [String] = []
     private var lastWorkspaceStructureKey: [String] = []
     private var lastArchiveStructureKey: [String] = []
     private var lastBadgeSignature: String = ""
@@ -186,6 +221,13 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     var pinnedOutlineViewForTesting: NSOutlineView { pinnedOutlineView }
     var pinnedCardHeightForTesting: CGFloat { pinnedCardHeightConstraint?.constant ?? 0 }
     var isPinnedCardCollapsedForTesting: Bool { isPinnedCardCollapsed }
+    var cloudOutlineViewForTesting: NSOutlineView { cloudOutlineView }
+    var cloudCardHeightForTesting: CGFloat { cloudCardHeightConstraint?.constant ?? 0 }
+    var isCloudCardCollapsedForTesting: Bool { isCloudCardCollapsed }
+    var collapsedCloudProjectKeysForTesting: Set<String> { collapsedCloudProjectKeys }
+    var cloudCardFrameForTesting: NSRect { cloudCard.frame }
+    var pinnedCardFrameForTesting: NSRect { pinnedCard.frame }
+    var workspacesCardFrameForTesting: NSRect { workspacesCard.frame }
     var isEditingAccountNameForTesting: Bool { isEditingAccountName }
     var displayedAccountNameForTesting: String { accountNameLabel.stringValue }
     var accountAvatarTooltipForTesting: String? { accountAvatarView.toolTip }
@@ -224,6 +266,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     override func viewDidLayout() {
         super.viewDidLayout()
         updatePinnedCardHeight()
+        updateCloudCardHeight()
     }
 
     // MARK: - Public Updates
@@ -233,6 +276,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         guard animationsSuspended != suspended else { return }
         animationsSuspended = suspended
         pinnedAdapter.animationsSuspended = suspended
+        cloudAdapter.animationsSuspended = suspended
         workspaceAdapter.animationsSuspended = suspended
         archiveAdapter.animationsSuspended = suspended
 
@@ -242,6 +286,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
             }
         }
         if !isPinnedCardCollapsed && !pinnedAdapter.isEmpty { applyToTable(pinnedOutlineView) }
+        if !isCloudCardCollapsed && !cloudAdapter.isEmpty { applyToTable(cloudOutlineView) }
         applyToTable(outlineView)
         if !archiveCardController.isCollapsed { applyToTable(archiveOutlineView) }
     }
@@ -249,6 +294,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     func applyTheme(_ theme: AppTheme) {
         currentTheme = theme
         pinnedAdapter.currentTheme = theme
+        cloudAdapter.currentTheme = theme
         workspaceAdapter.currentTheme = theme
         archiveAdapter.currentTheme = theme
 
@@ -257,6 +303,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
 
         actionsCard.applyTheme(theme)
         pinnedCard.applyTheme(theme)
+        cloudCard.applyTheme(theme)
         workspacesCard.applyTheme(theme)
         archiveCard.applyTheme(theme)
 
@@ -281,6 +328,16 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         pinnedCollapseButton.applyTheme(theme)
         pinnedDivider.layer?.backgroundColor = theme.borderColor.cgColor
 
+        cloudHeaderLabel.textColor = theme.primaryText
+        cloudCountLabel.textColor = theme.secondaryText
+        cloudAgentViewButton.isHighlightedAccent = (selectedSessionId == CloudSessionRecord.agentViewSessionId)
+        cloudAgentViewButton.applyTheme(theme)
+        addCloudProjectButton.applyTheme(theme)
+        newCloudSessionButton.applyTheme(theme)
+        cloudCollapseButton.applyTheme(theme)
+        cloudDivider.layer?.backgroundColor = theme.borderColor.cgColor
+        cloudEmptyLabel.textColor = theme.secondaryText.withAlphaComponent(0.78)
+
         workspacesHeaderLabel.textColor = theme.primaryText
         searchWorkspacesButton.applyTheme(theme)
         refreshWorkspacesButton.applyTheme(theme)
@@ -299,6 +356,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         archiveEmptyLabel.textColor = theme.secondaryText
 
         reloadPinnedOutlinePreservingExpansion()
+        reloadCloudOutlinePreservingExpansion()
         reloadOutlinePreservingExpansion()
 
         if archiveCardController.isCollapsed {
@@ -310,6 +368,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         }
 
         updateRowViewsTheme(pinnedOutlineView, theme: theme)
+        updateRowViewsTheme(cloudOutlineView, theme: theme)
         updateRowViewsTheme(outlineView, theme: theme)
         updateRowViewsTheme(archiveOutlineView, theme: theme)
         lastBadgeSignature = ""
@@ -355,6 +414,8 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         defaultSessions: [SessionItem],
         archiveFolders: [ArchiveFolderGroup],
         unfiledArchivedSessions: [SessionItem],
+        cloudProjects: [CloudProjectGroup] = [],
+        cloudAgentViewSession: SessionItem? = nil,
         selectedSessionId: String?,
         privacyState: PrivacyState,
         activityProvider: @escaping (String) -> SessionActivity
@@ -363,6 +424,8 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         let privacyChanged = (self.privacyState != privacyState)
         self.workspaceGroups = workspaceGroups
         self.defaultSessions = defaultSessions
+        self.cloudProjectGroups = cloudProjects
+        self.cloudAgentViewSession = cloudAgentViewSession
         self.archiveFolderGroups = archiveFolders
         self.unfiledArchivedSessions = unfiledArchivedSessions
         self.selectedSessionId = selectedSessionId
@@ -378,6 +441,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         let nextArchiveKey = archiveStructureKey(archiveFolders, unfiled: unfiledArchivedSessions)
 
         applyPinnedListUpdate()
+        applyCloudListUpdate()
         applyWorkspaceListUpdate(preserveSelection: false)
 
         // Archive Card (never mutates archiveAdapter.rootNodes while collapsed)
@@ -416,6 +480,9 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         if !isPinnedCardCollapsed && !pinnedAdapter.isEmpty {
             pinnedAdapter.refreshVisibleCells(in: pinnedOutlineView, now: now)
         }
+        if !isCloudCardCollapsed && !cloudAdapter.isEmpty {
+            cloudAdapter.refreshVisibleCells(in: cloudOutlineView, now: now)
+        }
         if activeFilter == .generating || activeFilter == .active {
             applyWorkspaceListUpdate(preserveSelection: true)
         } else {
@@ -430,12 +497,20 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         collapsedWorkspaces: Set<String>,
         collapsedArchiveFolders: Set<String>,
         archiveCardCollapsed: Bool,
-        pinnedCardCollapsed: Bool = false
+        pinnedCardCollapsed: Bool = false,
+        collapsedCloudProjects: Set<String> = [],
+        cloudCardCollapsed: Bool = false
     ) {
         self.collapsedWorkspacePaths = collapsedWorkspaces
         self.collapsedArchiveFolderIds = collapsedArchiveFolders
+        self.collapsedCloudProjectKeys = collapsedCloudProjects
         setPinnedCollapsed(pinnedCardCollapsed, notify: false)
+        setCloudCollapsed(cloudCardCollapsed, notify: false)
         setArchiveCollapsed(archiveCardCollapsed, notify: false)
+    }
+
+    func setCloudCollapsedForTesting(_ collapsed: Bool) {
+        setCloudCollapsed(collapsed, notify: false)
     }
 
     func revealWorkspace(_ path: String) {
@@ -599,6 +674,35 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
             }
         }
 
+        cloudAdapter.onAddSessionInCloudProject = { [weak self] projectName in
+            self?.delegate?.sidebarDidRequestNewCloudSession(projectName: projectName, newProject: false)
+        }
+        cloudAdapter.onUserSelectSession = { [weak self] id in
+            self?.commitUserSessionSelection(id)
+        }
+        cloudAdapter.onRowClickedSession = { [weak self] id in
+            self?.handleSessionRowClick(id)
+        }
+        cloudAdapter.onRowDoubleClickedSession = { [weak self] id in
+            self?.handleSessionRowDoubleClick(id)
+        }
+        cloudAdapter.onToggleProjectHeader = { [weak self] groupNode in
+            self?.toggleCloudProjectGroupExpansion(groupNode)
+        }
+        cloudAdapter.onProjectExpansionChanged = { [weak self] key, expanded in
+            guard let self else { return }
+            let changed = expanded
+                ? (self.collapsedCloudProjectKeys.remove(key) != nil)
+                : self.collapsedCloudProjectKeys.insert(key).inserted
+            if changed {
+                self.delegate?.sidebarDidChangeCollapsedCloudProjects(self.collapsedCloudProjectKeys)
+            }
+            self.updateCloudCardHeight()
+            if expanded {
+                self.syncSelection(scrollToVisible: false)
+            }
+        }
+
         workspaceAdapter.onAddSessionInWorkspace = { [weak self] path in
             self?.delegate?.sidebarDidRequestNewSession(workspacePath: path)
         }
@@ -663,6 +767,11 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         pinnedAdapter.activityProvider = activityProvider
         pinnedAdapter.animationsSuspended = animationsSuspended
 
+        cloudAdapter.currentTheme = currentTheme
+        cloudAdapter.privacyState = privacyState
+        cloudAdapter.activityProvider = activityProvider
+        cloudAdapter.animationsSuspended = animationsSuspended
+
         workspaceAdapter.currentTheme = currentTheme
         workspaceAdapter.privacyState = privacyState
         workspaceAdapter.activityProvider = activityProvider
@@ -710,6 +819,24 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         pinnedAdapter.isRestoringExpansion = false
         delegate?.sidebarDidChangeCollapsedWorkspaces(collapsedWorkspacePaths)
         updatePinnedCardHeight()
+        if expanding {
+            syncSelection(scrollToVisible: false)
+        }
+    }
+
+    private func toggleCloudProjectGroupExpansion(_ groupNode: CloudProjectOutlineItem) {
+        let expanding = !cloudOutlineView.isItemExpanded(groupNode)
+        cloudAdapter.isRestoringExpansion = true
+        if expanding {
+            collapsedCloudProjectKeys.remove(groupNode.group.key)
+            cloudOutlineView.expandItem(groupNode)
+        } else {
+            collapsedCloudProjectKeys.insert(groupNode.group.key)
+            cloudOutlineView.collapseItem(groupNode)
+        }
+        cloudAdapter.isRestoringExpansion = false
+        delegate?.sidebarDidChangeCollapsedCloudProjects(collapsedCloudProjectKeys)
+        updateCloudCardHeight()
         if expanding {
             syncSelection(scrollToVisible: false)
         }
@@ -775,6 +902,18 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
                 )
             )
         }
+        for group in cloudProjectGroups {
+            let isCloudProjPrivate = privacyState.isCloudProjectPrivate(group.key)
+            for session in group.sessions where session.isPinned && !session.isArchived {
+                entries.append(
+                    PinnedSessionEntry(
+                        session: session,
+                        rawSourceLabel: "☁️ \(group.name)",
+                        isSourcePrivate: isCloudProjPrivate
+                    )
+                )
+            }
+        }
         entries.sort { lhs, rhs in
             if lhs.session.lastModifiedAt != rhs.session.lastModifiedAt {
                 return lhs.session.lastModifiedAt > rhs.session.lastModifiedAt
@@ -814,6 +953,33 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         updatePinnedCardChromeAndHeight()
     }
 
+    private func cloudStructureKey(projects: [CloudProjectGroup], agentView: SessionItem?) -> [String] {
+        var keys: [String] = []
+        keys.reserveCapacity(projects.count * 3 + 2)
+        if let av = agentView {
+            keys.append("AV:\(av.id)")
+        }
+        for g in projects {
+            keys.append("CP:\(g.key):\(g.name)")
+            for s in g.sessions {
+                keys.append("CS:\(s.id):\(s.agyConversationId ?? "")")
+            }
+        }
+        return keys
+    }
+
+    private func applyCloudListUpdate() {
+        let nextKey = cloudStructureKey(projects: cloudProjectGroups, agentView: cloudAgentViewSession)
+        cloudAdapter.rebuildNodes(projects: cloudProjectGroups, agentViewSession: cloudAgentViewSession)
+        if nextKey != lastCloudStructureKey {
+            lastCloudStructureKey = nextKey
+            reloadCloudOutlinePreservingExpansion()
+        } else if !isCloudCardCollapsed && !cloudAdapter.isEmpty {
+            cloudAdapter.refreshVisibleCells(in: cloudOutlineView, now: Date())
+        }
+        updateCloudCardChromeAndHeight()
+    }
+
     private func applyWorkspaceListUpdate(preserveSelection: Bool) {
         let nextWorkspaceKey: [String]
         if isFlatMode {
@@ -822,6 +988,7 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
                 defaultSessions: defaultSessions,
                 archiveFolders: archiveFolderGroups,
                 unfiledArchivedSessions: unfiledArchivedSessions,
+                cloudProjectGroups: cloudProjectGroups,
                 filter: activeFilter,
                 searchQuery: searchQuery,
                 privacyState: privacyState,
@@ -887,13 +1054,17 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
 
     private func syncSelection(scrollToVisible: Bool = false) {
         pinnedAdapter.isProgrammaticSelection = true
+        cloudAdapter.isProgrammaticSelection = true
         workspaceAdapter.isProgrammaticSelection = true
         archiveAdapter.isProgrammaticSelection = true
         defer {
             pinnedAdapter.isProgrammaticSelection = false
+            cloudAdapter.isProgrammaticSelection = false
             workspaceAdapter.isProgrammaticSelection = false
             archiveAdapter.isProgrammaticSelection = false
         }
+
+        cloudAgentViewButton.isHighlightedAccent = (selectedSessionId == CloudSessionRecord.agentViewSessionId)
 
         if !isPinnedCardCollapsed,
            !pinnedAdapter.isEmpty,
@@ -905,12 +1076,30 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
                     pinnedOutlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
                 }
                 if scrollToVisible { pinnedOutlineView.scrollRowToVisible(row) }
+                if cloudOutlineView.selectedRow >= 0 { cloudOutlineView.deselectAll(nil) }
                 if outlineView.selectedRow >= 0 { outlineView.deselectAll(nil) }
                 if archiveOutlineView.selectedRow >= 0 { archiveOutlineView.deselectAll(nil) }
                 return
             }
         }
         if pinnedOutlineView.selectedRow >= 0 { pinnedOutlineView.deselectAll(nil) }
+
+        if !isCloudCardCollapsed,
+           !cloudAdapter.isEmpty,
+           let selectedSessionId,
+           let node = cloudAdapter.nodeForSession(id: selectedSessionId) {
+            let row = cloudOutlineView.row(forItem: node)
+            if row >= 0 {
+                if cloudOutlineView.selectedRow != row {
+                    cloudOutlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                }
+                if scrollToVisible { cloudOutlineView.scrollRowToVisible(row) }
+                if outlineView.selectedRow >= 0 { outlineView.deselectAll(nil) }
+                if archiveOutlineView.selectedRow >= 0 { archiveOutlineView.deselectAll(nil) }
+                return
+            }
+        }
+        if cloudOutlineView.selectedRow >= 0 { cloudOutlineView.deselectAll(nil) }
 
         if let selectedSessionId, let node = workspaceAdapter.nodeForSession(id: selectedSessionId) {
             let row = outlineView.row(forItem: node)
@@ -948,6 +1137,16 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
             pinnedOutlineView.expandItem(node)
         }
         updatePinnedCardHeight()
+    }
+
+    private func reloadCloudOutlinePreservingExpansion() {
+        cloudAdapter.isRestoringExpansion = true
+        defer { cloudAdapter.isRestoringExpansion = false }
+        cloudOutlineView.reloadData()
+        for node in cloudAdapter.projectNodes where !collapsedCloudProjectKeys.contains(node.group.key) {
+            cloudOutlineView.expandItem(node)
+        }
+        updateCloudCardHeight()
     }
 
     private func reloadOutlinePreservingExpansion() {
@@ -1038,6 +1237,69 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         }
     }
 
+    private func setCloudCollapsed(_ collapsed: Bool, notify: Bool = true) {
+        isCloudCardCollapsed = collapsed
+        if notify {
+            delegate?.sidebarDidChangeCloudCardCollapsed(collapsed)
+        }
+        updateCloudCardChromeAndHeight()
+        if !collapsed && !cloudAdapter.isEmpty {
+            cloudAdapter.refreshVisibleCells(in: cloudOutlineView, now: Date())
+            syncSelection(scrollToVisible: false)
+        }
+    }
+
+    private func updateCloudCardChromeAndHeight() {
+        let count = cloudAdapter.totalCloudSessionCount
+        cloudCountLabel.isHidden = (count == 0)
+        if count > 0 {
+            let text = "(\(count))"
+            if cloudCountLabel.stringValue != text {
+                cloudCountLabel.stringValue = text
+            }
+        }
+
+        let showBody = !isCloudCardCollapsed
+        let hasItems = !cloudAdapter.isEmpty
+        cloudDivider.isHidden = !showBody
+        cloudScrollView.isHidden = !showBody
+        cloudScrollBottomConstraint?.isActive = showBody
+        cloudEmptyLabel.isHidden = !showBody || hasItems
+
+        let symbolName = isCloudCardCollapsed ? "chevron.right" : "chevron.down"
+        let tip = isCloudCardCollapsed ? "展开云端会话区域" : "收起云端会话区域"
+        cloudCollapseButton.image = makeHeaderSymbol(symbolName, accessibilityDescription: tip)
+        cloudCollapseButton.toolTip = tip
+        cloudAgentViewButton.isHighlightedAccent = (selectedSessionId == CloudSessionRecord.agentViewSessionId)
+
+        updateCloudCardHeight()
+    }
+
+    private func updateCloudCardHeight() {
+        guard let heightConstraint = cloudCardHeightConstraint else { return }
+        let targetHeight: CGFloat
+        if isCloudCardCollapsed {
+            targetHeight = 31.0
+        } else if cloudAdapter.isEmpty {
+            targetHeight = 58.0
+        } else {
+            let rowCount = cloudOutlineView.numberOfRows
+            var rowsHeight: CGFloat = 0
+            for row in 0..<rowCount {
+                let item = cloudOutlineView.item(atRow: row)
+                let baseH: CGFloat = (item is CloudProjectOutlineItem) ? 28.0 : 30.0
+                rowsHeight += (baseH * AppFonts.scale).rounded() + 2.0
+            }
+            let rawContent: CGFloat = 31.0 + 1.0 + 3.0 + rowsHeight + 4.0
+            let sidebarH: CGFloat = view.bounds.height > 200 ? view.bounds.height : 700
+            let maxExpanded: CGFloat = min(220.0, max(96.0, floor(sidebarH * 0.28)))
+            targetHeight = max(64.0, min(maxExpanded, ceil(rawContent)))
+        }
+        if abs(heightConstraint.constant - targetHeight) > 0.5 {
+            heightConstraint.constant = targetHeight
+        }
+    }
+
     private func setArchiveCollapsed(_ collapsed: Bool, notify: Bool = true) {
         archiveCardController.setCollapsed(
             collapsed,
@@ -1104,6 +1366,9 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         pinnedHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
         pinnedCountLabel.font = AppFonts.uiMonoDigit(11, weight: .regular)
         pinnedEmptyHintLabel.font = AppFonts.ui(10.5, weight: .regular)
+        cloudHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
+        cloudCountLabel.font = AppFonts.uiMonoDigit(11, weight: .regular)
+        cloudEmptyLabel.font = AppFonts.ui(10.5, weight: .regular)
         workspacesHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
         searchTextField.font = AppFonts.ui(11, weight: .regular)
         filterStatusLabel.font = AppFonts.ui(11, weight: .regular)
@@ -1250,6 +1515,32 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
                     selector: actionSel
                 )
             }
+        } else if menu === cloudContextMenu {
+            let row = cloudOutlineView.clickedRow
+            if row < 0 {
+                SidebarContextMenuBuilder.buildCloudBackgroundMenu(menu, target: self, selector: actionSel)
+                return
+            }
+            guard let item = cloudOutlineView.item(atRow: row) else { return }
+            if let groupNode = item as? CloudProjectOutlineItem {
+                let canHibernate = SidebarContextMenuBuilder.canHibernateCloudProject(
+                    groupNode.group, activityProvider: activityProvider
+                )
+                SidebarContextMenuBuilder.buildCloudProjectMenu(
+                    menu, group: groupNode.group, privacyState: privacyState,
+                    canHibernate: canHibernate, target: self, selector: actionSel
+                )
+            } else if let sessionNode = item as? SessionOutlineItem {
+                SidebarContextMenuBuilder.buildSessionMenu(
+                    menu,
+                    session: sessionNode.session,
+                    activity: activityProvider(sessionNode.session.id),
+                    archiveFolderGroups: archiveFolderGroups,
+                    privacyState: privacyState,
+                    target: self,
+                    selector: actionSel
+                )
+            }
         } else if menu === outlineContextMenu {
             let row = outlineView.clickedRow
             guard row >= 0, let item = outlineView.item(atRow: row) else { return }
@@ -1328,6 +1619,26 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
             delegate?.sidebarDidRequestDeleteArchiveFolder(folderId)
         case .newArchiveFolder(let sessionId):
             delegate?.sidebarDidRequestCreateArchiveFolder(assigningSessionId: sessionId)
+        case .newCloudSession(let projectName, let newProject):
+            delegate?.sidebarDidRequestNewCloudSession(projectName: projectName, newProject: newProject)
+        case .openCloudAgentView:
+            delegate?.sidebarDidRequestOpenCloudAgentView()
+        case .addCloudProject:
+            delegate?.sidebarDidRequestAddCloudProject()
+        case .toggleCloudProjectPrivacy(let key):
+            delegate?.sidebarDidToggleCloudProjectPrivacy(key)
+        case .hibernateCloudProject(let key):
+            delegate?.sidebarDidRequestHibernateCloudProject(key)
+        case .renameCloudProject(let name):
+            delegate?.sidebarDidRequestRenameCloudProject(name)
+        case .removeCloudProject(let key):
+            delegate?.sidebarDidRequestRemoveCloudProject(key)
+        case .copyCloudConversationId(let id):
+            delegate?.sidebarDidRequestCopyCloudConversationId(id)
+        case .bindCloudConversationId(let id):
+            delegate?.sidebarDidRequestBindCloudConversationId(id)
+        case .removeCloudSession(let id):
+            delegate?.sidebarDidRequestRemoveCloudSession(id)
         case .renameSession(let id):
             delegate?.sidebarDidRequestRenameSession(id)
         case .togglePin(let id):
@@ -1488,6 +1799,18 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
         guard !pinnedAdapter.isEmpty else { return }
         setPinnedCollapsed(!isPinnedCardCollapsed)
     }
+    @objc private func handleToggleCloudCollapse() {
+        setCloudCollapsed(!isCloudCardCollapsed)
+    }
+    @objc private func handleOpenCloudAgentView() {
+        delegate?.sidebarDidRequestOpenCloudAgentView()
+    }
+    @objc private func handleAddCloudProject() {
+        delegate?.sidebarDidRequestAddCloudProject()
+    }
+    @objc private func handleNewCloudSession() {
+        delegate?.sidebarDidRequestNewCloudSession(projectName: nil, newProject: false)
+    }
     @objc private func handleToggleArchiveCollapse() { setArchiveCollapsed(!archiveCardController.isCollapsed) }
     @objc private func handleNewArchiveFolder() { delegate?.sidebarDidRequestCreateArchiveFolder(assigningSessionId: nil) }
 
@@ -1552,17 +1875,23 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
     private func setupLayout() {
         setupActionsCard()
         setupPinnedCard()
+        setupCloudCard()
         setupWorkspacesCard()
         setupArchiveCard()
 
         view.addSubview(actionsCard)
         view.addSubview(pinnedCard)
+        view.addSubview(cloudCard)
         view.addSubview(workspacesCard)
         view.addSubview(archiveCard)
 
         let pinnedHeightC = pinnedCard.heightAnchor.constraint(equalToConstant: 31)
         pinnedHeightC.priority = NSLayoutConstraint.Priority(999)
         pinnedCardHeightConstraint = pinnedHeightC
+
+        let cloudHeightC = cloudCard.heightAnchor.constraint(equalToConstant: 58)
+        cloudHeightC.priority = NSLayoutConstraint.Priority(999)
+        cloudCardHeightConstraint = cloudHeightC
 
         let archiveCollapsedC = archiveCard.heightAnchor.constraint(equalToConstant: 31)
         let archiveMinH = archiveCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 80)
@@ -1591,7 +1920,12 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
             pinnedCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
             pinnedHeightC,
 
-            workspacesCard.topAnchor.constraint(equalTo: pinnedCard.bottomAnchor, constant: 10),
+            cloudCard.topAnchor.constraint(equalTo: pinnedCard.bottomAnchor, constant: 10),
+            cloudCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
+            cloudCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
+            cloudHeightC,
+
+            workspacesCard.topAnchor.constraint(equalTo: cloudCard.bottomAnchor, constant: 10),
             workspacesCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
             workspacesCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
             workspacesCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 110),
@@ -1604,6 +1938,113 @@ final class SidebarViewController: NSViewController, NSMenuDelegate, NSTextField
 
         setArchiveCollapsed(archiveCardController.isCollapsed, notify: false)
         updatePinnedCardChromeAndHeight()
+        updateCloudCardChromeAndHeight()
+    }
+
+    private func setupCloudCard() {
+        cloudHeaderLabel.translatesAutoresizingMaskIntoConstraints = false
+        cloudHeaderLabel.font = AppFonts.ui(12, weight: .semibold)
+        cloudHeaderLabel.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(handleToggleCloudCollapse)))
+
+        cloudCountLabel.translatesAutoresizingMaskIntoConstraints = false
+        cloudCountLabel.font = AppFonts.uiMonoDigit(11, weight: .regular)
+        cloudCountLabel.isHidden = true
+
+        configureHeaderIconButton(
+            cloudAgentViewButton,
+            symbol: "globe",
+            tooltip: "打开云端总览 (agy agentview --remote-agent)",
+            action: #selector(handleOpenCloudAgentView)
+        )
+        configureHeaderIconButton(
+            addCloudProjectButton,
+            symbol: "folder.badge.plus",
+            tooltip: "新建/添加云端项目 (--project)",
+            action: #selector(handleAddCloudProject)
+        )
+        configureHeaderIconButton(
+            newCloudSessionButton,
+            symbol: "plus",
+            tooltip: "新建云端会话 (agy --remote-agent)",
+            action: #selector(handleNewCloudSession)
+        )
+        configureHeaderIconButton(
+            cloudCollapseButton,
+            symbol: "chevron.down",
+            tooltip: "收起云端会话区域",
+            action: #selector(handleToggleCloudCollapse)
+        )
+
+        cloudDivider.translatesAutoresizingMaskIntoConstraints = false
+        cloudDivider.wantsLayer = true
+
+        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("CloudOutlineCol"))
+        col.resizingMask = .autoresizingMask
+        cloudOutlineView.addTableColumn(col)
+        cloudOutlineView.outlineTableColumn = col
+        cloudOutlineView.headerView = nil
+        cloudOutlineView.style = .plain
+        cloudOutlineView.backgroundColor = .clear
+        cloudOutlineView.indentationPerLevel = 10
+        cloudOutlineView.intercellSpacing = NSSize(width: 0, height: 2)
+        cloudOutlineView.selectionHighlightStyle = .none
+        cloudOutlineView.dataSource = cloudAdapter
+        cloudOutlineView.delegate = cloudAdapter
+        cloudOutlineView.target = cloudAdapter
+        cloudOutlineView.action = #selector(CloudOutlineAdapter.handleRowClick(_:))
+        cloudOutlineView.doubleAction = #selector(CloudOutlineAdapter.handleRowDoubleClick(_:))
+
+        cloudContextMenu.delegate = self
+        cloudOutlineView.menu = cloudContextMenu
+
+        configureScrollView(cloudScrollView, documentView: cloudOutlineView)
+
+        cloudEmptyLabel.translatesAutoresizingMaskIntoConstraints = false
+        cloudEmptyLabel.font = AppFonts.ui(10.5, weight: .regular)
+        cloudEmptyLabel.alignment = .center
+        cloudEmptyLabel.lineBreakMode = .byTruncatingTail
+
+        for sub in [cloudHeaderLabel, cloudCountLabel, cloudAgentViewButton, addCloudProjectButton,
+                    newCloudSessionButton, cloudCollapseButton, cloudDivider, cloudScrollView, cloudEmptyLabel] {
+            cloudCard.addSubview(sub)
+        }
+
+        let scrollBottomC = cloudScrollView.bottomAnchor.constraint(equalTo: cloudCard.bottomAnchor, constant: -4)
+        scrollBottomC.priority = NSLayoutConstraint.Priority(998)
+        cloudScrollBottomConstraint = scrollBottomC
+
+        NSLayoutConstraint.activate([
+            cloudHeaderLabel.topAnchor.constraint(equalTo: cloudCard.topAnchor, constant: 7),
+            cloudHeaderLabel.leadingAnchor.constraint(equalTo: cloudCard.leadingAnchor, constant: 11),
+
+            cloudCountLabel.leadingAnchor.constraint(equalTo: cloudHeaderLabel.trailingAnchor, constant: 4),
+            cloudCountLabel.centerYAnchor.constraint(equalTo: cloudHeaderLabel.centerYAnchor),
+
+            cloudCollapseButton.trailingAnchor.constraint(equalTo: cloudCard.trailingAnchor, constant: -8),
+            cloudCollapseButton.centerYAnchor.constraint(equalTo: cloudHeaderLabel.centerYAnchor),
+
+            newCloudSessionButton.trailingAnchor.constraint(equalTo: cloudCollapseButton.leadingAnchor, constant: -2),
+            newCloudSessionButton.centerYAnchor.constraint(equalTo: cloudHeaderLabel.centerYAnchor),
+
+            addCloudProjectButton.trailingAnchor.constraint(equalTo: newCloudSessionButton.leadingAnchor, constant: -2),
+            addCloudProjectButton.centerYAnchor.constraint(equalTo: cloudHeaderLabel.centerYAnchor),
+
+            cloudAgentViewButton.trailingAnchor.constraint(equalTo: addCloudProjectButton.leadingAnchor, constant: -2),
+            cloudAgentViewButton.centerYAnchor.constraint(equalTo: cloudHeaderLabel.centerYAnchor),
+
+            cloudDivider.topAnchor.constraint(equalTo: cloudHeaderLabel.bottomAnchor, constant: 7),
+            cloudDivider.leadingAnchor.constraint(equalTo: cloudCard.leadingAnchor),
+            cloudDivider.trailingAnchor.constraint(equalTo: cloudCard.trailingAnchor),
+            cloudDivider.heightAnchor.constraint(equalToConstant: 1),
+
+            cloudScrollView.topAnchor.constraint(equalTo: cloudDivider.bottomAnchor, constant: 3),
+            cloudScrollView.leadingAnchor.constraint(equalTo: cloudCard.leadingAnchor, constant: 3),
+            cloudScrollView.trailingAnchor.constraint(equalTo: cloudCard.trailingAnchor, constant: -3),
+
+            cloudEmptyLabel.centerYAnchor.constraint(equalTo: cloudScrollView.centerYAnchor),
+            cloudEmptyLabel.leadingAnchor.constraint(equalTo: cloudCard.leadingAnchor, constant: 10),
+            cloudEmptyLabel.trailingAnchor.constraint(equalTo: cloudCard.trailingAnchor, constant: -10),
+        ])
     }
 
     private func setupPinnedCard() {

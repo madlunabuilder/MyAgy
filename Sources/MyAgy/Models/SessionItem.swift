@@ -57,6 +57,84 @@ enum SessionActivity: Equatable {
     }
 }
 
+enum CloudLaunchMode: String, Codable, Equatable {
+    case session
+    case newProject
+    case agentView
+}
+
+struct CloudSessionRecord: Codable, Equatable, Identifiable {
+    static let defaultProjectKey = ""
+    static let defaultProjectDisplayName = "默认云端项目"
+    static let agentViewSessionId = "cloud-agentview"
+
+    var id: String
+    var title: String
+    var projectName: String?
+    var conversationId: String?
+    var launchMode: CloudLaunchMode = .session
+    var createdAt: Double
+    var lastModifiedAt: Double
+
+    var projectKey: String {
+        Self.normalizeProjectName(projectName) ?? Self.defaultProjectKey
+    }
+
+    static func normalizeProjectName(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, projectName, conversationId, launchMode, createdAt, lastModifiedAt
+    }
+
+    init(
+        id: String,
+        title: String,
+        projectName: String? = nil,
+        conversationId: String? = nil,
+        launchMode: CloudLaunchMode = .session,
+        createdAt: Double,
+        lastModifiedAt: Double
+    ) {
+        self.id = id
+        self.title = title
+        self.projectName = Self.normalizeProjectName(projectName)
+        let cleanCid = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.conversationId = (cleanCid?.isEmpty == false) ? cleanCid : nil
+        self.launchMode = launchMode
+        self.createdAt = createdAt
+        self.lastModifiedAt = lastModifiedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = (try? c.decode(String.self, forKey: .title)) ?? "云端会话"
+        projectName = Self.normalizeProjectName(try? c.decodeIfPresent(String.self, forKey: .projectName))
+        let rawCid = try? c.decodeIfPresent(String.self, forKey: .conversationId)
+        let cleanCid = rawCid?.trimmingCharacters(in: .whitespacesAndNewlines)
+        conversationId = (cleanCid?.isEmpty == false) ? cleanCid : nil
+        launchMode = (try? c.decodeIfPresent(CloudLaunchMode.self, forKey: .launchMode)) ?? .session
+        createdAt = (try? c.decode(Double.self, forKey: .createdAt)) ?? Date().timeIntervalSince1970
+        lastModifiedAt = (try? c.decode(Double.self, forKey: .lastModifiedAt)) ?? createdAt
+    }
+}
+
+struct CloudProjectGroup: Identifiable, Equatable {
+    var key: String
+    var name: String
+    var projectName: String?
+    var sessions: [SessionItem]
+
+    var id: String { key }
+    var isDefaultProject: Bool { projectName == nil }
+}
+
 struct SessionItem: Identifiable, Equatable {
     var id: String
     var agyConversationId: String?
@@ -70,15 +148,37 @@ struct SessionItem: Identifiable, Equatable {
     var relativeTimeText: String
     var isArchived: Bool = false
     var isWaitingForBackgroundTask: Bool = false
+    var isCloud: Bool = false
+    var cloudProjectName: String? = nil
+    var cloudLaunchMode: CloudLaunchMode? = nil
 
     private static let cachedHomePath = FileManager.default.homeDirectoryForCurrentUser.path
     private static let cachedHomePrefix = cachedHomePath + "/"
+
+    var cloudProjectKey: String {
+        CloudSessionRecord.normalizeProjectName(cloudProjectName) ?? CloudSessionRecord.defaultProjectKey
+    }
 
     var effectiveWorkingDirectory: String {
         workspacePath ?? Self.cachedHomePath
     }
 
     var displayPath: String {
+        if isCloud {
+            if cloudLaunchMode == .agentView {
+                return "☁️ 云端总览 · agy agentview --remote-agent"
+            }
+            if let project = CloudSessionRecord.normalizeProjectName(cloudProjectName) {
+                if let cid = agyConversationId, !cid.isEmpty {
+                    return "☁️ \(project) · \(cid.prefix(8))"
+                }
+                return "☁️ 云端项目 · \(project)"
+            }
+            if let cid = agyConversationId, !cid.isEmpty {
+                return "☁️ 默认云端项目 · \(cid.prefix(8))"
+            }
+            return "☁️ 默认云端项目"
+        }
         guard let workspacePath else {
             return "未绑定目录"
         }

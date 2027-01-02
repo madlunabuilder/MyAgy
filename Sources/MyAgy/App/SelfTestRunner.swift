@@ -1807,6 +1807,11 @@ enum SelfTestRunner {
             return 1
         }
 
+        // 29. Cloud Sessions (Remote Agents, Project Grouping, Persistence, Launch Env & Sidebar Card) Suite
+        if runCloudSessionsSelfTests(baseTemp: baseTemp) != 0 {
+            return 1
+        }
+
         print("SELF_TEST_PASSED")
         return 0
     }
@@ -2070,6 +2075,18 @@ enum SelfTestRunner {
         func sidebarDidToggleArchiveFolderPrivacy(_ folderId: String) {}
         func sidebarDidToggleSessionPrivacy(_ id: String) {}
         func sidebarDidDismissSearch() {}
+        func sidebarDidRequestNewCloudSession(projectName: String?, newProject: Bool) {}
+        func sidebarDidRequestOpenCloudAgentView() {}
+        func sidebarDidRequestAddCloudProject() {}
+        func sidebarDidRequestRenameCloudProject(_ projectName: String) {}
+        func sidebarDidRequestRemoveCloudProject(_ projectKey: String) {}
+        func sidebarDidRequestHibernateCloudProject(_ projectKey: String) {}
+        func sidebarDidToggleCloudProjectPrivacy(_ projectKey: String) {}
+        func sidebarDidRequestCopyCloudConversationId(_ sessionId: String) {}
+        func sidebarDidRequestBindCloudConversationId(_ sessionId: String) {}
+        func sidebarDidRequestRemoveCloudSession(_ sessionId: String) {}
+        func sidebarDidChangeCollapsedCloudProjects(_ keys: Set<String>) {}
+        func sidebarDidChangeCloudCardCollapsed(_ collapsed: Bool) {}
     }
 
     private static func runModule2SidebarSelfTests() -> Int32 {
@@ -2088,8 +2105,8 @@ enum SelfTestRunner {
         rootView.frame = NSRect(x: 0, y: 0, width: 270, height: 700)
         rootView.layoutSubtreeIfNeeded()
 
-        guard sidebar.framedCardCountForTesting == 4 else {
-            fputs("FAIL: sidebar must have 4 framed cards (actions/pinned/workspaces/archive) without default workspace card, got \(sidebar.framedCardCountForTesting)\n", stderr)
+        guard sidebar.framedCardCountForTesting == 5 else {
+            fputs("FAIL: sidebar must have 5 framed cards (actions/pinned/cloud/workspaces/archive), got \(sidebar.framedCardCountForTesting)\n", stderr)
             return 1
         }
 
@@ -5154,6 +5171,36 @@ enum SelfTestRunner {
             return 1
         }
 
+        // 27b-2. TerminalFileLinkResolver.openWithDefaultApp opens existing files/dirs via default app and falls back to Finder
+        var openedURLs: [URL] = []
+        var revealedTargets: [TerminalFileLinkTarget] = []
+        let okFile = TerminalFileLinkResolver.openWithDefaultApp(
+            tEncoded,
+            urlOpener: { openedURLs.append($0); return true },
+            finderRevealer: { t, _ in revealedTargets.append(t); return true }
+        )
+        let okDir = TerminalFileLinkResolver.openWithDefaultApp(
+            tDir,
+            urlOpener: { openedURLs.append($0); return true },
+            finderRevealer: { t, _ in revealedTargets.append(t); return true }
+        )
+        let okFallbackOnOpenFail = TerminalFileLinkResolver.openWithDefaultApp(
+            tEncoded,
+            urlOpener: { _ in false },
+            finderRevealer: { t, _ in revealedTargets.append(t); return true }
+        )
+        let okMissing = TerminalFileLinkResolver.openWithDefaultApp(
+            tMissing,
+            urlOpener: { openedURLs.append($0); return true },
+            finderRevealer: { t, _ in revealedTargets.append(t); return true }
+        )
+        guard okFile, okDir, okFallbackOnOpenFail, okMissing,
+              openedURLs == [swiftFile.standardizedFileURL, subDir.standardizedFileURL],
+              revealedTargets == [tEncoded, tMissing] else {
+            fputs("FAIL: 27b-2 openWithDefaultApp routing/fallback mismatch\n", stderr)
+            return 1
+        }
+
         // 27c. FilePreviewContentLoader & FilePreviewWindowController lifecycle
         let loadedText = FilePreviewContentLoader.load(target: tEncoded)
         let loadedBin = FilePreviewContentLoader.load(
@@ -5350,6 +5397,254 @@ enum SelfTestRunner {
 
         hostWindow.orderOut(nil)
         hostWindow.contentViewController = nil
+
+        return 0
+    }
+
+    private static func runCloudSessionsSelfTests(baseTemp: URL) -> Int32 {
+        let fm = FileManager.default
+        let agyDir = baseTemp.appendingPathComponent("s29-agy", isDirectory: true)
+        let dataDir = baseTemp.appendingPathComponent("s29-data", isDirectory: true)
+        do {
+            try fm.createDirectory(at: agyDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        } catch {
+            fputs("FAIL: 29 fixture setup error: \(error)\n", stderr)
+            return 1
+        }
+
+        let store = SessionStore(
+            dataDirectoryOverride: dataDir.path,
+            agyDirectoryOverride: agyDir.path
+        )
+        store.loadPreferencesOnly()
+
+        // 29a. Cloud projects, sessions, launch env, statusline cloud-* ID binding & persistence
+        let sDefault = store.createCloudSession(projectName: nil, launchMode: .session, title: "默认云任务")
+        let sProj = store.createCloudSession(projectName: "Backend Cloud", launchMode: .session, title: "接口重构")
+        let sNewProj = store.createCloudSession(projectName: nil, launchMode: .newProject, title: "新建项目任务")
+        let sAgentView = store.ensureCloudAgentViewSession()
+
+        guard sDefault.isCloud,
+              sProj.isCloud,
+              sProj.cloudProjectName == "Backend Cloud",
+              sNewProj.cloudLaunchMode == .newProject,
+              sAgentView.id == CloudSessionRecord.agentViewSessionId,
+              sAgentView.cloudLaunchMode == .agentView,
+              store.cloudProjectGroups.count == 2,
+              store.cloudProjectGroups[0].isDefaultProject,
+              store.cloudProjectGroups[1].name == "Backend Cloud",
+              store.workspaceGroups.isEmpty,
+              store.defaultWorkspaceSessions.isEmpty else {
+            fputs("FAIL: 29a cloud session creation/grouping mismatch\n", stderr)
+            return 1
+        }
+
+        // Verify TerminalSessionManager.cloudLaunchEnvironment across all launch modes
+        let envDefault = TerminalSessionManager.cloudLaunchEnvironment(for: sDefault)
+        let envProj = TerminalSessionManager.cloudLaunchEnvironment(for: sProj)
+        let envNewProj = TerminalSessionManager.cloudLaunchEnvironment(for: sNewProj)
+        let envAgentView = TerminalSessionManager.cloudLaunchEnvironment(for: sAgentView)
+        let localSample = SessionItem(
+            id: "local-1",
+            agyConversationId: "local-1",
+            title: "Local",
+            workspacePath: "/tmp/local",
+            originalWorkspacePath: "/tmp/local",
+            isWorkspaceOverridden: false,
+            isPinned: false,
+            stepCount: 1,
+            lastModifiedAt: Date(),
+            relativeTimeText: "刚刚"
+        )
+        let envLocal = TerminalSessionManager.cloudLaunchEnvironment(for: localSample)
+        guard envDefault == ["MYAGY_REMOTE_AGENT": "1"],
+              envProj == ["MYAGY_REMOTE_AGENT": "1", "MYAGY_CLOUD_PROJECT": "Backend Cloud"],
+              envNewProj == ["MYAGY_REMOTE_AGENT": "1", "MYAGY_CLOUD_NEW_PROJECT": "1"],
+              envAgentView == ["MYAGY_REMOTE_AGENT": "1", "MYAGY_AGENTVIEW": "1"],
+              envLocal.isEmpty else {
+            fputs("FAIL: 29a cloudLaunchEnvironment mismatch\n", stderr)
+            return 1
+        }
+
+        // Verify PendingSessionMapReader supports cloud-* IDs and bindCloudConversationId flips .newProject -> .session
+        let mapDir = StatuslineIPCPolicy.resolveStatuslineCacheDirectory(dataDirectoryOverride: dataDir.path)
+            .appendingPathComponent("pending_map", isDirectory: true)
+        do {
+            try fm.createDirectory(at: mapDir, withIntermediateDirectories: true)
+            let mapJSON = #"{"conversation_id":"cloud-conv-xyz-123","model_id":"gemini-4-neon-high","model_name":"Gemini Neon"}"#
+            try mapJSON.write(to: mapDir.appendingPathComponent("\(sNewProj.id).json"), atomically: true, encoding: .utf8)
+        } catch {
+            fputs("FAIL: 29a write cloud pending_map error: \(error)\n", stderr)
+            return 1
+        }
+        guard let mappedEntry = PendingSessionMapReader.entry(forPendingId: sNewProj.id, cacheDirectoryOverride: dataDir.path),
+              mappedEntry.conversationId == "cloud-conv-xyz-123",
+              mappedEntry.modelId == "gemini-4-neon-high" else {
+            fputs("FAIL: 29a PendingSessionMapReader did not read cloud-* entry\n", stderr)
+            return 1
+        }
+        guard store.bindCloudConversationId(
+            sessionId: sNewProj.id,
+            conversationId: mappedEntry.conversationId,
+            modelId: mappedEntry.modelId
+        ) else {
+            fputs("FAIL: 29a bindCloudConversationId returned false\n", stderr)
+            return 1
+        }
+        guard let boundSession = store.session(withId: sNewProj.id),
+              boundSession.agyConversationId == "cloud-conv-xyz-123",
+              boundSession.cloudLaunchMode == .session,
+              TerminalSessionManager.cloudLaunchEnvironment(for: boundSession) == ["MYAGY_REMOTE_AGENT": "1"] else {
+            fputs("FAIL: 29a bound cloud session did not transition out of .newProject\n", stderr)
+            return 1
+        }
+
+        // Pin, rename project, toggle cloud project privacy & persist across reload
+        store.togglePin(id: sProj.id)
+        store.renameSession(id: sDefault.id, newTitle: "云端热修")
+        guard store.renameCloudProject(oldName: "Backend Cloud", newName: "API Cloud") else {
+            fputs("FAIL: 29a renameCloudProject failed\n", stderr)
+            return 1
+        }
+        store.toggleCloudProjectPrivacy(key: "API Cloud")
+        store.setCloudCardCollapsed(true)
+        store.setCollapsedCloudProjectKeys(["API Cloud"])
+
+        let reloaded = SessionStore(
+            dataDirectoryOverride: dataDir.path,
+            agyDirectoryOverride: agyDir.path
+        )
+        reloaded.loadPreferencesOnly()
+        guard reloaded.isCloudCardCollapsed,
+              reloaded.collapsedCloudProjectKeys == ["API Cloud"],
+              reloaded.isCloudProjectPrivate("API Cloud"),
+              let reloadedProjSession = reloaded.session(withId: sProj.id),
+              reloadedProjSession.cloudProjectName == "API Cloud",
+              reloadedProjSession.isPinned,
+              reloaded.isSessionPrivate(reloadedProjSession),
+              reloaded.sessionInheritedPrivacyReason(reloadedProjSession) == .cloudProject,
+              reloaded.session(withId: sDefault.id)?.title == "云端热修",
+              reloaded.session(withId: sNewProj.id)?.agyConversationId == "cloud-conv-xyz-123" else {
+            fputs("FAIL: 29a cloud preferences reload persistence mismatch\n", stderr)
+            return 1
+        }
+
+        // 29b. SidebarSessionQuery includes non-private cloud sessions and strictly excludes private cloud projects from search
+        let cloudSearchMatch = SidebarSessionQuery.filter(
+            workspaceGroups: [],
+            defaultSessions: [],
+            archiveFolders: [],
+            unfiledArchivedSessions: [],
+            cloudProjectGroups: reloaded.cloudProjectGroups,
+            filter: .all,
+            searchQuery: "云端热修",
+            privacyState: reloaded.privacyState,
+            activityProvider: { _ in .ready }
+        )
+        let privateCloudSearch = SidebarSessionQuery.filter(
+            workspaceGroups: [],
+            defaultSessions: [],
+            archiveFolders: [],
+            unfiledArchivedSessions: [],
+            cloudProjectGroups: reloaded.cloudProjectGroups,
+            filter: .all,
+            searchQuery: "接口重构",
+            privacyState: reloaded.privacyState,
+            activityProvider: { _ in .ready }
+        )
+        guard cloudSearchMatch.count == 1,
+              cloudSearchMatch[0].session.id == sDefault.id,
+              privateCloudSearch.isEmpty else {
+            fputs("FAIL: 29b cloud search inclusion/privacy exclusion mismatch\n", stderr)
+            return 1
+        }
+
+        // 29c. Cloud context menus & batch hibernate filtering
+        let projGroup = reloaded.cloudProjectGroups.first(where: { $0.name == "API Cloud" })!
+        let menuTarget = NSObject()
+        let projMenu = NSMenu()
+        SidebarContextMenuBuilder.buildCloudProjectMenu(
+            projMenu,
+            group: projGroup,
+            privacyState: reloaded.privacyState,
+            canHibernate: true,
+            target: menuTarget,
+            selector: #selector(NSObject.description)
+        )
+        let sessionMenu = NSMenu()
+        SidebarContextMenuBuilder.buildSessionMenu(
+            sessionMenu,
+            session: reloaded.session(withId: sNewProj.id)!,
+            activity: .ready,
+            archiveFolderGroups: [],
+            privacyState: reloaded.privacyState,
+            target: menuTarget,
+            selector: #selector(NSObject.description)
+        )
+        let hibCloudIds = SidebarContextMenuBuilder.hibernatableCloudProjectSessionIds(
+            in: reloaded.allSessions,
+            projectKey: CloudSessionRecord.defaultProjectKey,
+            runtimeStateProvider: { id in id == sDefault.id ? .running : .hibernated }
+        )
+        guard projMenu.items.contains(where: { $0.title == "在此项目新建云端会话" }),
+              projMenu.items.contains(where: { $0.title == "休眠" && $0.isEnabled }),
+              projMenu.items.contains(where: { $0.title == "重命名项目…" }),
+              sessionMenu.items.contains(where: { $0.title == "复制云端会话 ID" && $0.isEnabled }),
+              sessionMenu.items.contains(where: { $0.title == "从列表移除…" }),
+              !sessionMenu.items.contains(where: { $0.title == "删除…" }),
+              hibCloudIds == [sDefault.id] else {
+            fputs("FAIL: 29c cloud context menu or hibernate target mismatch\n", stderr)
+            return 1
+        }
+
+        // 29d. Sidebar cloud card placement (below pinnedCard, above workspacesCard) & collapse height
+        let sidebar = SidebarViewController()
+        let delegate = TestSidebarDelegate()
+        sidebar.delegate = delegate
+        let rootView = sidebar.view
+        rootView.frame = NSRect(x: 0, y: 0, width: 270, height: 760)
+        rootView.layoutSubtreeIfNeeded()
+
+        sidebar.reloadSessions(
+            workspaceGroups: [],
+            defaultSessions: [],
+            archiveFolders: [],
+            unfiledArchivedSessions: [],
+            cloudProjects: reloaded.cloudProjectGroups,
+            cloudAgentViewSession: sAgentView,
+            selectedSessionId: sDefault.id,
+            privacyState: reloaded.privacyState,
+            activityProvider: { _ in .ready }
+        )
+        rootView.layoutSubtreeIfNeeded()
+
+        // AppKit non-flipped y increases upwards: pinnedCard > cloudCard > workspacesCard
+        guard sidebar.pinnedCardFrameForTesting.minY > sidebar.cloudCardFrameForTesting.minY,
+              sidebar.cloudCardFrameForTesting.minY > sidebar.workspacesCardFrameForTesting.minY,
+              sidebar.cloudCardHeightForTesting >= 64,
+              sidebar.cloudOutlineViewForTesting.numberOfRows >= 3,
+              sidebar.pinnedOutlineViewForTesting.numberOfRows == 1 else {
+            fputs("FAIL: 29d sidebar cloud card placement/rows mismatch\n", stderr)
+            return 1
+        }
+
+        sidebar.setCloudCollapsedForTesting(true)
+        rootView.layoutSubtreeIfNeeded()
+        guard sidebar.isCloudCardCollapsedForTesting,
+              abs(sidebar.cloudCardHeightForTesting - 31) < 1 else {
+            fputs("FAIL: 29d collapsing cloud card should shrink height to 31pt\n", stderr)
+            return 1
+        }
+
+        // Remove cloud project cleans up project and child sessions
+        let removedIds = reloaded.removeCloudProject(key: "API Cloud")
+        guard removedIds == [sProj.id],
+              reloaded.session(withId: sProj.id) == nil,
+              !reloaded.cloudProjectGroups.contains(where: { $0.name == "API Cloud" }) else {
+            fputs("FAIL: 29d removeCloudProject cleanup mismatch\n", stderr)
+            return 1
+        }
 
         return 0
     }

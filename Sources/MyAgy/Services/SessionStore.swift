@@ -8,12 +8,14 @@ extension Notification.Name {
 enum SessionInheritedPrivacyReason: Equatable {
     case workspace
     case archiveFolder
+    case cloudProject
 }
 
 struct PrivacyState: Equatable {
     var isGlobalPrivacyEnabled: Bool = false
     var privateWorkspacePaths: Set<String> = []
     var privateArchiveFolderIds: Set<String> = []
+    var privateCloudProjectKeys: Set<String> = []
     var privateSessionIds: Set<String> = []
     var archiveAssignments: [String: String] = [:]
 
@@ -38,11 +40,26 @@ struct PrivacyState: Equatable {
         isGlobalPrivacyEnabled || isArchiveFolderExplicitlyPrivate(folderId)
     }
 
+    func isCloudProjectExplicitlyPrivate(_ projectKey: String) -> Bool {
+        privateCloudProjectKeys.contains(projectKey)
+    }
+
+    func isCloudProjectPrivate(_ projectKey: String) -> Bool {
+        isGlobalPrivacyEnabled || isCloudProjectExplicitlyPrivate(projectKey)
+    }
+
     func isSessionExplicitlyPrivate(_ sessionId: String) -> Bool {
         privateSessionIds.contains(sessionId)
     }
 
     func sessionInheritedPrivacyReason(_ session: SessionItem) -> SessionInheritedPrivacyReason? {
+        if session.isCloud {
+            if session.cloudLaunchMode != .agentView,
+               privateCloudProjectKeys.contains(session.cloudProjectKey) {
+                return .cloudProject
+            }
+            return nil
+        }
         if session.isArchived,
            let folderId = archiveAssignments[session.id],
            privateArchiveFolderIds.contains(folderId) {
@@ -87,6 +104,8 @@ final class SessionStore {
     private(set) var defaultWorkspaceSessions: [SessionItem] = []
     private(set) var archiveFolderGroups: [ArchiveFolderGroup] = []
     private(set) var unfiledArchivedSessions: [SessionItem] = []
+    private(set) var cloudProjectGroups: [CloudProjectGroup] = []
+    private(set) var cloudAgentViewSession: SessionItem? = nil
     private(set) var allSessions: [SessionItem] = []
     private var sessionsById: [String: SessionItem] = [:]
     private(set) var selectedSessionId: String?
@@ -105,6 +124,7 @@ final class SessionStore {
     var presetMode: String { preferences.presetMode }
     var collapsedWorkspacePaths: Set<String> { preferences.collapsedWorkspacePaths }
     var collapsedArchiveFolderIds: Set<String> { preferences.collapsedArchiveFolderIds }
+    var collapsedCloudProjectKeys: Set<String> { preferences.collapsedCloudProjectKeys }
     var terminalFontSize: Int { preferences.terminalFontSize }
     var uiFontFamily: String { preferences.uiFontFamily }
     var uiFontSize: Int { preferences.uiFontSize }
@@ -128,13 +148,21 @@ final class SessionStore {
     }
     var isSidebarCollapsed: Bool { preferences.sidebarCollapsed }
     var isPinnedCardCollapsed: Bool { preferences.pinnedCardCollapsed }
+    var isCloudCardCollapsed: Bool { preferences.cloudCardCollapsed }
     var isTodoFloatingCardCollapsed: Bool { preferences.todoFloatingCardCollapsed }
     var pinnedWorkspacePaths: Set<String> { preferences.pinnedWorkspacePaths }
     var isGlobalPrivacyEnabled: Bool { preferences.isGlobalPrivacyEnabled }
     var privateWorkspacePaths: Set<String> { preferences.privateWorkspacePaths }
     var privateArchiveFolderIds: Set<String> { preferences.privateArchiveFolderIds }
+    var privateCloudProjectKeys: Set<String> { preferences.privateCloudProjectKeys }
     var privateSessionIds: Set<String> { preferences.privateSessionIds }
     var pendingSessionIds: [String] { pendingSessions.map(\.id) }
+    var unboundCloudSessionIds: [String] {
+        preferences.cloudSessions.compactMap { rec in
+            guard rec.launchMode != .agentView, (rec.conversationId?.isEmpty ?? true) else { return nil }
+            return rec.id
+        }
+    }
     var mainWindowFrame: SavedWindowFrame? { preferences.mainWindowFrame }
     var customDisplayName: String? {
         guard let trimmed = preferences.customDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -193,6 +221,7 @@ final class SessionStore {
             isGlobalPrivacyEnabled: preferences.isGlobalPrivacyEnabled,
             privateWorkspacePaths: preferences.privateWorkspacePaths,
             privateArchiveFolderIds: preferences.privateArchiveFolderIds,
+            privateCloudProjectKeys: preferences.privateCloudProjectKeys,
             privateSessionIds: preferences.privateSessionIds,
             archiveAssignments: preferences.archiveAssignments
         )
@@ -202,8 +231,9 @@ final class SessionStore {
         let globalPart = preferences.isGlobalPrivacyEnabled ? "1" : "0"
         let wsPart = preferences.privateWorkspacePaths.sorted().joined(separator: ",")
         let folderPart = preferences.privateArchiveFolderIds.sorted().joined(separator: ",")
+        let cloudPart = preferences.privateCloudProjectKeys.sorted().joined(separator: ",")
         let sessionPart = preferences.privateSessionIds.sorted().joined(separator: ",")
-        return "P:\(globalPart)|W:\(wsPart)|F:\(folderPart)|S:\(sessionPart)"
+        return "P:\(globalPart)|W:\(wsPart)|F:\(folderPart)|C:\(cloudPart)|S:\(sessionPart)"
     }
 
     // MARK: - Privacy Queries (Single Source of Truth via PrivacyState)
@@ -213,6 +243,8 @@ final class SessionStore {
     func isWorkspacePrivate(_ path: String) -> Bool { privacyState.isWorkspacePrivate(path) }
     func isArchiveFolderExplicitlyPrivate(_ folderId: String) -> Bool { privacyState.isArchiveFolderExplicitlyPrivate(folderId) }
     func isArchiveFolderPrivate(_ folderId: String) -> Bool { privacyState.isArchiveFolderPrivate(folderId) }
+    func isCloudProjectExplicitlyPrivate(_ key: String) -> Bool { privacyState.isCloudProjectExplicitlyPrivate(key) }
+    func isCloudProjectPrivate(_ key: String) -> Bool { privacyState.isCloudProjectPrivate(key) }
     func isSessionExplicitlyPrivate(_ sessionId: String) -> Bool { privacyState.isSessionExplicitlyPrivate(sessionId) }
     func sessionInheritedPrivacyReason(_ session: SessionItem) -> SessionInheritedPrivacyReason? {
         privacyState.sessionInheritedPrivacyReason(session)
@@ -518,10 +550,228 @@ final class SessionStore {
         return current
     }
 
+    // MARK: - Cloud Sessions & Cloud Projects
+
+    @discardableResult
+    func createCloudSession(
+        projectName: String? = nil,
+        launchMode: CloudLaunchMode = .session,
+        title: String? = nil,
+        conversationId: String? = nil
+    ) -> SessionItem {
+        let normalizedProject = CloudSessionRecord.normalizeProjectName(projectName)
+        let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedTitle: String
+        if !cleanTitle.isEmpty {
+            resolvedTitle = cleanTitle
+        } else if let normalizedProject {
+            resolvedTitle = "新云端会话 · \(normalizedProject)"
+        } else if launchMode == .newProject {
+            resolvedTitle = "新建云端项目会话"
+        } else {
+            resolvedTitle = "新云端会话"
+        }
+
+        let now = Date().timeIntervalSince1970
+        let record = CloudSessionRecord(
+            id: "cloud-\(UUID().uuidString)",
+            title: resolvedTitle,
+            projectName: normalizedProject,
+            conversationId: conversationId,
+            launchMode: launchMode,
+            createdAt: now,
+            lastModifiedAt: now
+        )
+        preferences.cloudSessions.insert(record, at: 0)
+        if let normalizedProject, !preferences.cloudProjects.contains(normalizedProject) {
+            preferences.cloudProjects.append(normalizedProject)
+        }
+        preferences.collapsedCloudProjectKeys.remove(record.projectKey)
+        preferences.cloudCardCollapsed = false
+        selectedSessionId = record.id
+        commitPreferences(rebuild: true)
+        return session(withId: record.id) ?? makeSessionItem(from: record, now: Date())
+    }
+
+    @discardableResult
+    func ensureCloudAgentViewSession() -> SessionItem {
+        let now = Date()
+        let item = SessionItem(
+            id: CloudSessionRecord.agentViewSessionId,
+            agyConversationId: nil,
+            title: "云端总览 (Agent View)",
+            workspacePath: nil,
+            originalWorkspacePath: nil,
+            isWorkspaceOverridden: false,
+            isPinned: false,
+            stepCount: 0,
+            lastModifiedAt: now,
+            relativeTimeText: "刚刚",
+            isArchived: false,
+            isWaitingForBackgroundTask: false,
+            isCloud: true,
+            cloudProjectName: nil,
+            cloudLaunchMode: .agentView
+        )
+        cloudAgentViewSession = item
+        selectedSessionId = item.id
+        rebuildGroupedSessions()
+        notifyChanged()
+        return item
+    }
+
+    func dismissCloudAgentViewSession() {
+        guard cloudAgentViewSession != nil else { return }
+        cloudAgentViewSession = nil
+        if selectedSessionId == CloudSessionRecord.agentViewSessionId {
+            selectedSessionId = nil
+        }
+        rebuildGroupedSessions()
+        notifyChanged()
+    }
+
+    @discardableResult
+    func addCloudProject(name: String) -> String? {
+        guard let normalized = CloudSessionRecord.normalizeProjectName(name) else { return nil }
+        if !preferences.cloudProjects.contains(normalized) {
+            preferences.cloudProjects.append(normalized)
+        }
+        preferences.collapsedCloudProjectKeys.remove(normalized)
+        preferences.cloudCardCollapsed = false
+        commitPreferences(rebuild: true)
+        return normalized
+    }
+
+    @discardableResult
+    func renameCloudProject(oldName: String, newName: String) -> Bool {
+        guard let oldNorm = CloudSessionRecord.normalizeProjectName(oldName),
+              let newNorm = CloudSessionRecord.normalizeProjectName(newName),
+              oldNorm != newNorm else {
+            return false
+        }
+        var changed = false
+        if let idx = preferences.cloudProjects.firstIndex(of: oldNorm) {
+            if preferences.cloudProjects.contains(newNorm) {
+                preferences.cloudProjects.remove(at: idx)
+            } else {
+                preferences.cloudProjects[idx] = newNorm
+            }
+            changed = true
+        }
+        for i in preferences.cloudSessions.indices where preferences.cloudSessions[i].projectName == oldNorm {
+            preferences.cloudSessions[i].projectName = newNorm
+            changed = true
+        }
+        if preferences.collapsedCloudProjectKeys.remove(oldNorm) != nil {
+            preferences.collapsedCloudProjectKeys.insert(newNorm)
+            changed = true
+        }
+        if preferences.privateCloudProjectKeys.remove(oldNorm) != nil {
+            preferences.privateCloudProjectKeys.insert(newNorm)
+            changed = true
+        }
+        guard changed else { return false }
+        if !preferences.cloudProjects.contains(newNorm) {
+            preferences.cloudProjects.append(newNorm)
+        }
+        commitPreferences(rebuild: true)
+        return true
+    }
+
+    @discardableResult
+    func removeCloudProject(key: String) -> [String] {
+        let removedIds = preferences.cloudSessions
+            .filter { $0.projectKey == key }
+            .map(\.id)
+        let removedSet = Set(removedIds)
+        preferences.cloudSessions.removeAll { $0.projectKey == key }
+        if key != CloudSessionRecord.defaultProjectKey {
+            preferences.cloudProjects.removeAll { $0 == key }
+        }
+        preferences.collapsedCloudProjectKeys.remove(key)
+        preferences.privateCloudProjectKeys.remove(key)
+        for sid in removedIds {
+            preferences.pinnedIds.remove(sid)
+            preferences.privateSessionIds.remove(sid)
+            preferences.sessionModels.removeValue(forKey: sid)
+        }
+        if let selected = selectedSessionId, removedSet.contains(selected) {
+            selectedSessionId = nil
+        }
+        commitPreferences(rebuild: true)
+        return removedIds
+    }
+
+    func removeCloudSession(id: String) {
+        if id == CloudSessionRecord.agentViewSessionId {
+            dismissCloudAgentViewSession()
+            return
+        }
+        let before = preferences.cloudSessions.count
+        preferences.cloudSessions.removeAll { $0.id == id }
+        guard preferences.cloudSessions.count != before else { return }
+        preferences.pinnedIds.remove(id)
+        preferences.privateSessionIds.remove(id)
+        preferences.sessionModels.removeValue(forKey: id)
+        if selectedSessionId == id {
+            selectedSessionId = nil
+        }
+        commitPreferences(rebuild: true)
+    }
+
+    @discardableResult
+    func bindCloudConversationId(sessionId: String, conversationId: String, modelId: String? = nil) -> Bool {
+        let cleanCid = conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanCid.isEmpty,
+              let idx = preferences.cloudSessions.firstIndex(where: { $0.id == sessionId }) else {
+            return false
+        }
+        let existingCid = preferences.cloudSessions[idx].conversationId
+        var changed = false
+        if existingCid != cleanCid {
+            preferences.cloudSessions[idx].conversationId = cleanCid
+            preferences.cloudSessions[idx].lastModifiedAt = Date().timeIntervalSince1970
+            if preferences.cloudSessions[idx].launchMode == .newProject {
+                preferences.cloudSessions[idx].launchMode = .session
+            }
+            changed = true
+        }
+        if let cleanModel = AgyDataService.sanitizeModelSpec(modelId) {
+            if preferences.sessionModels[cleanCid] != cleanModel {
+                preferences.sessionModels[cleanCid] = cleanModel
+                changed = true
+            }
+        }
+        guard changed else { return false }
+        commitPreferences(rebuild: true)
+        return true
+    }
+
+    func toggleCloudProjectPrivacy(key: String) {
+        if preferences.privateCloudProjectKeys.contains(key) {
+            preferences.privateCloudProjectKeys.remove(key)
+        } else {
+            preferences.privateCloudProjectKeys.insert(key)
+        }
+        commitPreferences(rebuild: false)
+    }
+
     // MARK: - Session Mutations
 
     func renameSession(id: String, newTitle: String) {
         let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let cloudIdx = preferences.cloudSessions.firstIndex(where: { $0.id == id }) {
+            let fallback: String
+            if let proj = preferences.cloudSessions[cloudIdx].projectName {
+                fallback = "云端会话 · \(proj)"
+            } else {
+                fallback = "云端会话"
+            }
+            preferences.cloudSessions[cloudIdx].title = trimmed.isEmpty ? fallback : trimmed
+            preferences.cloudSessions[cloudIdx].lastModifiedAt = Date().timeIntervalSince1970
+            commitPreferences(rebuild: true)
+            return
+        }
         if let idx = pendingSessions.firstIndex(where: { $0.id == id }) {
             if !trimmed.isEmpty {
                 pendingSessions[idx].title = trimmed
@@ -1083,9 +1333,21 @@ final class SessionStore {
         repository.savePreferences(preferences)
     }
 
+    func setCollapsedCloudProjectKeys(_ keys: Set<String>) {
+        guard preferences.collapsedCloudProjectKeys != keys else { return }
+        preferences.collapsedCloudProjectKeys = keys
+        repository.savePreferences(preferences)
+    }
+
     func setPinnedCardCollapsed(_ collapsed: Bool) {
         guard preferences.pinnedCardCollapsed != collapsed else { return }
         preferences.pinnedCardCollapsed = collapsed
+        repository.savePreferences(preferences)
+    }
+
+    func setCloudCardCollapsed(_ collapsed: Bool) {
+        guard preferences.cloudCardCollapsed != collapsed else { return }
+        preferences.cloudCardCollapsed = collapsed
         repository.savePreferences(preferences)
     }
 
@@ -1374,17 +1636,26 @@ final class SessionStore {
         }
         let unfiledSessions = sortSessions(unfiledRaw)
         let sortedDefault = sortSessions(defaultActive)
+        let rebuiltCloudGroups = buildCloudProjectGroups(now: Date())
 
         self.workspaceGroups = groups
         self.defaultWorkspaceSessions = sortedDefault
         self.archiveFolderGroups = folderGroups
         self.unfiledArchivedSessions = unfiledSessions
+        self.cloudProjectGroups = rebuiltCloudGroups
 
         var flat: [SessionItem] = []
-        flat.reserveCapacity(sessions.count)
+        let cloudSessionsFlat = rebuiltCloudGroups.flatMap(\.sessions)
+        let agentViewExtra: [SessionItem] = cloudAgentViewSession.map { [$0] } ?? []
+        flat.reserveCapacity(sessions.count + cloudSessionsFlat.count + agentViewExtra.count)
         var byId: [String: SessionItem] = [:]
-        byId.reserveCapacity(sessions.count)
-        for s in groups.flatMap(\.sessions) + sortedDefault + folderGroups.flatMap(\.sessions) + unfiledSessions {
+        byId.reserveCapacity(sessions.count + cloudSessionsFlat.count + agentViewExtra.count)
+        for s in groups.flatMap(\.sessions)
+            + sortedDefault
+            + folderGroups.flatMap(\.sessions)
+            + unfiledSessions
+            + cloudSessionsFlat
+            + agentViewExtra {
             flat.append(s)
             byId[s.id] = s
         }
@@ -1394,6 +1665,74 @@ final class SessionStore {
         if let selected = selectedSessionId, byId[selected] == nil {
             selectedSessionId = nil
         }
+    }
+
+    private func makeSessionItem(from record: CloudSessionRecord, now: Date) -> SessionItem {
+        let modified = Date(timeIntervalSince1970: record.lastModifiedAt)
+        return SessionItem(
+            id: record.id,
+            agyConversationId: record.conversationId,
+            title: record.title,
+            workspacePath: nil,
+            originalWorkspacePath: nil,
+            isWorkspaceOverridden: false,
+            isPinned: preferences.pinnedIds.contains(record.id),
+            stepCount: 0,
+            lastModifiedAt: modified,
+            relativeTimeText: SessionItem.relativeText(for: modified, now: now),
+            isArchived: false,
+            isWaitingForBackgroundTask: false,
+            isCloud: true,
+            cloudProjectName: record.projectName,
+            cloudLaunchMode: record.launchMode
+        )
+    }
+
+    private func buildCloudProjectGroups(now: Date) -> [CloudProjectGroup] {
+        var sessionsByKey: [String: [SessionItem]] = [:]
+        var projectKeys: [String] = []
+        var seenKeys: Set<String> = []
+
+        for record in preferences.cloudSessions {
+            let item = makeSessionItem(from: record, now: now)
+            let key = record.projectKey
+            sessionsByKey[key, default: []].append(item)
+            if seenKeys.insert(key).inserted {
+                projectKeys.append(key)
+            }
+        }
+        for proj in preferences.cloudProjects {
+            if let norm = CloudSessionRecord.normalizeProjectName(proj),
+               seenKeys.insert(norm).inserted {
+                projectKeys.append(norm)
+            }
+        }
+
+        let decorated: [(group: CloudProjectGroup, latestAt: Date)] = projectKeys.map { key in
+            let items = sortSessions(sessionsByKey[key] ?? [])
+            let latestAt = items.map(\.lastModifiedAt).max() ?? .distantPast
+            let isDefault = (key == CloudSessionRecord.defaultProjectKey)
+            let group = CloudProjectGroup(
+                key: key,
+                name: isDefault ? CloudSessionRecord.defaultProjectDisplayName : key,
+                projectName: isDefault ? nil : key,
+                sessions: items
+            )
+            return (group, latestAt)
+        }
+
+        return decorated.sorted { lhs, rhs in
+            if lhs.group.isDefaultProject != rhs.group.isDefaultProject {
+                return lhs.group.isDefaultProject
+            }
+            if lhs.latestAt != rhs.latestAt {
+                return lhs.latestAt > rhs.latestAt
+            }
+            if lhs.group.sessions.isEmpty != rhs.group.sessions.isEmpty {
+                return !lhs.group.sessions.isEmpty
+            }
+            return lhs.group.name.localizedCaseInsensitiveCompare(rhs.group.name) == .orderedAscending
+        }.map(\.group)
     }
 
     private func sortSessions(_ items: [SessionItem]) -> [SessionItem] {

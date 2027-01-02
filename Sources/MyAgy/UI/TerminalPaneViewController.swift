@@ -451,7 +451,9 @@ final class TerminalPaneViewController: NSViewController {
         headerLeadingDivider?.isHidden = false
         quickLauncherView?.isHidden = true
         let nextTitle = model.isPrivate ? SessionStore.privacyMask : session.title
-        let nextTooltip = model.isPrivate ? SessionStore.privacyMask : session.effectiveWorkingDirectory
+        let nextTooltip = model.isPrivate
+            ? SessionStore.privacyMask
+            : (session.isCloud ? session.displayPath : session.effectiveWorkingDirectory)
         if titleLabel.stringValue != nextTitle {
             titleLabel.stringValue = nextTitle
         }

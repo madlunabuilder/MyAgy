@@ -28,6 +28,15 @@ final class WorkspaceOutlineItem: NSObject {
     }
 }
 
+final class CloudProjectOutlineItem: NSObject {
+    var group: CloudProjectGroup
+    var childNodes: [SessionOutlineItem] = []
+
+    init(group: CloudProjectGroup) {
+        self.group = group
+    }
+}
+
 final class ArchiveFolderOutlineItem: NSObject {
     var group: ArchiveFolderGroup
     var childNodes: [SessionOutlineItem] = []
@@ -612,6 +621,87 @@ final class WorkspaceGroupCellView: NSTableCellView {
 
     @objc private func handleAdd() {
         onAddSession?(workspacePath)
+    }
+}
+
+final class CloudProjectGroupCellView: NSTableCellView {
+    private let projectLabel = NSTextField(labelWithString: "")
+    private let countLabel = NSTextField(labelWithString: "")
+    private let addButton = SidebarHeaderIconButton(frame: .zero)
+    private var projectName: String? = nil
+    private var onAddSession: ((String?) -> Void)?
+
+    var displayedTitleForTesting: String { projectLabel.stringValue }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setup()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setup()
+    }
+
+    private func setup() {
+        projectLabel.translatesAutoresizingMaskIntoConstraints = false
+        projectLabel.font = AppFonts.ui(12, weight: .semibold)
+        projectLabel.lineBreakMode = .byTruncatingTail
+        projectLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        countLabel.translatesAutoresizingMaskIntoConstraints = false
+        countLabel.font = AppFonts.uiMonoDigit(11, weight: .regular)
+        countLabel.setContentHuggingPriority(.required, for: .horizontal)
+        countLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        addButton.translatesAutoresizingMaskIntoConstraints = false
+        let plusCfg = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .medium)
+        addButton.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "在此云端项目新建会话")?
+            .withSymbolConfiguration(plusCfg)
+        addButton.target = self
+        addButton.action = #selector(handleAdd)
+        addButton.toolTip = "在此云端项目新建会话"
+
+        addSubview(projectLabel)
+        addSubview(countLabel)
+        addSubview(addButton)
+
+        NSLayoutConstraint.activate([
+            projectLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            projectLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            countLabel.leadingAnchor.constraint(equalTo: projectLabel.trailingAnchor, constant: 5),
+            countLabel.trailingAnchor.constraint(lessThanOrEqualTo: addButton.leadingAnchor, constant: -4),
+            countLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            addButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -5),
+            addButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            addButton.widthAnchor.constraint(equalToConstant: 18),
+            addButton.heightAnchor.constraint(equalToConstant: 18),
+        ])
+    }
+
+    func configure(group: CloudProjectGroup, theme: AppTheme, isPrivate: Bool, onAdd: @escaping (String?) -> Void) {
+        self.projectName = group.projectName
+        self.onAddSession = onAdd
+        projectLabel.font = AppFonts.ui(12, weight: .semibold)
+        countLabel.font = AppFonts.uiMonoDigit(11, weight: .regular)
+        projectLabel.stringValue = isPrivate ? "☁️ \(SessionStore.privacyMask)" : "☁️ \(group.name)"
+        projectLabel.textColor = theme.primaryText
+        if isPrivate {
+            projectLabel.toolTip = SessionStore.privacyMask
+        } else if let proj = group.projectName {
+            projectLabel.toolTip = "云端项目：--project \(proj)"
+        } else {
+            projectLabel.toolTip = "本机默认云端项目 (agy --remote-agent)"
+        }
+        countLabel.stringValue = "(\(group.sessions.count))"
+        countLabel.textColor = theme.secondaryText
+        addButton.applyTheme(theme)
+    }
+
+    @objc private func handleAdd() {
+        onAddSession?(projectName)
     }
 }
 

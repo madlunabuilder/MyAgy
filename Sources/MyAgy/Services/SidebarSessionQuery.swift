@@ -55,6 +55,7 @@ enum SidebarSessionQuery {
         defaultSessions: [SessionItem],
         archiveFolders: [ArchiveFolderGroup],
         unfiledArchivedSessions: [SessionItem],
+        cloudProjectGroups: [CloudProjectGroup] = [],
         filter: SidebarSessionFilter,
         searchQuery: String,
         privacyState: PrivacyState,
@@ -78,6 +79,7 @@ enum SidebarSessionQuery {
         var candidates: [Candidate] = []
         candidates.reserveCapacity(
             workspaceGroups.reduce(0) { $0 + $1.sessions.count }
+                + cloudProjectGroups.reduce(0) { $0 + $1.sessions.count }
                 + defaultSessions.count
                 + (isSearching ? archiveFolders.reduce(0) { $0 + $1.sessions.count } + unfiledArchivedSessions.count : 0)
         )
@@ -85,7 +87,8 @@ enum SidebarSessionQuery {
         func appendIfMatched(
             session: SessionItem,
             rawSourceLabel: String,
-            workspaceNameForMatch: String?
+            workspaceNameForMatch: String?,
+            isContainerPrivate: Bool = false
         ) {
             let isSessionPrivate = privacyState.isSessionPrivate(session)
             // Strict privacy red line: searching MUST completely exclude all private sessions.
@@ -101,10 +104,12 @@ enum SidebarSessionQuery {
             if isSearching {
                 let titleMatched = session.title.localizedCaseInsensitiveContains(trimmedQuery)
                 let workspaceMatched: Bool = {
-                    guard let wsPath = session.workspacePath,
-                          !privacyState.isWorkspacePrivate(wsPath),
+                    guard !isContainerPrivate,
                           let wsName = workspaceNameForMatch,
                           !wsName.isEmpty else {
+                        return false
+                    }
+                    if let wsPath = session.workspacePath, privacyState.isWorkspacePrivate(wsPath) {
                         return false
                     }
                     return wsName.localizedCaseInsensitiveContains(trimmedQuery)
@@ -115,7 +120,7 @@ enum SidebarSessionQuery {
             }
 
             let isWorkspacePrivate = session.workspacePath.map { privacyState.isWorkspacePrivate($0) } ?? false
-            let isSourcePrivate = isSessionPrivate || isWorkspacePrivate
+            let isSourcePrivate = isSessionPrivate || isWorkspacePrivate || isContainerPrivate
             candidates.append(
                 Candidate(
                     session: session,
@@ -125,6 +130,18 @@ enum SidebarSessionQuery {
                     isSourcePrivate: isSourcePrivate
                 )
             )
+        }
+
+        for group in cloudProjectGroups {
+            let isCloudProjPrivate = privacyState.isCloudProjectPrivate(group.key)
+            for session in group.sessions {
+                appendIfMatched(
+                    session: session,
+                    rawSourceLabel: "☁️ \(group.name)",
+                    workspaceNameForMatch: group.name,
+                    isContainerPrivate: isCloudProjPrivate
+                )
+            }
         }
 
         for group in workspaceGroups {

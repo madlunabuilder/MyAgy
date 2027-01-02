@@ -2,6 +2,18 @@
 
 本项目所有重要变更都会记录在此文件中。
 
+## [0.6.0] - 2027-01-02
+
+### 新增
+- **云端会话与远程 Agent 完整工作流**：新增 `CloudSessionRecord`、`CloudProjectGroup` 与 `CloudLaunchMode`（普通会话 / 新建云端项目 / 云端 `agentview`）模型及持久化；左侧栏新增可折叠的独立「云端」圆角卡片（位于「置顶」与「工作区」之间），支持按云端项目分组管理、新建云端项目与云端会话、一键启动 `agy agentview --remote-agent`、复制或手动绑定云端会话 ID，以及云端项目右键重命名、一键休眠、独立隐私保护与移除。
+- **云端启动参数与会话自动绑定**：`TerminalSessionManager` 启动云端会话时自动注入 `--remote-agent` / `--project` / `--new-project` / `agentview` 参数；`bin/agy-statusline` 与 `PendingSessionMapReader` 同步支持 `cloud-*` 会话自动回填真实会话 ID；侧边栏搜索纳入非隐私云端会话并严格排除隐私云端项目。
+
+### 优化
+- **终端本地文件链接改用系统默认应用打开**：在 `TerminalFileLinkResolver` 新增 `openWithDefaultApp` 并在 `MainWindowController` / `MyAgyTerminalView` 中接入，单击终端内的本地文件或目录链接时优先调用系统默认应用打开，文件不存在或无法打开时自动回退至访达定位。
+
+### 其他
+- 内置自检（`--self-test`）同步更新侧边栏 5 卡片结构断言，新增 `27b-2`（默认应用打开与访达回退）及第 `29` 组（`29a`～`29d`）回归测试，覆盖云端项目与会话管理、启动环境变量、`cloud-*` 映射绑定、持久化、隐私搜索隔离、批量休眠与侧边栏云端卡片折叠高度。
+
 ## [0.5.5] - 2026-12-29
 
 ### 新增

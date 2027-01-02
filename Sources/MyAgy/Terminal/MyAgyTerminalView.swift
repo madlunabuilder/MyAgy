@@ -166,8 +166,8 @@ final class MyAgyTerminalView: LocalProcessTerminalView {
             case .localFile(let target):
                 if let handler = onOpenLocalFile {
                     handler(target)
-                } else if target.exists {
-                    NSWorkspace.shared.open(target.fileURL)
+                } else {
+                    TerminalFileLinkResolver.openWithDefaultApp(target)
                 }
                 return
             case .externalURL(let url):

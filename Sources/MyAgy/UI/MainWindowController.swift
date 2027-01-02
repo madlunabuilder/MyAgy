@@ -17,7 +17,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
     private let inspectorController: RightInspectorViewController
     private let settingsState = SettingsState()
     private let settingsController: SettingsWindowController
-    private var filePreviewController: FilePreviewWindowController?
 
     private var sidebarItem: NSSplitViewItem!
     private var inspectorItem: NSSplitViewItem!
@@ -128,7 +127,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
             collapsedWorkspaces: sessionStore.collapsedWorkspacePaths,
             collapsedArchiveFolders: sessionStore.collapsedArchiveFolderIds,
             archiveCardCollapsed: sessionStore.isArchiveCardCollapsed,
-            pinnedCardCollapsed: sessionStore.isPinnedCardCollapsed
+            pinnedCardCollapsed: sessionStore.isPinnedCardCollapsed,
+            collapsedCloudProjects: sessionStore.collapsedCloudProjectKeys,
+            cloudCardCollapsed: sessionStore.isCloudCardCollapsed
         )
 
         wireCallbacks()
@@ -174,7 +175,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         removeSplitTabKeyMonitor()
         stopPollingTimer()
         settingsController.closeSettings()
-        filePreviewController?.closePreview()
         toolboxContainer.flushAndStopForTermination()
         containerController.bottomBar.stopTimers()
         window?.orderOut(nil)
@@ -276,7 +276,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         windowFrameSaveWorkItem = nil
         persistCurrentWindowFrameIfAppropriate(allowClosing: true)
         settingsController.closeSettings()
-        filePreviewController?.closePreview()
     }
 
     // MARK: - Menu & Global Actions
@@ -1047,6 +1046,217 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         workspaceController.focusActiveTerminal(from: terminalManager.allMountedTerminalViews())
     }
 
+    func sidebarDidRequestNewCloudSession(projectName: String?, newProject: Bool) {
+        let targetSlot: WorkspacePaneSlot = isSplitModeEnabled ? activePane : .primary
+        let launchMode: CloudLaunchMode = newProject ? .newProject : .session
+        let created = sessionStore.createCloudSession(projectName: projectName, launchMode: launchMode)
+        explicitlyHibernatedIds.remove(created.id)
+        setSessionId(created.id, for: targetSlot)
+        if isSplitModeEnabled {
+            activePane = targetSlot
+            workspaceController.setActivePane(targetSlot)
+        }
+        metricsStore.selectedSessionId = created.agyConversationId ?? created.id
+        metricsStore.updateDisplayedSessionTitle(effectiveMetricsTitle(for: created))
+        refreshWorkspace(wakeSelectedIfNeeded: true)
+    }
+
+    func sidebarDidRequestOpenCloudAgentView() {
+        let item = sessionStore.ensureCloudAgentViewSession()
+        explicitlyHibernatedIds.remove(item.id)
+        if isSplitModeEnabled {
+            if primarySessionId == item.id {
+                activePane = .primary
+            } else if secondarySessionId == item.id {
+                activePane = .secondary
+            } else {
+                setSessionId(item.id, for: activePane)
+            }
+            workspaceController.setActivePane(activePane)
+            syncSelectedSessionWithActivePane(notifySidebar: false)
+        } else {
+            primarySessionId = item.id
+            sessionStore.selectSession(id: item.id, notify: false)
+        }
+        metricsStore.selectedSessionId = item.id
+        metricsStore.updateDisplayedSessionTitle(effectiveMetricsTitle(for: item))
+        refreshSidebar()
+        refreshWorkspace(wakeSelectedIfNeeded: true)
+    }
+
+    func sidebarDidRequestAddCloudProject() {
+        let alert = NSAlert()
+        alert.messageText = "新建 / 添加云端项目"
+        alert.informativeText = "输入 Antigravity 云端项目名称（将通过 agy --remote-agent --project 启动）："
+        alert.addButton(withTitle: "添加并新建会话")
+        alert.addButton(withTitle: "仅添加项目")
+        alert.addButton(withTitle: "取消")
+
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        input.placeholderString = "例如：Backend Refactor"
+        alert.accessoryView = input
+        alert.window.initialFirstResponder = input
+
+        let handleResult: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard let self else { return }
+            let rawName = input.stringValue
+            if response == .alertFirstButtonReturn {
+                if let name = self.sessionStore.addCloudProject(name: rawName) {
+                    self.sidebarDidRequestNewCloudSession(projectName: name, newProject: false)
+                    return
+                }
+            } else if response == .alertSecondButtonReturn {
+                _ = self.sessionStore.addCloudProject(name: rawName)
+            }
+            self.workspaceController.focusActiveTerminal(from: self.terminalManager.allMountedTerminalViews())
+        }
+
+        if let window {
+            alert.beginSheetModal(for: window, completionHandler: handleResult)
+            input.selectText(nil)
+        } else {
+            handleResult(alert.runModal())
+        }
+    }
+
+    func sidebarDidRequestRenameCloudProject(_ projectName: String) {
+        presentTextPrompt(
+            title: "重命名云端项目",
+            message: "输入新的云端项目名称（将更新该分组及旗下云端会话的 --project 参数）：",
+            initial: projectName,
+            confirmTitle: "保存"
+        ) { [weak self] value in
+            guard let self, let value else { return }
+            _ = self.sessionStore.renameCloudProject(oldName: projectName, newName: value)
+            self.refreshWorkspace(wakeSelectedIfNeeded: false)
+        }
+    }
+
+    func sidebarDidRequestRemoveCloudProject(_ projectKey: String) {
+        let isDefault = (projectKey == CloudSessionRecord.defaultProjectKey)
+        let displayName = isDefault ? CloudSessionRecord.defaultProjectDisplayName : projectKey
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = isDefault ? "清空「\(displayName)」记录？" : "移除云端项目「\(displayName)」？"
+        alert.informativeText = "将休眠并移除该项目在 MyAgy 中的本地记录；不会删除 Google 云端的真实项目与历史会话。"
+        let removeBtn = alert.addButton(withTitle: isDefault ? "清空" : "移除")
+        removeBtn.hasDestructiveAction = true
+        alert.addButton(withTitle: "取消")
+
+        presentSheetOrModal(alert) { [weak self] response in
+            guard let self else { return }
+            guard response == .alertFirstButtonReturn else {
+                self.workspaceController.focusActiveTerminal(from: self.terminalManager.allMountedTerminalViews())
+                return
+            }
+            let removedIds = self.sessionStore.removeCloudProject(key: projectKey)
+            self.isSuppressingStateChangeWorkspaceRefresh = true
+            for sid in removedIds {
+                self.explicitlyHibernatedIds.remove(sid)
+                self.terminalManager.hibernateSession(id: sid)
+                if self.primarySessionId == sid { self.primarySessionId = nil }
+                if self.secondarySessionId == sid { self.secondarySessionId = nil }
+            }
+            self.isSuppressingStateChangeWorkspaceRefresh = false
+            self.refreshWorkspace(wakeSelectedIfNeeded: false)
+            self.workspaceController.focusActiveTerminal(from: self.terminalManager.allMountedTerminalViews())
+        }
+    }
+
+    func sidebarDidRequestHibernateCloudProject(_ projectKey: String) {
+        let targetIds = SidebarContextMenuBuilder.hibernatableCloudProjectSessionIds(
+            in: sessionStore.allSessions,
+            projectKey: projectKey,
+            runtimeStateProvider: { [weak self] id in
+                self?.terminalManager.runtimeState(for: id) ?? .hibernated
+            }
+        )
+        guard !targetIds.isEmpty else { return }
+
+        isSuppressingStateChangeWorkspaceRefresh = true
+        for id in targetIds {
+            explicitlyHibernatedIds.insert(id)
+            terminalManager.hibernateSession(id: id)
+        }
+        isSuppressingStateChangeWorkspaceRefresh = false
+        refreshAllUI(wakeSelectedIfNeeded: false)
+    }
+
+    func sidebarDidToggleCloudProjectPrivacy(_ projectKey: String) {
+        sessionStore.toggleCloudProjectPrivacy(key: projectKey)
+        handlePrivacyStateChanged()
+    }
+
+    func sidebarDidRequestCopyCloudConversationId(_ sessionId: String) {
+        guard let cid = sessionStore.session(withId: sessionId)?.agyConversationId, !cid.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cid, forType: .string)
+    }
+
+    func sidebarDidRequestBindCloudConversationId(_ sessionId: String) {
+        guard let session = sessionStore.session(withId: sessionId), session.isCloud else { return }
+        presentTextPrompt(
+            title: "绑定云端会话 ID",
+            message: "输入要恢复的云端 Conversation ID（唤醒或重启时将使用 agy --remote-agent --conversation 恢复）：",
+            initial: session.agyConversationId ?? "",
+            confirmTitle: "保存"
+        ) { [weak self] value in
+            guard let self, let value else { return }
+            if self.sessionStore.bindCloudConversationId(sessionId: sessionId, conversationId: value) {
+                self.refreshWorkspace(wakeSelectedIfNeeded: false)
+            }
+        }
+    }
+
+    func sidebarDidRequestRemoveCloudSession(_ sessionId: String) {
+        guard let session = sessionStore.session(withId: sessionId), session.isCloud else { return }
+        if session.cloudLaunchMode == .agentView {
+            explicitlyHibernatedIds.remove(sessionId)
+            isSuppressingStateChangeWorkspaceRefresh = true
+            terminalManager.hibernateSession(id: sessionId)
+            isSuppressingStateChangeWorkspaceRefresh = false
+            if primarySessionId == sessionId { primarySessionId = nil }
+            if secondarySessionId == sessionId { secondarySessionId = nil }
+            sessionStore.dismissCloudAgentViewSession()
+            refreshWorkspace(wakeSelectedIfNeeded: false)
+            workspaceController.focusActiveTerminal(from: terminalManager.allMountedTerminalViews())
+            return
+        }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "移除云端会话「\(session.title)」？"
+        alert.informativeText = "仅从 MyAgy 侧边栏移除并关闭本地终端连接，不会删除 Google 云端保存的对话记录。"
+        let removeBtn = alert.addButton(withTitle: "移除")
+        removeBtn.hasDestructiveAction = true
+        alert.addButton(withTitle: "取消")
+
+        presentSheetOrModal(alert) { [weak self] response in
+            guard let self else { return }
+            guard response == .alertFirstButtonReturn else {
+                self.workspaceController.focusActiveTerminal(from: self.terminalManager.allMountedTerminalViews())
+                return
+            }
+            self.explicitlyHibernatedIds.remove(sessionId)
+            self.isSuppressingStateChangeWorkspaceRefresh = true
+            self.terminalManager.hibernateSession(id: sessionId)
+            self.isSuppressingStateChangeWorkspaceRefresh = false
+            if self.primarySessionId == sessionId { self.primarySessionId = nil }
+            if self.secondarySessionId == sessionId { self.secondarySessionId = nil }
+            self.sessionStore.removeCloudSession(id: sessionId)
+            self.refreshWorkspace(wakeSelectedIfNeeded: false)
+            self.workspaceController.focusActiveTerminal(from: self.terminalManager.allMountedTerminalViews())
+        }
+    }
+
+    func sidebarDidChangeCollapsedCloudProjects(_ keys: Set<String>) {
+        sessionStore.setCollapsedCloudProjectKeys(keys)
+    }
+
+    func sidebarDidChangeCloudCardCollapsed(_ collapsed: Bool) {
+        sessionStore.setCloudCardCollapsed(collapsed)
+    }
+
     private func handlePrivacyStateChanged() {
         syncAccountDisplayToUI()
         syncMetricsSessionTitle(applyImmediately: true)
@@ -1486,6 +1696,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
 
         let tick = pollTickCount
         let pendingIds = sessionStore.pendingSessionIds
+        let unboundCloudIds = sessionStore.unboundCloudSessionIds
         let runningIds = terminalManager.runningSessionIds()
         let runningCids = runningIds.compactMap { sessionStore.session(withId: $0)?.agyConversationId }
         let livePath = metricsStore.liveStateFilePath
@@ -1497,6 +1708,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         pollQueue.async { [weak self] in
             let discovered = store.discoverExternalDataOffMain(force: false)
             let pendingMappings = pendingIds.isEmpty ? [:] : PendingSessionMapReader.conversationIds(forPendingIds: pendingIds)
+            var cloudMapEntries: [String: PendingSessionMapEntry] = [:]
+            for cidKey in unboundCloudIds {
+                if let entry = PendingSessionMapReader.entry(forPendingId: cidKey) {
+                    cloudMapEntries[cidKey] = entry
+                }
+            }
             let convStates = runningCids.isEmpty ? [:] : SessionActivityReader.conversationStates(for: runningCids)
             let liveDict = readCachedJSONDict(at: livePath)
             let resolvedAccount: String?? = shouldCheckAccount ? .some(AccountService.resolveAccountName()) : nil
@@ -1527,6 +1744,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
                 }
 
                 self.reconcilePendingSessions(mappedIds: pendingMappings)
+                self.reconcileCloudSessions(entries: cloudMapEntries)
                 self.metricsStore.applyLiveState(liveDict)
                 self.refreshCurrentSessionStatusBadge()
 
@@ -1694,10 +1912,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         workspaceController.applyTheme(theme)
         inspectorController.applyTheme(theme)
         settingsController.applyTheme(theme)
-        filePreviewController?.applyTheme(
-            theme,
-            terminalFont: AppTheme.terminalFont(size: effectiveTerminalSize, family: effectiveTerminalFamily)
-        )
         containerController.bottomBar.applyTheme(theme)
         containerController.bottomBar.updateDisplayConfig(sessionStore.statusBarDisplayConfig)
         terminalManager.updateAppearance(
@@ -1873,6 +2087,26 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
         }
     }
 
+    private func reconcileCloudSessions(entries: [String: PendingSessionMapEntry]) {
+        guard !entries.isEmpty else { return }
+        var changed = false
+        for (sessionId, entry) in entries {
+            if sessionStore.bindCloudConversationId(
+                sessionId: sessionId,
+                conversationId: entry.conversationId,
+                modelId: entry.modelId
+            ) {
+                changed = true
+                if sessionStore.selectedSessionId == sessionId {
+                    metricsStore.selectedSessionId = entry.conversationId
+                }
+            }
+        }
+        if changed {
+            refreshWorkspace(wakeSelectedIfNeeded: false)
+        }
+    }
+
     private func activity(for id: String) -> SessionActivity {
         let runtimeState = terminalManager.runtimeState(for: id)
         switch runtimeState {
@@ -1946,6 +2180,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
             defaultSessions: sessionStore.defaultWorkspaceSessions,
             archiveFolders: sessionStore.archiveFolderGroups,
             unfiledArchivedSessions: sessionStore.unfiledArchivedSessions,
+            cloudProjects: sessionStore.cloudProjectGroups,
+            cloudAgentViewSession: sessionStore.cloudAgentViewSession,
             selectedSessionId: sessionStore.selectedSessionId,
             privacyState: sessionStore.privacyState,
             activityProvider: { [weak self] id in
@@ -2111,35 +2347,24 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, SidebarV
     }
 
     private func handleOpenTerminalLocalFile(_ target: TerminalFileLinkTarget) {
-        if target.isDirectory && target.exists {
-            TerminalFileLinkResolver.revealInFinder(target)
-            return
-        }
-        let controller: FilePreviewWindowController
-        if let existing = filePreviewController {
-            controller = existing
-        } else {
-            let created = FilePreviewWindowController()
-            created.onWindowClosed = { [weak self] in
-                guard let self, !self.isTerminating else { return }
-                if let mainWindow = self.window, mainWindow.isVisible {
-                    mainWindow.makeKeyAndOrderFront(nil)
-                }
-                self.workspaceController.focusActiveTerminal(from: self.terminalManager.allMountedTerminalViews())
-            }
-            filePreviewController = created
-            controller = created
-        }
-        controller.open(
-            target: target,
-            theme: sessionStore.currentTheme,
-            terminalFont: terminalManager.currentResolvedTerminalFont,
-            relativeTo: window
-        )
+        TerminalFileLinkResolver.openWithDefaultApp(target)
     }
 
     private func handleSessionExitedCleanly(id: String) {
         explicitlyHibernatedIds.insert(id)
+        if id.hasPrefix("cloud-") {
+            pollQueue.async { [weak self] in
+                let entry = PendingSessionMapReader.entry(forPendingId: id)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.isTerminating else { return }
+                    if let entry {
+                        self.reconcileCloudSessions(entries: [id: entry])
+                    }
+                    self.refreshAllUI(wakeSelectedIfNeeded: false)
+                }
+            }
+            return
+        }
         guard id.hasPrefix("pending-") else { return }
 
         let store = sessionStore

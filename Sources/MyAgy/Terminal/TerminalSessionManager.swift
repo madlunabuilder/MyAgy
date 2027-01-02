@@ -171,7 +171,7 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
             self?.onRevealFileInFinder?(target)
         }
 
-        if needsFallbackConversationImport(cid: session.agyConversationId) {
+        if !session.isCloud && needsFallbackConversationImport(cid: session.agyConversationId) {
             let cid = session.agyConversationId
             let sessionId = session.id
             importQueue.async { [weak self] in
@@ -532,7 +532,32 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
             env.removeValue(forKey: "MYAGY_MODEL")
         }
 
+        let cloudEnv = Self.cloudLaunchEnvironment(for: session)
+        for key in ["MYAGY_REMOTE_AGENT", "MYAGY_CLOUD_PROJECT", "MYAGY_CLOUD_NEW_PROJECT", "MYAGY_AGENTVIEW"] {
+            if let value = cloudEnv[key] {
+                env[key] = value
+            } else {
+                env.removeValue(forKey: key)
+            }
+        }
+
         return env.map { "\($0.key)=\($0.value)" }
+    }
+
+    static func cloudLaunchEnvironment(for session: SessionItem) -> [String: String] {
+        guard session.isCloud else { return [:] }
+        var vars: [String: String] = ["MYAGY_REMOTE_AGENT": "1"]
+        if session.cloudLaunchMode == .agentView {
+            vars["MYAGY_AGENTVIEW"] = "1"
+            return vars
+        }
+        if let project = CloudSessionRecord.normalizeProjectName(session.cloudProjectName) {
+            vars["MYAGY_CLOUD_PROJECT"] = project
+        } else if session.cloudLaunchMode == .newProject,
+                  (session.agyConversationId?.isEmpty ?? true) {
+            vars["MYAGY_CLOUD_NEW_PROJECT"] = "1"
+        }
+        return vars
     }
 
     static func resolveStatuslineScriptPath(
@@ -604,8 +629,23 @@ final class TerminalSessionManager: NSObject, LocalProcessTerminalViewDelegate {
           exit 127
         fi
         set --
+        if [ "${MYAGY_AGENTVIEW:-0}" = "1" ]; then
+          set -- agentview
+          if [ "${MYAGY_REMOTE_AGENT:-0}" = "1" ]; then
+            set -- "$@" --remote-agent
+          fi
+          exec agy "$@"
+        fi
         if [ -n "${MYAGY_SETTINGS_JSON:-}" ]; then
           set -- "$@" --settings "$MYAGY_SETTINGS_JSON"
+        fi
+        if [ "${MYAGY_REMOTE_AGENT:-0}" = "1" ]; then
+          set -- "$@" --remote-agent
+          if [ -n "${MYAGY_CLOUD_PROJECT:-}" ]; then
+            set -- "$@" --project "$MYAGY_CLOUD_PROJECT"
+          elif [ "${MYAGY_CLOUD_NEW_PROJECT:-0}" = "1" ]; then
+            set -- "$@" --new-project
+          fi
         fi
         if [ -n "${MYAGY_MODEL:-}" ]; then
           set -- "$@" --model "$MYAGY_MODEL"

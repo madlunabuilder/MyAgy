@@ -1165,7 +1165,7 @@ def main():
             },
         )
         sid = os.environ.get("MYAGY_SESSION_ID") or ""
-        if re.fullmatch(r"pending-[A-Za-z0-9-]{1,80}", sid):
+        if re.fullmatch(r"(?:pending|cloud)-[A-Za-z0-9-]{1,80}", sid):
             save_json_file(
                 os.path.join(PENDING_MAP_DIR, f"{sid}.json"),
                 {

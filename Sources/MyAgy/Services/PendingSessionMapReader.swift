@@ -8,7 +8,7 @@ struct PendingSessionMapEntry: Equatable {
 
 enum PendingSessionMapReader {
     private static let pendingIdRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"^pending-[A-Za-z0-9-]{1,80}$"#,
+        pattern: #"^(?:pending|cloud)-[A-Za-z0-9-]{1,80}$"#,
         options: []
     )
 

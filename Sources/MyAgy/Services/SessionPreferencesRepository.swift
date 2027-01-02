@@ -118,7 +118,9 @@ struct UserPreferences: Codable {
     var workspacePathAliases: [String: String] = [:]
     var collapsedWorkspacePaths: Set<String> = []
     var collapsedArchiveFolderIds: Set<String> = []
+    var collapsedCloudProjectKeys: Set<String> = []
     var pinnedCardCollapsed: Bool = false
+    var cloudCardCollapsed: Bool = false
     var defaultCardCollapsed: Bool? = nil
     var archiveCardCollapsed: Bool? = nil
     var sidebarCollapsed: Bool = false
@@ -130,7 +132,10 @@ struct UserPreferences: Codable {
     var isGlobalPrivacyEnabled: Bool = false
     var privateWorkspacePaths: Set<String> = []
     var privateArchiveFolderIds: Set<String> = []
+    var privateCloudProjectKeys: Set<String> = []
     var privateSessionIds: Set<String> = []
+    var cloudSessions: [CloudSessionRecord] = []
+    var cloudProjects: [String] = []
     var sessionModels: [String: String] = [:]
     var mainWindowFrame: SavedWindowFrame? = nil
     var customDisplayName: String? = nil
@@ -142,10 +147,12 @@ struct UserPreferences: Codable {
         case showStatusBarCPU, showStatusBarMemory, showStatusBarTemperature, showStatusBarCLIVersion
         case customTitles, pinnedIds, pinnedWorkspacePaths, deletedIds, archivedIds, archiveFolders, archiveAssignments
         case customWorkspaces, workspaceOverrides, hiddenWorkspaces, workspacePathAliases
-        case collapsedWorkspacePaths, collapsedArchiveFolderIds, pinnedCardCollapsed, defaultCardCollapsed, archiveCardCollapsed
+        case collapsedWorkspacePaths, collapsedArchiveFolderIds, collapsedCloudProjectKeys
+        case pinnedCardCollapsed, cloudCardCollapsed, defaultCardCollapsed, archiveCardCollapsed
         case sidebarCollapsed, todoFloatingCardCollapsed
         case pomodoroFocusMinutes, pomodoroShortBreakMinutes, pomodoroLongBreakMinutes, pomodoroSoundEnabled
-        case isGlobalPrivacyEnabled, privateWorkspacePaths, privateArchiveFolderIds, privateSessionIds
+        case isGlobalPrivacyEnabled, privateWorkspacePaths, privateArchiveFolderIds, privateCloudProjectKeys, privateSessionIds
+        case cloudSessions, cloudProjects
         case sessionModels, mainWindowFrame, customDisplayName
     }
 
@@ -181,7 +188,9 @@ struct UserPreferences: Codable {
         workspacePathAliases = c.decodeOrDefault(.workspacePathAliases, [:])
         collapsedWorkspacePaths = c.decodeOrDefault(.collapsedWorkspacePaths, [])
         collapsedArchiveFolderIds = c.decodeOrDefault(.collapsedArchiveFolderIds, [])
+        collapsedCloudProjectKeys = c.decodeOrDefault(.collapsedCloudProjectKeys, [])
         pinnedCardCollapsed = c.decodeOrDefault(.pinnedCardCollapsed, false)
+        cloudCardCollapsed = c.decodeOrDefault(.cloudCardCollapsed, false)
         defaultCardCollapsed = try? c.decodeIfPresent(Bool.self, forKey: .defaultCardCollapsed)
         archiveCardCollapsed = try? c.decodeIfPresent(Bool.self, forKey: .archiveCardCollapsed)
         sidebarCollapsed = c.decodeOrDefault(.sidebarCollapsed, false)
@@ -194,7 +203,18 @@ struct UserPreferences: Codable {
         let rawPrivateWorkspaces: Set<String> = c.decodeOrDefault(.privateWorkspacePaths, [])
         privateWorkspacePaths = Set(rawPrivateWorkspaces.compactMap { AgyDataService.normalizeWorkspacePath($0) })
         privateArchiveFolderIds = c.decodeOrDefault(.privateArchiveFolderIds, [])
+        privateCloudProjectKeys = c.decodeOrDefault(.privateCloudProjectKeys, [])
         privateSessionIds = c.decodeOrDefault(.privateSessionIds, [])
+        cloudSessions = c.decodeOrDefault(.cloudSessions, [])
+        let rawCloudProjects: [String] = c.decodeOrDefault(.cloudProjects, [])
+        var seenProjects: Set<String> = []
+        var cleanProjects: [String] = []
+        for raw in rawCloudProjects {
+            if let norm = CloudSessionRecord.normalizeProjectName(raw), seenProjects.insert(norm).inserted {
+                cleanProjects.append(norm)
+            }
+        }
+        cloudProjects = cleanProjects
         sessionModels = c.decodeOrDefault(.sessionModels, [:])
         if let f = try? c.decodeIfPresent(SavedWindowFrame.self, forKey: .mainWindowFrame), f.isValid {
             mainWindowFrame = f
